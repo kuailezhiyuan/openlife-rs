@@ -15,7 +15,7 @@ pub(super) struct Writes {
     pub audio: Option<Pending<super::audio::AfterWrite>>,
     pub tts_end: Option<Pending<()>>,
     pub module: Option<Pending<()>>,
-    pub idr: Option<Pending<bool>>,
+    pub idr: Option<Pending<usize>>,
     actions: VecDeque<SessionAction>,
 }
 
@@ -25,17 +25,13 @@ pub(super) struct Pending<T> {
     after: T,
 }
 
-impl Pending<bool> {
-    pub fn idr(completion: WriteCompletion) -> Self {
+impl Pending<usize> {
+    pub fn idr(completion: WriteCompletion, generation: usize) -> Self {
         Self {
             service: VIDEO_DATA,
             completion,
-            after: true,
+            after: generation,
         }
-    }
-
-    pub fn invalidate(&mut self) {
-        self.after = false;
     }
 }
 
@@ -88,14 +84,20 @@ impl<W: Sender> Session<'_, W> {
         }
         let starting_prompt = matches!(event, SessionEvent::TtsStarting);
         let actions = self.behavior.on_event(Instant::now().into_std(), event);
-        // An independent callback can request a keyframe or start its own
-        // prompt. A delayed INIT (from Tick) still follows its module write.
+        // A shared Tick can also carry a turn waiting for a NAVI write.
+        // Leading phone requests don't depend on that confirmation.
         match actions.as_slice() {
             [] => return Ok(()),
-            [SessionAction::RequestKeyframe] => return self.press_keyframe().await,
             [SessionAction::EmitTtsInit] if starting_prompt => return self.emit_tts_init().await,
             [SessionAction::ResendNowPlaying] => return self.write_media().await,
             _ => {}
+        }
+        let mut actions = actions.into_iter().peekable();
+        while actions
+            .next_if_eq(&SessionAction::RequestKeyframe)
+            .is_some()
+        {
+            self.press_keyframe().await?;
         }
         if self.writes.module.is_some() {
             anyhow::ensure!(

@@ -299,6 +299,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "openlife-profiles"
+version = "0.1.0"
+dependencies = [
+ "openlife-md",
+ "tokio",
+]
+
+[[package]]
 name = "openlife-proto"
 version = "0.1.0"
 dependencies = [

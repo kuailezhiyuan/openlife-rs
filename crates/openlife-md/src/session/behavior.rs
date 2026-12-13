@@ -2,8 +2,9 @@
 //! actions in order on the same writer that received the event.
 use super::audio::AudioCommand;
 use super::handshake::{HandshakeEvent, HandshakeStep};
+use super::video::{Keyframes, VideoRecovery};
 use crate::{link::Subscriptions, NextTurn, Track, TurnDetail};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 use tokio::sync::mpsc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -34,6 +35,8 @@ pub enum VideoEncoderState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeyframeReason {
     EncoderStart,
+    EncoderReset,
+    FrameTooLarge,
     QueueDrop,
     TransportBackpressure,
 }
@@ -48,7 +51,8 @@ pub enum SessionEvent {
     VideoEncoder(VideoEncoderState),
     /// Initial screen state followed by updates from the outlet.
     VideoStream(bool),
-    /// The local keyframe write completed. This is not a decoder ACK.
+    /// A local keyframe write covering the latest queue loss completed.
+    /// This is not a decoder ACK.
     VideoIdrSent,
     VideoKeyframeDemand(KeyframeReason),
     /// The first Ch4 PCM frame is held until EmitTtsInit.
@@ -89,6 +93,16 @@ pub trait SessionBehavior: Send {
         Subscriptions::default()
     }
 
+    /// Filter commands sent to Input. The delegate still observes the raw event.
+    fn accept_input(&mut self, _now: Instant, _event: &crate::InputEvent) -> bool {
+        true
+    }
+
+    /// Maximum VIDEO_DATA access unit size, excluding protocol headers.
+    fn max_video_frame_bytes(&self) -> Option<usize> {
+        None
+    }
+
     /// Only the outgoing copy is mutable. The original is retained for replay.
     fn filter_media(&mut self, _track: &mut Track, _art: &mut Option<Vec<u8>>) {}
 
@@ -104,28 +118,26 @@ pub trait SessionBehavior: Send {
 
 #[derive(Default)]
 pub struct StandardBehavior {
-    stream_open: bool,
-    last_request: Option<Instant>,
+    keyframes: Keyframes,
     tbt_active: bool,
 }
 
+impl StandardBehavior {
+    pub fn set_video_recovery(&mut self, recovery: Option<VideoRecovery>) {
+        self.keyframes.configure(recovery);
+    }
+}
+
 impl SessionBehavior for StandardBehavior {
+    fn next_deadline(&self) -> Option<Instant> {
+        self.keyframes.next_deadline()
+    }
+
     fn on_event(&mut self, now: Instant, event: SessionEvent) -> Vec<SessionAction> {
         use HostNavigation::*;
         use SessionAction::*;
         match event {
             SessionEvent::TtsStarting => return vec![EmitTtsInit],
-            SessionEvent::VideoStream(open) => self.stream_open = open,
-            SessionEvent::VideoKeyframeDemand(_) if self.stream_open => {
-                // Count attempts, including failed ones. Suppressed requests never retry.
-                if self
-                    .last_request
-                    .is_none_or(|last| now.duration_since(last) >= Duration::from_secs(2))
-                {
-                    self.last_request = Some(now);
-                    return vec![RequestKeyframe];
-                }
-            }
             SessionEvent::TbtSubscription(active) => self.tbt_active = active,
             SessionEvent::Host(command) => match command {
                 RouteStarted(_) => return vec![SetNaviModule(NavigationStatus::Running)],
@@ -145,7 +157,7 @@ impl SessionBehavior for StandardBehavior {
                 }
                 _ => {}
             },
-            _ => {}
+            _ => return self.keyframes.on_event(now, event),
         }
         Vec::new()
     }

@@ -72,7 +72,7 @@ pub trait Delegate: Send + Sync {
     /// this callback waiting for capacity or for the writer to make progress.
     fn connected(&self, _session: crate::SessionHandle) {}
 
-    /// Synchronous observation only. Existing mapped commands still reach Input.
+    /// Synchronous observation, including raw input filtered by the behavior.
     fn event(&self, _event: Event) {}
 
     /// `true` once the car has been given our device information, `false` when

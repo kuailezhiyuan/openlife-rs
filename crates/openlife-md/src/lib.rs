@@ -25,3 +25,4 @@ pub use session::behavior::{
     SessionBehavior, SessionEvent, SessionHandle, StandardBehavior, VideoEncoderState,
 };
 pub use session::handshake::{HandshakeEvent, HandshakeStep};
+pub use session::video::VideoRecovery;

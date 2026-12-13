@@ -53,7 +53,7 @@ pub struct VideoQueueSnapshot {
 pub enum VideoAdmission {
     /// The picture entered the queue, possibly displacing an older picture.
     Queued,
-    /// No session held the queue, or the session ended during submission.
+    /// No reader held the queue, or its video timeline changed during submission.
     NoReader,
 }
 
@@ -70,8 +70,8 @@ pub enum VideoAdmission {
 /// in does not inherit the last one's pictures.
 pub struct Video {
     waiting: Mutex<Waiting>,
-    /// Read before locking so a submission delayed across a reconnect cannot
-    /// reach the next reader. Only changed while holding the queue lock.
+    /// Submissions delayed across a reconnect, source change or decoder reset
+    /// cannot reach the new timeline. Changed under the queue lock.
     session: AtomicUsize,
     /// Whether the car has started its encoder, which is the only state in
     /// which it wants pictures. A phone streams as soon as CarPlay is up, and
@@ -91,8 +91,20 @@ struct Waiting {
     /// Whether a session holds the queue: one car, one owner.
     taken: bool,
     frames: VecDeque<Frame>,
+    needs_keyframe: bool,
+    /// While set, the last dequeued picture and this many queued pictures
+    /// precede the lost delta. Only a later IDR can repair it.
+    before_loss: Option<usize>,
     /// Pictures dropped for want of room since the program started.
     dropped: u64,
+}
+
+impl Waiting {
+    fn pop(&mut self) -> Option<Frame> {
+        let frame = self.frames.pop_front()?;
+        self.before_loss = self.before_loss.and_then(|n| n.checked_sub(1));
+        Some(frame)
+    }
 }
 
 impl Video {
@@ -101,6 +113,8 @@ impl Video {
             waiting: Mutex::new(Waiting {
                 taken: false,
                 frames: VecDeque::new(),
+                needs_keyframe: false,
+                before_loss: None,
                 dropped: 0,
             }),
             session: AtomicUsize::new(0),
@@ -142,6 +156,12 @@ impl Video {
                     .frames
                     .remove(oldest)
                     .expect("the index is one of the pictures");
+                if !lost.keyframe {
+                    waiting.needs_keyframe = true;
+                    waiting.before_loss = Some(oldest);
+                } else if let Some(n) = &mut waiting.before_loss {
+                    *n = n.saturating_sub(1);
+                }
                 waiting.dropped += 1;
                 Some((waiting.dropped, !lost.keyframe))
             } else {
@@ -193,25 +213,55 @@ impl Video {
     }
 
     pub(crate) fn discard_pending(&self) {
-        self.waiting().frames.clear();
+        let mut waiting = self.waiting();
+        waiting.frames.clear();
+        waiting.needs_keyframe = false;
+        waiting.before_loss = None;
+        self.session.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn generation(&self) -> usize {
+        self.session.load(Ordering::Relaxed)
     }
 
     /// The next picture, if one is waiting.
     pub fn try_recv(&self) -> Option<Frame> {
-        self.waiting().frames.pop_front()
+        self.waiting().pop()
     }
 
     /// The next picture, waiting for one if the queue is empty.
     pub async fn recv(&self) -> Frame {
+        self.recv_tagged().await.1
+    }
+
+    pub(crate) async fn recv_tagged(&self) -> (usize, Frame) {
         loop {
             // Registered before the queue is looked at, so a picture that
             // arrives in between is a wakeup rather than a wait.
             let ready = self.ready.notified();
-            if let Some(frame) = self.try_recv() {
-                return frame;
+            if let Some(frame) = self.waiting().pop() {
+                return (self.generation(), frame);
             }
             ready.await;
         }
+    }
+
+    // A watch wakeup can survive a source change after its frames are gone.
+    pub(crate) fn take_keyframe_demand(&self) -> bool {
+        std::mem::take(&mut self.waiting().needs_keyframe)
+    }
+
+    // No other picture is dequeued while an IDR write is pending.
+    pub(crate) fn confirm_idr(&self, generation: usize) -> Option<bool> {
+        let mut waiting = self.waiting();
+        if self.generation() != generation {
+            return None;
+        }
+        let covers_loss = waiting.before_loss.is_none();
+        if covers_loss {
+            waiting.needs_keyframe = false;
+        }
+        Some(covers_loss)
     }
 
     /// A request for a keyframe, for the session that can make one.
@@ -278,6 +328,10 @@ impl Outlet {
         })
     }
 
+    pub(crate) fn video_generation(&self) -> usize {
+        self.video.generation()
+    }
+
     /// Whether the phone's screen stream is open.
     pub fn streaming(&self) -> watch::Receiver<bool> {
         self.stream_rx.clone()
@@ -293,6 +347,8 @@ impl Outlet {
         }
         self.video.encoding(false);
         waiting.frames.clear();
+        waiting.needs_keyframe = false;
+        waiting.before_loss = None;
         waiting.taken = true;
         self.video.session.fetch_add(1, Ordering::Relaxed);
         Some(self.video.clone())
@@ -428,7 +484,7 @@ impl Sink {
     /// Submits an Annex-B access unit and reports whether it entered the queue.
     /// Admission does not guarantee delivery to the car.
     pub fn submit_video(&self, data: Vec<u8>, keyframe: bool) -> VideoAdmission {
-        let session = self.video.session.load(Ordering::Relaxed);
+        let session = self.video.generation();
         let admission = self.video.push(session, Frame { data, keyframe });
         // Nothing holds the queue while no car has a session, which is the
         // normal order now: the phone is asked to start before a car turns up,
@@ -484,7 +540,16 @@ impl Sink {
     }
 
     pub fn stream(&self, open: bool) {
-        let _ = self.stream.send(open);
+        // Clear the previous source before publishing the change. A close and
+        // reopen can coalesce into a single watch notification.
+        self.stream.send_if_modified(|current| {
+            if *current == open {
+                return false;
+            }
+            self.video.discard_pending();
+            *current = open;
+            true
+        });
     }
 }
 

@@ -1,0 +1,175 @@
+use openlife_md::{
+    channels::ChannelEntry,
+    frame,
+    link::{Delegate, Input, Location, Voice},
+    machine::{Machine, ScreenOverride},
+    proto,
+    service::*,
+    session, Command, HostCommand, HostNavigation, NextTurn, Ports, RouteId, SessionBehavior,
+    SessionHandle, Subscriptions,
+};
+use openlife_profiles::ProfileBehavior;
+use std::{future::Future, io, pin::Pin, sync::Arc, time::Duration};
+use tokio::io::DuplexStream;
+
+struct Host;
+
+impl Delegate for Host {
+    fn behavior(&self) -> Box<dyn SessionBehavior> {
+        Box::new(ProfileBehavior::new(Subscriptions {
+            navigation: true,
+            media: false,
+        }))
+    }
+
+    fn connected(&self, session: SessionHandle) {
+        // MD releases queued navigation only after the initial module report.
+        let hide = HostNavigation::TurnHidden(RouteId(1));
+        session.try_send(HostCommand::Navigation(hide)).unwrap();
+    }
+
+    fn session(&self, _: bool) {}
+    fn screen_named(&self, _: u32, _: u32, _: u32) {}
+    fn channel_id(&self, _: Option<&str>) {}
+    fn screen_chosen(&self) -> ScreenOverride {
+        ScreenOverride::default()
+    }
+    fn channel_entry(&self, _: Option<&str>) -> ChannelEntry {
+        ChannelEntry::default()
+    }
+}
+
+impl Input for Host {
+    fn press(&self, _: Command) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + '_>> {
+        panic!("unexpected input")
+    }
+}
+
+impl Location for Host {
+    fn fix(&self, _: &str) {}
+}
+
+impl Voice for Host {
+    fn mic(&self, _: &[u8]) {}
+}
+
+async fn send(hu: &mut DuplexStream, service: u32, body: &[u8]) {
+    let channel = service >> 16;
+    let message = frame::encode(channel, service, 0, body);
+    frame::write_chunk(hu, channel, &message).await.unwrap();
+}
+
+async fn expect(hu: &mut DuplexStream, service: u32) -> Vec<u8> {
+    let chunk = frame::read_chunk(hu).await.unwrap().unwrap();
+    let message = frame::decode(chunk.channel, &chunk.body).unwrap();
+    assert_eq!(message.service_type, service);
+    message.body
+}
+
+#[tokio::test(start_paused = true)]
+async fn navigation_subscribed_before_statistics_survives_repeated_channel_reports() {
+    let ports = Ports {
+        delegate: &Host,
+        input: Arc::new(Host),
+        location: Arc::new(Host),
+        voice: Arc::new(Host),
+        home: Default::default(),
+        outlet: Default::default(),
+        report: Default::default(),
+    };
+    let (device, mut hu) = tokio::io::duplex(4096);
+    let replay = async move {
+        send(&mut hu, HU_PROTOCOL_VERSION, &[8, 2, 16, 0]).await;
+        for service in [MATCH_STATUS, FOREGROUND, SCREEN_ON, MD_INFO] {
+            expect(&mut hu, service).await;
+        }
+
+        let navigation = [8, 1, 18, 2, 8, 0];
+        send(&mut hu, HU_DATA_SUBSCRIBE, &navigation).await;
+        assert_eq!(
+            expect(&mut hu, DATA_SUBSCRIBE_DONE).await,
+            [8, 1, 18, 4, 8, 0, 16, 1]
+        );
+        send(&mut hu, HU_DATA_SUBSCRIBE_START, &navigation).await;
+        send(&mut hu, HU_INFO, &[]).await;
+        let mut stats = Vec::new();
+        proto::put_str(&mut stats, 4, "20772104");
+        for _ in 0..2 {
+            send(&mut hu, HU_STATISTIC_INFO, &stats).await;
+            assert_eq!(expect(&mut hu, MD_AUTHEN_RESULT).await, [8, 1]);
+            expect(&mut hu, FEATURE_CONFIG_REQUEST).await;
+            expect(&mut hu, CAR_DATA_SUBSCRIBE).await;
+        }
+        expect(&mut hu, MODULE_STATUS).await;
+        let turn = NextTurn::decode_time(&expect(&mut hu, NEXT_TURN).await).unwrap();
+        assert_eq!(turn.action, 3);
+    };
+    let machine = Machine::default();
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::join!(session::run(device, &machine, None, &ports), replay)
+    })
+    .await
+    .expect("session replay timed out");
+    result.unwrap();
+}
+
+#[path = "session/video.rs"]
+mod video;
+
+#[derive(Default)]
+struct TouchLog(std::sync::Mutex<Vec<bool>>);
+
+impl Input for TouchLog {
+    fn press(&self, command: Command) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + '_>> {
+        let Command::Touch([primary, _]) = command else {
+            panic!("unexpected {command:?}")
+        };
+        assert_eq!((primary.x, primary.y), (247, 47));
+        self.0.lock().unwrap().push(primary.down);
+        Box::pin(async { Ok(()) })
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn replay_civic_down_down_up_before_and_after_identification() {
+    let log = Arc::new(TouchLog::default());
+    let ports = Ports {
+        delegate: &Host,
+        input: log.clone(),
+        location: Arc::new(Host),
+        voice: Arc::new(Host),
+        home: Default::default(),
+        outlet: Default::default(),
+        report: Default::default(),
+    };
+    let (device, mut hu) = tokio::io::duplex(4096);
+    let replay = async move {
+        send(&mut hu, HU_PROTOCOL_VERSION, &[8, 2, 16, 0]).await;
+        for service in [MATCH_STATUS, FOREGROUND, SCREEN_ON, MD_INFO] {
+            expect(&mut hu, service).await;
+        }
+        for identified in [false, true] {
+            if identified {
+                let mut stats = Vec::new();
+                proto::put_str(&mut stats, 4, "20772104");
+                send(&mut hu, HU_STATISTIC_INFO, &stats).await;
+                for service in [MD_AUTHEN_RESULT, FEATURE_CONFIG_REQUEST, CAR_DATA_SUBSCRIBE] {
+                    expect(&mut hu, service).await;
+                }
+            }
+            // Both DOWNs in the field capture arrived at the same millisecond.
+            for action in [0, 0, 1] {
+                send(&mut hu, TOUCH_ACTION, &[8, action, 16, 0xf7, 1, 24, 47]).await;
+            }
+        }
+        expect(&mut hu, MODULE_STATUS).await;
+    };
+    let machine = Machine::default();
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::join!(session::run(device, &machine, None, &ports), replay)
+    })
+    .await
+    .unwrap();
+    result.unwrap();
+    assert_eq!(*log.0.lock().unwrap(), [true, true, false, true, false]);
+}

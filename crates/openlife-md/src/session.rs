@@ -31,6 +31,7 @@ pub(crate) mod behavior;
 pub(crate) mod handshake;
 use handshake::HandshakeEvent;
 mod subscriptions;
+pub(crate) mod video;
 mod writes;
 use crate::link::{Event, Location};
 use crate::machine::Machine;
@@ -188,6 +189,7 @@ pub(crate) async fn serve(
         current_fps: FALLBACK.2,
         channel_entry: ChannelEntry::default(),
         started_at: None,
+        awaiting_idr: false,
         media_format: None,
         navi_format: None,
         prompt: Prompt::Closed,
@@ -323,6 +325,9 @@ pub(crate) async fn serve(
                     incoming_due = 0;
                     host_due = 0;
                     let video_queue_empty = feeds.video.as_ref().is_none_or(|v| v.snapshot().queued_frames == 0);
+                    if session.streaming.has_changed()? {
+                        session.observe_stream().await?;
+                    }
                     session.dispatch(SessionEvent::Tick { video_queue_empty }).await?;
                 }
                 Dispatch::ModulesDue => {
@@ -363,19 +368,32 @@ pub(crate) async fn serve(
             },
             // TCP admission is not a completed write. Keep the confirmation
             // in this loop so a slow video socket cannot block other channels.
-            current = Pending::finish(&mut session.writes.idr) => {
-                if current? {
-                    session.dispatch(SessionEvent::VideoIdrSent).await?;
+            written = Pending::finish(&mut session.writes.idr) => {
+                let video = feeds.video.as_ref().expect("IDR requires a video queue");
+                if let Some(covers_loss) = video.confirm_idr(written?) {
+                    session.awaiting_idr = false;
+                    if covers_loss {
+                        session.dispatch(SessionEvent::VideoIdrSent).await?;
+                    }
                 }
             }
-            frame = recv_video(&mut feeds.video), if session.writes.idr.is_none() => {
-                session.writes.idr = session.send_video(frame).await?.map(Pending::idr);
+            (generation, frame) = recv_video(&mut feeds.video), if session.writes.idr.is_none() => {
+                if session.streaming.has_changed()? {
+                    session.observe_stream().await?;
+                }
+                if outlet.video_generation() == generation {
+                    session.writes.idr = session.send_video(frame).await?.map(|write| Pending::idr(write, generation));
+                }
             }
             // A picture the queue had no room for went, so the ones behind it
             // cannot be decoded: the phone is asked to start again. The request
             // coalesces a burst of drops. The built-in handler skips requests
             // when there is no stream to ask on.
-            _ = keyframe_requested(&mut keyframes) => session.request_keyframe(KeyframeReason::QueueDrop).await?,
+            _ = keyframe_requested(&mut keyframes) => {
+                if feeds.video.as_ref().expect("video queue owns requests").take_keyframe_demand() {
+                    session.request_keyframe(KeyframeReason::QueueDrop).await?;
+                }
+            }
             // The phone's sound, on the media channel. Written as it arrives,
             // like the pictures and for the same reason: the phone is what
             // decides when it plays.
@@ -599,9 +617,9 @@ fn listed(modules: &[i32]) -> String {
 /// The next picture from the CarPlay side, or never if there is no CarPlay
 /// side. Waiting on a future that never resolves is what keeps the branch out of
 /// the way without a second code path in the loop.
-async fn recv_video(video: &mut Option<Arc<Video>>) -> Frame {
+async fn recv_video(video: &mut Option<Arc<Video>>) -> (usize, Frame) {
     match video {
-        Some(video) => video.recv().await,
+        Some(video) => video.recv_tagged().await,
         None => std::future::pending().await,
     }
 }
@@ -686,6 +704,7 @@ struct Session<'a, W: Sender> {
     /// When the encoder started, which is what the video channel's timestamps
     /// are measured from.
     started_at: Option<Instant>,
+    awaiting_idr: bool,
     /// The format the car has been told the media channel's samples are in, once
     /// it has been told. A stream that opens with the same one is not worth a
     /// second message: nothing about it has changed.
@@ -1199,17 +1218,25 @@ impl<W: Sender> Session<'_, W> {
                     names::ServiceType(message.service_type)
                 );
                 self.reset_video_timeline();
-                self.started_at = None;
-                self.status.with(|s| s.carlife.encoding = false);
-                // A paused car is not one to report a drop to: the pictures
-                // arriving now are thrown away by `send_video` all the same.
-                self.ports.outlet.encoding(false);
-                let state = if message.service_type == HU_VIDEO_ENCODER_PAUSE {
-                    VideoEncoderState::Paused
-                } else {
+                let reset = message.service_type == HU_VIDEO_ENCODER_RESET;
+                self.awaiting_idr = reset
+                    && self.started_at.is_some()
+                    && self.init_format.is_some()
+                    && self.car_version.is_some_and(|(major, _)| major >= 2);
+                if !self.awaiting_idr {
+                    self.started_at = None;
+                    self.status.with(|s| s.carlife.encoding = false);
+                    self.ports.outlet.encoding(false);
+                }
+                let state = if reset {
                     VideoEncoderState::Reset
+                } else {
+                    VideoEncoderState::Paused
                 };
                 self.dispatch(SessionEvent::VideoEncoder(state)).await?;
+                if self.awaiting_idr {
+                    self.request_keyframe(KeyframeReason::EncoderReset).await?;
+                }
             }
             HU_VIDEO_ENCODER_FRAME_RATE_CHANGE => {
                 let asked = proto::decode_frame_rate(&message.body).unwrap_or(0);
@@ -1373,6 +1400,13 @@ impl<W: Sender> Session<'_, W> {
             );
             return;
         };
+        if !self
+            .behavior
+            .accept_input(Instant::now().into_std(), &event)
+        {
+            self.ports.delegate.event(Event::Input(event));
+            return;
+        }
         let command = match &event {
             // Preserve the legacy primary contact regardless of whether
             // the sender includes the optional second coordinate pair.
@@ -1545,11 +1579,7 @@ impl<W: Sender> Session<'_, W> {
     }
 
     fn reset_video_timeline(&mut self) {
-        // A completed write may already have left its slot while older
-        // pictures are still queued. Neither belongs to the next decoder.
-        if let Some(write) = &mut self.writes.idr {
-            write.invalidate();
-        }
+        // Advancing the queue generation also retires unconfirmed writes.
         if let Some(video) = &self.feeds.as_ref().expect("live session").video {
             video.discard_pending();
         }
@@ -1565,12 +1595,30 @@ impl<W: Sender> Session<'_, W> {
         let Some(started_at) = self.started_at else {
             return Ok(None);
         };
-        let timestamp_ms = started_at.elapsed().as_millis() as u32;
-        self.channel_touched = Some(Instant::now());
-        let Some(chunk) = outgoing(VIDEO_DATA, timestamp_ms, &frame.data) else {
+        let protocol_limit = frame::max_body(frame::VIDEO) as usize;
+        let cap = self
+            .behavior
+            .max_video_frame_bytes()
+            .map_or(protocol_limit, |limit| limit.min(protocol_limit));
+        if frame.data.len() > cap {
+            tracing::warn!(
+                bytes = frame.data.len(),
+                cap,
+                "carlife.video.frame_too_large"
+            );
+            self.awaiting_idr = true;
+            self.request_keyframe(KeyframeReason::FrameTooLarge).await?;
             return Ok(None);
+        }
+        if self.awaiting_idr && !frame.keyframe && !frame.data.is_empty() {
+            return Ok(None);
+        }
+        let timestamp_ms = started_at.elapsed().as_millis() as u32;
+        let chunk = frame::Chunk {
+            channel: frame::VIDEO,
+            body: frame::encode(frame::VIDEO, VIDEO_DATA, timestamp_ms, &frame.data),
         };
-        let write = if frame.keyframe {
+        let write = if frame.keyframe && !frame.data.is_empty() {
             self.writer.start_confirmed(chunk).await.map(Some)
         } else {
             self.writer.send(chunk).await.map(|()| None)
@@ -1582,7 +1630,11 @@ impl<W: Sender> Session<'_, W> {
                     .await?;
                 Ok(None)
             }
-            result => result.context("send video frame"),
+            result => {
+                let completion = result.context("send video frame")?;
+                self.channel_touched = Some(Instant::now());
+                Ok(completion)
+            }
         }
     }
 
@@ -1592,7 +1644,7 @@ impl<W: Sender> Session<'_, W> {
     }
 
     async fn request_keyframe(&mut self, reason: KeyframeReason) -> Result<()> {
-        if self.feeds.as_ref().expect("live session").video.is_none() {
+        if self.started_at.is_none() || self.feeds.as_ref().expect("live session").video.is_none() {
             return Ok(());
         }
         // START and a stream change can be ready in the same select round.
