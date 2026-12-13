@@ -2,12 +2,7 @@ use openlife_md::{Override, PolicyPatch};
 use openlife_quirks::{MatchError, Matcher, Profile, Rule};
 
 fn profile(id: &str, rules: Vec<Rule>) -> Profile {
-    Profile {
-        id: id.into(),
-        name: format!("Test HU {id}"),
-        rules,
-        policy: PolicyPatch::new(),
-    }
+    Profile::new(id, format!("Test HU {id}")).with_rules(rules)
 }
 
 #[test]
@@ -141,4 +136,28 @@ fn serde_preserves_custom_rules_and_sparse_policy() {
                 .with_max_artist_bytes(Override::Set(0))
         );
     }
+}
+
+#[test]
+fn navigation_settings_round_trip_without_session_state() {
+    use openlife_quirks::NavigationConfig;
+    let config = NavigationConfig {
+        retrigger_on_new_route: true,
+        stale_subscription_timeout_ms: 1_500,
+    };
+    let matcher = Matcher::default();
+    let honda = matcher.matched(Some("20772104")).unwrap();
+    assert_eq!(honda.navigation, Some(config));
+    let encoded = serde_json::to_value(honda).unwrap();
+    assert_eq!(
+        encoded["navigation"],
+        serde_json::json!({
+            "retrigger_on_new_route": true,
+            "stale_subscription_timeout_ms": 1500
+        })
+    );
+    assert_eq!(serde_json::from_value::<Profile>(encoded).unwrap(), *honda);
+    let custom = Profile::new("demo", "Demo");
+    assert_eq!(custom.navigation, None);
+    assert_eq!(custom.with_navigation(config).navigation, Some(config));
 }
