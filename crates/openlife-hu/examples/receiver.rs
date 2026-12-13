@@ -1,0 +1,98 @@
+//! Run on a trusted network. Redirect stdout to a file or an H.264 player.
+use anyhow::{bail, Context, Result};
+use openlife_hu::{Config, Event};
+use std::{
+    io::{self, Write},
+    net::{IpAddr, Ipv4Addr},
+    sync::mpsc,
+    thread,
+    time::Duration,
+};
+use tokio::{net::UdpSocket, time::timeout};
+
+async fn discover(socket: UdpSocket) -> io::Result<IpAddr> {
+    let mut packet = [0; 12];
+    loop {
+        let (n, source) = socket.recv_from(&mut packet).await?;
+        if &packet[..n] == b"CarlifeHost" {
+            return Ok(source.ip());
+        }
+    }
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<()> {
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    let host = match args.as_slice() {
+        [flag, ip] if flag == "--host" => ip.parse()?,
+        [flag] if flag == "--discover" => {
+            let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 7999)).await?;
+            timeout(Duration::from_secs(10), discover(socket))
+                .await
+                .context("no CarlifeHost beacon on UDP 7999")??
+        }
+        _ => bail!("usage: receiver (--host IP | --discover) > video.h264"),
+    };
+    eprintln!("Connecting to {host}");
+    let connection = openlife_tcp::connect(
+        openlife_tcp::default_addresses(host),
+        Duration::from_secs(5),
+    )
+    .await?;
+    let (commands, rx) = tokio::sync::mpsc::channel(1);
+    let (frames, output) = mpsc::sync_channel::<Vec<u8>>(8);
+    let writer = thread::spawn(move || -> io::Result<()> {
+        let mut stdout = io::stdout().lock();
+        for frame in output {
+            stdout.write_all(&frame)?;
+            stdout.flush()?;
+        }
+        Ok(())
+    });
+    let mut output_error = None;
+    let mut commands = Some(commands);
+    let result = openlife_hu::run(connection, Config::default(), rx, |event| match event {
+        Event::Ready { video, .. } => eprintln!(
+            "{}x{} @ {} fps",
+            video.width, video.height, video.frame_rate
+        ),
+        Event::Video { data, .. } if commands.is_some() => {
+            if let Err(error) = frames.try_send(data) {
+                output_error = Some(error);
+                commands.take();
+            }
+        }
+        Event::Audio(_) | Event::Video { .. } => (),
+    })
+    .await;
+    drop(frames);
+    if let Some(mpsc::TrySendError::Full(_)) = output_error {
+        bail!("video output stalled");
+    }
+    writer
+        .join()
+        .expect("video writer panicked")
+        .context("write H.264 to stdout")?;
+    result
+}
+
+#[tokio::test]
+async fn discovery_requires_exact_beacon() {
+    let receiver = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let addr = receiver.local_addr().unwrap();
+    let phone = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    phone.send_to(b"CarlifeHost!", addr).await.unwrap();
+    let discovery = discover(receiver);
+    tokio::pin!(discovery);
+    assert!(timeout(Duration::from_millis(30), &mut discovery)
+        .await
+        .is_err());
+    phone.send_to(b"CarlifeHost", addr).await.unwrap();
+    assert_eq!(
+        timeout(Duration::from_secs(1), discovery)
+            .await
+            .unwrap()
+            .unwrap(),
+        addr.ip()
+    );
+}
