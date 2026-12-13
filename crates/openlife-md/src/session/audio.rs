@@ -27,6 +27,24 @@ pub enum AudioCommand {
     VrStop,
 }
 
+impl AudioCommand {
+    pub(super) fn validate(&self) -> bool {
+        match self {
+            Self::VrInit { rate, channels }
+                if *rate == 0 || *rate > i32::MAX as u32 || *channels == 0 =>
+            {
+                tracing::warn!(rate, channels, "invalid VR playback format");
+                false
+            }
+            Self::VrData { data, .. } if data.len() > frame::max_body(frame::VR) as usize => {
+                tracing::warn!(bytes = data.len(), "PCM exceeds VR channel limit");
+                false
+            }
+            _ => true,
+        }
+    }
+}
+
 impl<W: Sender> Session<'_, W> {
     pub(super) async fn audio_command(&mut self, command: AudioCommand) -> Result<()> {
         use AudioCommand::*;
@@ -48,18 +66,10 @@ impl<W: Sender> Session<'_, W> {
                 self.vr_module = state;
             }
             VrInit { rate, channels } => {
-                if rate == 0 || rate > i32::MAX as u32 || channels == 0 {
-                    tracing::warn!(rate, channels, "invalid VR playback format");
-                    return Ok(());
-                }
                 self.confirm(VR_INIT, 0, &proto::media_init(rate, channels))
                     .await?;
             }
             VrData { timestamp_ms, data } => {
-                if data.len() > frame::max_body(frame::VR) as usize {
-                    tracing::warn!(bytes = data.len(), "PCM exceeds VR channel limit");
-                    return Ok(());
-                }
                 self.confirm(VR_DATA, timestamp_ms, &data).await?;
             }
             VrStop => self.confirm(VR_STOP, 0, &[]).await?,

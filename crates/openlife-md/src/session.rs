@@ -294,6 +294,9 @@ pub(crate) async fn serve(
                     inbound_while_waiting = 0;
                     match command {
                         Some(HostCommand::Audio(command)) => {
+                            if !command.validate() {
+                                continue;
+                            }
                             if !host_voice {
                                 session.close_voice().await?;
                                 host_voice = true;
