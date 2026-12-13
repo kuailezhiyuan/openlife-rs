@@ -30,6 +30,7 @@ mod subscriptions;
 use crate::link::{Event, Location};
 use crate::machine::Machine;
 use crate::outlet::{Frame, Video};
+use crate::policy::{Policy, PolicyPatch};
 use crate::ports::Ports;
 use crate::report::{Geometry, Physical, Report, Statistic};
 use openlife_proto::auth;
@@ -175,6 +176,9 @@ pub(crate) async fn serve(
     tokio::pin!(incoming);
 
     let mut session = Session {
+        policy_rx: ports.delegate.policy_updates(),
+        runtime_policy: PolicyPatch::default(),
+        effective_policy: Policy::default(),
         subscriptions: subscriptions::State::new(ports.delegate.subscriptions()),
         writer,
         set_clock,
@@ -220,6 +224,8 @@ pub(crate) async fn serve(
         status: ports.report.clone(),
     };
 
+    session.refresh_policy().await?;
+
     // A car that has configured the pipe and then said nothing is either one
     // that never opened it or one that is waiting for this side to speak first,
     // and from here the two look the same: a read that waits for ever. One
@@ -237,6 +243,11 @@ pub(crate) async fn serve(
         let deadline = session.next_tick;
         let prompt_idle = session.nav_deadline;
         tokio::select! {
+            changed = policy_changed(&mut session.policy_rx) => {
+                if changed {
+                    session.refresh_policy().await?;
+                }
+            }
             turn = session.subscriptions.next_turn() => {
                 session.send(NEXT_TURN,&turn?.encode()).await?;
             }
@@ -540,6 +551,20 @@ async fn prompt_idle_after(deadline: Option<Instant>) {
     }
 }
 
+/// Disable this branch when the publisher goes away. The session retains
+/// the last snapshot even if the channel is learned after the close.
+async fn policy_changed(rx: &mut Option<watch::Receiver<PolicyPatch>>) -> bool {
+    let Some(updates) = rx else {
+        return std::future::pending().await;
+    };
+    if let Err(error) = updates.changed().await {
+        tracing::info!(%error, "carlife.policy_updates_closed");
+        *rx = None;
+        return false;
+    }
+    true
+}
+
 /// The same, for what the phone is playing.
 async fn recv_playing(playing: &mut Option<mpsc::Receiver<NowPlaying>>) -> Option<NowPlaying> {
     match playing {
@@ -564,6 +589,9 @@ struct Playhead {
 }
 
 struct Session<'a, W: Sender> {
+    policy_rx: Option<watch::Receiver<PolicyPatch>>,
+    runtime_policy: PolicyPatch,
+    effective_policy: Policy,
     subscriptions: subscriptions::State,
     set_clock: Option<fn(u64)>,
     writer: W,
@@ -904,6 +932,7 @@ impl<W: Sender> Session<'_, W> {
                 // soon as its number arrives, so neither order leaves it
                 // waiting.
                 self.car_channel = Some(info.channel.to_string());
+                self.refresh_policy().await?;
                 if self.up {
                     self.judge().await?;
                 }
@@ -1892,6 +1921,36 @@ impl<W: Sender> Session<'_, W> {
         self.send(MODULE_STATUS, &body).await
     }
 
+    async fn refresh_policy(&mut self) -> Result<()> {
+        let host = self
+            .ports
+            .delegate
+            .policy_override(self.car_channel.as_deref());
+        if let Some(rx) = &mut self.policy_rx {
+            self.runtime_policy = *rx.borrow_and_update();
+        }
+        let policy = Policy::resolve(host, self.runtime_policy);
+        if policy == self.effective_policy {
+            return Ok(());
+        }
+        tracing::info!(
+            previous_bytes = self.effective_policy.max_artwork_bytes,
+            max_artwork_bytes = policy.max_artwork_bytes,
+            "carlife.policy_changed"
+        );
+        self.effective_policy = policy;
+        if self
+            .art
+            .as_ref()
+            .is_some_and(|art| art.len() > policy.max_artwork_bytes)
+        {
+            self.art = None;
+            self.publish_cover();
+            self.write_media().await?;
+        }
+        Ok(())
+    }
+
     /// One thing the phone said it is playing, folded into what is known and
     /// then written out.
     ///
@@ -1909,6 +1968,16 @@ impl<W: Sender> Session<'_, W> {
     /// length says a new one has started — see the arm below for why that is
     /// the only moment at which a stale cover can be told from an early one.
     async fn send_playing(&mut self, item: NowPlaying) -> Result<()> {
+        // Media and a new snapshot can become ready in the same select round.
+        // Clearing a cached cover can itself await a write. Recheck after
+        // that write before accepting the queued media item.
+        while self
+            .policy_rx
+            .as_ref()
+            .is_some_and(|rx| *rx.borrow() != self.runtime_policy)
+        {
+            self.refresh_policy().await?;
+        }
         match item {
             NowPlaying::Track(update) => {
                 // A length is sent for a song and never for a change of play
@@ -1990,11 +2059,11 @@ impl<W: Sender> Session<'_, W> {
                 // program, so what arrives here is either small enough or not
                 // going to be. This is the backstop: the song still goes, the
                 // cover does not, and the message stays one the car can take.
-                if image.len() > proto::MAX_ARTWORK {
+                if image.len() > self.effective_policy.max_artwork_bytes {
                     tracing::warn!(
                         "carlife.media_cover_dropped bytes={} cap_bytes={}",
                         image.len(),
-                        proto::MAX_ARTWORK
+                        self.effective_policy.max_artwork_bytes
                     );
                     return Ok(());
                 }
@@ -2077,7 +2146,10 @@ impl<W: Sender> Session<'_, W> {
     /// which is what the phone itself sends in that case. A cover the phone sent
     /// has already been made to fit by the program.
     fn cover(&self) -> &[u8] {
-        self.art.as_deref().unwrap_or_default()
+        self.art
+            .as_deref()
+            .filter(|image| image.len() <= self.effective_policy.max_artwork_bytes)
+            .unwrap_or_default()
     }
 
     /// The whole of what is known about the song, as the car's one message.

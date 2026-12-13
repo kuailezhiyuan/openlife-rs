@@ -17,6 +17,7 @@ openlife-proto.workspace = true
 anyhow.workspace = true
 chrono.workspace = true
 futures-util.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["sync", "time", "macros", "rt"] }
 tracing.workspace = true

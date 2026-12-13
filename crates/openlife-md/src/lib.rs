@@ -5,6 +5,7 @@ pub mod channels;
 pub mod link;
 pub mod machine;
 pub mod outlet;
+pub mod policy;
 pub mod report;
 
 #[cfg(all(target_os = "linux", feature = "functionfs"))]
@@ -16,4 +17,5 @@ pub mod session;
 #[cfg(all(target_os = "linux", feature = "functionfs"))]
 pub use functionfs::Md;
 pub use openlife_proto::*;
+pub use policy::{Policy, PolicyPatch};
 pub use ports::Ports;

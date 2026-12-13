@@ -1,4 +1,5 @@
 use super::*;
+mod policy;
 mod protocol;
 
 use crate::link::{Delegate, Input, Location};
@@ -132,7 +133,7 @@ impl crate::link::Voice for Mic {
 /// `watched`.
 fn ports<'a>(
     outlet: Arc<Outlet>,
-    watched: &'a Watched,
+    watched: &'a dyn Delegate,
     home: Arc<Notify>,
     report: Arc<Report>,
     location: Arc<dyn Location>,

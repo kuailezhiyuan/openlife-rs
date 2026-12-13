@@ -44,6 +44,18 @@ pub enum Event {
 
 /// What the host is told as the session runs.
 pub trait Delegate: Send + Sync {
+    /// Host defaults for this connection. The channel is unknown until
+    /// the head unit sends its statistics. Matching rules belong to the host.
+    fn policy_override(&self, _channel: Option<&str>) -> crate::policy::PolicyPatch {
+        crate::policy::PolicyPatch::default()
+    }
+
+    /// Called once per connection. Each value replaces the entire runtime
+    /// patch. Closing the sender retains the last snapshot for this session.
+    fn policy_updates(&self) -> Option<tokio::sync::watch::Receiver<crate::policy::PolicyPatch>> {
+        None
+    }
+
     /// Called synchronously on the session loop. Existing mapped commands
     /// still reach Input::press.
     fn event(&self, _event: Event) {}
