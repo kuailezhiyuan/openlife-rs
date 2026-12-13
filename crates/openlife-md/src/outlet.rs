@@ -22,6 +22,9 @@ use openlife_proto::now_playing::NowPlaying;
 /// that falls behind glitches instead of accumulating latency.
 const BACKLOG: usize = 8;
 
+// Keep room for Ended and the next Format behind a full burst of PCM.
+const MEDIA_CONTROL_SLOTS: usize = 2;
+
 /// Which drops are reported: every hundredth. One line is what says the queue
 /// is not keeping up — a line per frame says nothing a hundredth does not, and
 /// buries everything beside it.
@@ -411,7 +414,7 @@ pub struct Outlet {
 
 impl Outlet {
     pub fn new() -> Self {
-        let (media_tx, media_rx) = mpsc::channel(BACKLOG);
+        let (media_tx, media_rx) = mpsc::channel(BACKLOG + MEDIA_CONTROL_SLOTS);
         let (navi_tx, navi_rx) = mpsc::channel(BACKLOG);
         let (voice_tx, voice_rx) = mpsc::channel(BACKLOG);
         let (playing_tx, playing_rx) = mpsc::channel(BACKLOG);
@@ -581,18 +584,19 @@ impl Sink {
     fn send<T>(
         queue: &mpsc::Sender<T>,
         item: T,
+        keep_free: usize,
         channel: &str,
         no_reader: &AtomicBool,
         behind: &AtomicBool,
     ) {
-        match queue.try_send(item) {
-            Ok(()) => {}
+        match queue.try_reserve() {
+            Ok(permit) if queue.capacity() >= keep_free => permit.send(item),
             Err(mpsc::error::TrySendError::Closed(_)) => {
                 if !no_reader.swap(true, Ordering::Relaxed) {
                     tracing::warn!("carlife.outlet_dropped channel={channel} reason=no_reader");
                 }
             }
-            Err(mpsc::error::TrySendError::Full(_)) => {
+            Ok(_) | Err(mpsc::error::TrySendError::Full(_)) => {
                 if !behind.swap(true, Ordering::Relaxed) {
                     tracing::warn!("carlife.outlet_backlog_dropped channel={channel}");
                 }
@@ -624,9 +628,14 @@ impl Sink {
     }
 
     pub fn media(&self, item: Media) {
+        let keep_free = match item {
+            Media::Pcm { .. } => MEDIA_CONTROL_SLOTS,
+            Media::Format { .. } | Media::Ended => 0,
+        };
         Self::send(
             &self.media,
             item,
+            keep_free,
             "media",
             &self.no_media_reader,
             &self.media_behind,
@@ -637,6 +646,7 @@ impl Sink {
         Self::send(
             &self.navi,
             item,
+            0,
             "navi",
             &self.no_navi_reader,
             &self.navi_behind,
@@ -647,6 +657,7 @@ impl Sink {
         Self::send(
             &self.voice,
             item,
+            0,
             "voice",
             &self.no_voice_reader,
             &self.voice_behind,
