@@ -4,11 +4,10 @@ use openlife_hu::{Config, Event};
 use std::{
     io::{self, Write},
     net::{IpAddr, Ipv4Addr},
-    sync::mpsc,
     thread,
     time::Duration,
 };
-use tokio::{net::UdpSocket, time::timeout};
+use tokio::{net::UdpSocket, sync::mpsc, time::timeout};
 
 async fn discover(socket: UdpSocket) -> io::Result<IpAddr> {
     let mut packet = [0; 12];
@@ -40,10 +39,10 @@ async fn main() -> Result<()> {
     )
     .await?;
     let (commands, rx) = tokio::sync::mpsc::channel(1);
-    let (frames, output) = mpsc::sync_channel::<Vec<u8>>(8);
+    let (frames, mut output) = mpsc::channel::<Vec<u8>>(8);
     let writer = thread::spawn(move || -> io::Result<()> {
         let mut stdout = io::stdout().lock();
-        for frame in output {
+        while let Some(frame) = output.blocking_recv() {
             stdout.write_all(&frame)?;
             stdout.flush()?;
         }
@@ -51,7 +50,7 @@ async fn main() -> Result<()> {
     });
     let mut output_error = None;
     let mut commands = Some(commands);
-    let result = openlife_hu::run(connection, Config::default(), rx, |event| match event {
+    let session = openlife_hu::run(connection, Config::default(), rx, |event| match event {
         Event::Ready { video, .. } => eprintln!(
             "{}x{} @ {} fps",
             video.width, video.height, video.frame_rate
@@ -63,10 +62,10 @@ async fn main() -> Result<()> {
             }
         }
         Event::Audio(_) | Event::Video { .. } => (),
-    })
-    .await;
+    });
+    let result = until_output_closes(&frames, session).await;
     drop(frames);
-    if let Some(mpsc::TrySendError::Full(_)) = output_error {
+    if let Some(mpsc::error::TrySendError::Full(_)) = output_error {
         bail!("video output stalled");
     }
     writer
@@ -95,4 +94,32 @@ async fn discovery_requires_exact_beacon() {
             .unwrap(),
         addr.ip()
     );
+}
+
+async fn until_output_closes(
+    frames: &mpsc::Sender<Vec<u8>>,
+    session: impl std::future::Future<Output = Result<()>>,
+) -> Result<()> {
+    tokio::select! {
+        result = session => result,
+        () = frames.closed() => Ok(()), // The join below propagates the writer error.
+    }
+}
+
+#[tokio::test]
+async fn broken_pipe_stops_session_without_another_frame() {
+    let (frames, mut output) = mpsc::channel(1);
+    frames.try_send(vec![1]).unwrap();
+    let writer = tokio::spawn(async move {
+        assert_eq!(output.recv().await.unwrap(), [1]);
+        drop(output);
+    });
+    timeout(
+        Duration::from_secs(1),
+        until_output_closes(&frames, std::future::pending()),
+    )
+    .await
+    .expect("session still waiting for a frame")
+    .unwrap();
+    writer.await.unwrap();
 }
