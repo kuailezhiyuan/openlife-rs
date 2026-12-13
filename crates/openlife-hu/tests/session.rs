@@ -343,3 +343,30 @@ async fn usb_restarts_a_persistent_session_once() {
     drop(peer.commands);
     peer.task.await.unwrap().unwrap();
 }
+
+#[tokio::test(start_paused = true)]
+async fn queued_input_waits_for_start_and_duplicate_controls_are_idempotent() {
+    let mut peer = Peer::start().await;
+    peer.commands
+        .send(Command::Input(InputEvent::Key(14)))
+        .await
+        .unwrap();
+    peer.play().await;
+    assert_eq!(
+        InputEvent::decode(TOUCH_HARD_KEY, &peer.expect(TOUCH_HARD_KEY).await),
+        Some(InputEvent::Key(14))
+    );
+    for command in [
+        Command::Pause,
+        Command::Pause,
+        Command::Resume,
+        Command::Resume,
+    ] {
+        peer.commands.send(command).await.unwrap();
+    }
+    peer.expect(HU_VIDEO_ENCODER_PAUSE).await;
+    peer.expect(HU_VIDEO_ENCODER_START).await;
+    peer.expect(VIDEO_HEARTBEAT).await;
+    drop(peer.commands);
+    peer.task.await.unwrap().unwrap();
+}
