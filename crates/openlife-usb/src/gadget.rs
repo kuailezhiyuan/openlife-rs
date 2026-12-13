@@ -30,13 +30,8 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::sync::mpsc;
 
 use super::aio::{Context as AioContext, IoEvent};
-use openlife_proto::auth;
-use crate::desc;
-use super::session;
 use super::usb::{Endpoints, Usb};
-use crate::report::Report;
-use crate::ports::Ports;
-use crate::machine::Machine;
+use crate::{arrivals::Arrivals, desc};
 
 /// How long to let the answer to `start accessory` land before the device is
 /// taken away. The transfer is closed by `complete`, and the host takes its
@@ -77,73 +72,43 @@ enum Event {
     Disabled,
 }
 
-/// The CarLife half, ready to present itself to a head unit.
-///
-/// Built by the program and run in a task of its own: what it does is answer a
-/// car, and the car decides when that is.
-pub struct Md<'a> {
-    settings: &'a Machine,
-    ports: &'a Ports<'a>,
-    replug: mpsc::Receiver<()>,
-    /// The key the car's challenge is answered with, parsed by the program.
-    ///
-    /// Once rather than per session: it is one key, and a car plugged out and
-    /// back in finds what the session before it had. `None` is a caller that
-    /// holds no key it could read, which leaves the car unauthenticated rather
-    /// than failed — the challenge is skipped, the head unit asks again in half
-    /// a minute, and the streams run either way.
-    auth: Option<auth::Signer>,
+/// Hooks for the device owner. Called from the control task, so never block.
+pub trait Observer: Send + Sync + 'static {
+    fn protocol(&self, version: u16);
+    fn identify(&self, index: usize, value: String);
+    fn enumerated(&self, active: bool);
+    fn waiting_for_session(&self) -> bool;
 }
 
-impl<'a> Md<'a> {
-    pub fn new(
-        settings: &'a Machine,
-        ports: &'a Ports<'a>,
-        replug: mpsc::Receiver<()>,
-        auth: Option<auth::Signer>,
-    ) -> Self {
-        Self {
-            settings,
-            ports,
-            replug,
-            auth,
-        }
-    }
+/// Owns one gadget and its control, manual replug and retry tasks.
+pub struct FunctionFs {
+    usb: Usb,
+    from_car: fs::File,
+    to_car: fs::File,
+    events: mpsc::Receiver<Event>,
+    observer: Arc<dyn Observer>,
+    tasks: tokio::task::JoinSet<Result<()>>,
+}
 
-    /// Runs one CarLife session after another over the device this program
-    /// composed.
-    ///
-    /// The device stays up for the life of the process, so a session that ends
-    /// leaves it ready for the next head unit rather than needing to be rebuilt.
-    pub async fn serve(self) -> Result<()> {
-        let Self {
-            settings,
-            ports,
-            mut replug,
-            auth,
-        } = self;
-        let identity = desc::Identity::accessory(&settings.name, &settings.vendor);
-        let (usb, endpoints) = Usb::open(&identity)?;
+impl FunctionFs {
+    pub fn open(
+        identity: &desc::Identity,
+        mut replug: mpsc::Receiver<()>,
+        observer: Arc<dyn Observer>,
+    ) -> Result<Self> {
+        let mut tasks = tokio::task::JoinSet::new();
+        let (usb, endpoints) = Usb::open(identity)?;
         let Endpoints {
             control,
             from_car,
             to_car,
         } = endpoints;
-        // A device that is on the controller and not yet enumerated is a cable, a
-        // port or a car, and saying so is what makes "nothing is happening" mean
-        // something specific.
-        ports.report.with(|s| {
-            s.carlife.usb.controller = Some(usb.controller().to_string());
-            s.carlife.usb.enumerated = Some(false);
-        });
-        describe_identity(&ports.report, &identity);
-
         // The form is not something a head unit asks for here, so it is said
         // once, where the device is put on the bus.
         tracing::info!("usb.accessory_mode state=on");
         tracing::info!("usb.waiting_for_host");
 
-        let (events_tx, mut events_rx) = mpsc::channel(4);
+        let (events_tx, events_rx) = mpsc::channel(4);
         // When the last edge was given to a car that asked for the accessory
         // form. Kept where the answers are given, since that is the only place
         // that asks.
@@ -153,11 +118,11 @@ impl<'a> Md<'a> {
         // which is what tokio's blocking pool is for. The device goes back to
         // `serve` and is cloned here because an answer to one of the three
         // requests can put it off the bus and back.
-        let controlling = tokio::spawn(control_loop(
+        tasks.spawn(control_loop(
             usb.clone(),
             tokio::fs::File::from_std(control),
             events_tx,
-            ports.report.clone(),
+            observer.clone(),
             edges,
         ));
 
@@ -165,13 +130,14 @@ impl<'a> Md<'a> {
         // reported — see `usb::Usb::link` — and a replug is asked for through the
         // same handle.
         let bus = usb.clone();
-        tokio::spawn(async move {
+        tasks.spawn(async move {
             while replug.recv().await.is_some() {
                 tracing::info!("usb.replug action=disconnect");
                 if let Err(e) = bus.replug().await {
                     tracing::error!("usb.replug_failed err={e:#}");
                 }
             }
+            Ok(())
         });
 
         // A car that came up after this program did missed the attach, and a car
@@ -179,8 +145,8 @@ impl<'a> Md<'a> {
         // there is. Until a session is up, the device is put back on the bus on
         // this beat — which is the attach it missed, once every `RETRY`.
         let bouncing = usb.clone();
-        let state = ports.report.clone();
-        tokio::spawn(async move {
+        let state = observer.clone();
+        tasks.spawn(async move {
             let mut tick = tokio::time::interval(RETRY);
             // A replug takes half a second, and the ticks it covers are not owed:
             // catching up on them would be a second replug in a row.
@@ -189,7 +155,7 @@ impl<'a> Md<'a> {
                 tick.tick().await;
                 // Nothing has been enumerated, so there is no car to make look
                 // again, and one is talking, so there is nothing to fix.
-                if !state.usb_enumerated() || state.session_up() {
+                if !state.waiting_for_session() {
                     continue;
                 }
                 tracing::info!("usb.replug reason=no_carlife_session");
@@ -199,65 +165,47 @@ impl<'a> Md<'a> {
             }
         });
 
-        while let Some(event) = events_rx.recv().await {
-            match event {
-                // A session starts the moment a head unit has configured the
-                // device, and nothing here waits for a greeting first: an
-                // accessory is what the car came to find. Until the car says the
-                // first thing on the channel a session is silent, so a car that
-                // configured the device and has not spoken yet costs nothing.
-                Event::Enabled => {
-                    ports.report.with(|s| s.carlife.usb.enumerated = Some(true));
-                    match bulk(&from_car, &to_car) {
-                        Ok(pair) => {
-                            // What the car negotiated, beside the fact that it
-                            // configured the device: the two are what a session that
-                            // never says anything has to be read against.
-                            tracing::info!("usb.enumerated action=start_session {}", usb.link());
-                            // The page can change the size while the program runs, so
-                            // it is read again for each session.
-                            let mut settings = settings.clone();
-                            settings.screen = ports.delegate.screen_chosen();
-                            settings.physical = ports.delegate.physical();
-                            if let Err(e) =
-                                session::run(pair, &settings, auth.clone(), ports).await
-                            {
-                                // A session that ends because the device left the
-                                // bus is not one that failed: every transfer on a
-                                // disabled endpoint comes back with `ESHUTDOWN`, and
-                                // what took the device away — a replug, or the car
-                                // unplugging — reports itself where it happens.
-                                if !off_bus(&e) {
-                                    tracing::warn!("usb.session_failed err={e:#}");
-                                }
-                            }
-                        }
-                        Err(e) => tracing::error!("usb.endpoints_unusable err={e:#}"),
-                    }
+        Ok(Self {
+            usb,
+            from_car,
+            to_car,
+            events: events_rx,
+            observer,
+            tasks,
+        })
+    }
+
+    pub fn controller(&self) -> &str {
+        self.usb.controller()
+    }
+
+    /// Wait for enumeration and return one duplex bulk endpoint pair.
+    pub async fn accept(&mut self) -> Result<Option<Bulk>> {
+        loop {
+            tokio::select! {
+                result = self.tasks.join_next(), if !self.tasks.is_empty() => {
+                    result.expect("nonempty task set")??;
                 }
-                Event::Disabled => {
-                    ports.report.with(|s| s.carlife.usb.enumerated = Some(false));
-                    tracing::info!("usb.host_gone");
+                event = self.events.recv() => match event {
+                    Some(Event::Enabled) => {
+                        self.observer.enumerated(true);
+                        match bulk(&self.from_car, &self.to_car) {
+                            Ok(pair) => {
+                                tracing::info!("usb.enumerated action=start_session {}", self.usb.link());
+                                return Ok(Some(pair));
+                            }
+                            Err(e) => tracing::error!("usb.endpoints_unusable err={e:#}"),
+                        }
+                    }
+                    Some(Event::Disabled) => {
+                        self.observer.enumerated(false);
+                        tracing::info!("usb.host_gone");
+                    }
+                    None => return Ok(None),
                 }
             }
         }
-
-        controlling.abort();
-        tracing::info!("usb.control_closed");
-        Ok(())
     }
-}
-
-/// Whether a session ended because the device left the bus.
-///
-/// FunctionFS answers every transfer on an endpoint that is no longer active with
-/// `ESHUTDOWN`, whether the host went away or the gadget was unbound for a
-/// replug; there is no third way to get it. So this is the pipe ending, not a
-/// fault in it.
-fn off_bus(e: &anyhow::Error) -> bool {
-    e.root_cause()
-        .downcast_ref::<io::Error>()
-        .is_some_and(|e| e.raw_os_error() == Some(libc::ESHUTDOWN))
 }
 
 /// Reads the control endpoint for the life of the process.
@@ -269,9 +217,9 @@ async fn control_loop(
     usb: Usb,
     mut ep0: tokio::fs::File,
     events: mpsc::Sender<Event>,
-    status: Arc<Report>,
+    status: Arc<dyn Observer>,
     edges: Arc<Mutex<Option<Instant>>>,
-) {
+) -> Result<()> {
     loop {
         // The whole event is twelve bytes: the eight of a `usb_ctrlrequest`, the
         // type, and three of padding. Read as bytes and unpacked by hand, so
@@ -281,17 +229,17 @@ async fn control_loop(
             // Not a quiet ending: this endpoint is the only way a head unit
             // reaches us, so its loss is the loss of the CarLife half.
             tracing::warn!("usb.control_read_failed err={e:#}");
-            return;
+            return Ok(());
         }
         match raw[8] {
             EVENT_ENABLE => {
-                let _ = events.send(Event::Enabled).await;
+                events.send(Event::Enabled).await?;
             }
             EVENT_DISABLE => {
-                let _ = events.send(Event::Disabled).await;
+                events.send(Event::Disabled).await?;
             }
             EVENT_SETUP => {
-                if let Err(e) = answer(&usb, &mut ep0, &raw, &status, &edges).await {
+                if let Err(e) = answer(&usb, &mut ep0, &raw, status.as_ref(), &edges).await {
                     tracing::warn!("usb.control_unanswered err={e:#}")
                 }
             }
@@ -312,10 +260,11 @@ async fn answer(
     usb: &Usb,
     ep0: &mut tokio::fs::File,
     raw: &[u8; 12],
-    status: &Report,
+    status: &dyn Observer,
     edges: &Mutex<Option<Instant>>,
 ) -> Result<()> {
-    let setup = desc::Setup::decode(raw).ok_or_else(|| anyhow!("a setup event with no setup packet"))?;
+    let setup =
+        desc::Setup::decode(raw).ok_or_else(|| anyhow!("a setup event with no setup packet"))?;
     received(&setup);
 
     match setup.accessory() {
@@ -326,7 +275,7 @@ async fn answer(
             // Nothing may be left buffered: the host is sitting on a control
             // transfer that this is the answer to.
             ep0.flush().await?;
-            status.with(|s| s.carlife.aoa_version = Some(desc::AOA_VERSION));
+            status.protocol(desc::AOA_VERSION);
             exchange(&setup, format_args!("version={}", desc::AOA_VERSION));
             Ok(())
         }
@@ -340,11 +289,7 @@ async fn answer(
             // they are worth keeping: they are the only description of the head
             // unit anything here ever sees. They go to the page and no further —
             // the device keeps the name it enumerated under.
-            status.with(|s| {
-                if let Some(slot) = s.carlife.asked.get_mut(index) {
-                    *slot = Some(text);
-                }
-            });
+            status.identify(index, text);
             Ok(())
         }
         // "Switch to accessory mode and re-enumerate."
@@ -385,7 +330,9 @@ async fn answer(
                 // how FunctionFS is told to refuse it, which is a stall — the
                 // answer USB has for a request a device does not implement.
                 let mut refused = [0u8; 1];
-                let _ = ep0.read(&mut refused).await;
+                if let Err(e) = ep0.read(&mut refused).await {
+                    tracing::debug!("usb.control_stall err={e:#}");
+                }
                 exchange(&setup, format_args!("result=refused"));
             } else {
                 complete(ep0).await?;
@@ -454,28 +401,13 @@ async fn complete(ep0: &mut tokio::fs::File) -> Result<()> {
 /// that asks it again — on every attach, say — would be put off the bus and back
 /// each time, and a device that keeps leaving is worse than one that never did.
 fn give_edge(last: &Mutex<Option<Instant>>) -> bool {
-    let mut slot = last.lock().unwrap_or_else(|e| e.into_inner());
+    let mut slot = last.lock().expect("USB edge lock poisoned");
     let now = Instant::now();
     if slot.is_some_and(|at| now.duration_since(at) < SWITCH_GAP) {
         return false;
     }
     *slot = Some(now);
     true
-}
-
-/// The numbers and strings of the device descriptor, as a host reads them.
-///
-/// Reported once, where the device is put on the bus: it has one form, and a
-/// head unit reads it off the wire before this program has heard from it.
-fn describe_identity(status: &Report, identity: &desc::Identity) {
-    status.with(|s| {
-        s.carlife.accessory = true;
-        s.carlife.usb.vid = Some(identity.vid);
-        s.carlife.usb.pid = Some(identity.pid);
-        s.carlife.usb.manufacturer = Some(identity.manufacturer.clone());
-        s.carlife.usb.product = Some(identity.product.clone());
-        s.carlife.usb.serial = Some(identity.serial.clone());
-    });
 }
 
 /// How much one read on the car's endpoint asks for.
@@ -531,7 +463,9 @@ fn read_ahead(source: fs::File) -> io::Result<Arrivals> {
         .spawn(move || {
             let fd = source.as_raw_fd();
             if let Err(e) = fill(fd, &tx) {
-                let _ = tx.blocking_send(Err(e));
+                if let Err(undelivered) = tx.blocking_send(Err(e)) {
+                    tracing::debug!("usb.reader_closed err={:?}", undelivered.0);
+                }
             }
         })?;
     Ok(Arrivals {
@@ -543,10 +477,10 @@ fn read_ahead(source: fs::File) -> io::Result<Arrivals> {
 
 /// Keeps `AHEAD` reads outstanding and hands each one over as it finishes.
 fn fill(fd: RawFd, tx: &mpsc::Sender<io::Result<Vec<u8>>>) -> io::Result<()> {
-    let ctx = AioContext::new(AHEAD)?;
-    // One buffer per request. A buffer belongs to the kernel from the moment it
-    // is submitted until its event comes back.
+    // Rust drops locals in reverse order. Destroy the context and drain
+    // outstanding kernel reads before freeing their buffers on every exit.
     let mut buffers: Vec<Vec<u8>> = (0..AHEAD).map(|_| vec![0u8; READ_SIZE]).collect();
+    let ctx = AioContext::new(AHEAD)?;
     for (slot, buffer) in buffers.iter_mut().enumerate() {
         ctx.submit(fd, buffer, slot as u64)?;
     }
@@ -569,57 +503,15 @@ fn fill(fd: RawFd, tx: &mpsc::Sender<io::Result<Vec<u8>>>) -> io::Result<()> {
             let mut arrived = std::mem::replace(&mut buffers[slot], vec![0u8; READ_SIZE]);
             arrived.truncate(event.res as usize);
             ctx.submit(fd, &mut buffers[slot], slot as u64)?;
-            if tx.blocking_send(Ok(arrived)).is_err() {
+            if let Err(e) = tx.blocking_send(Ok(arrived)) {
+                tracing::debug!("usb.consumer_closed err={e}");
                 return Ok(());
             }
         }
     }
 }
 
-/// What the reading thread has handed over and nobody has taken yet.
-struct Arrivals {
-    pieces: mpsc::Receiver<io::Result<Vec<u8>>>,
-    /// The piece being consumed, and how much of it has been.
-    pending: Vec<u8>,
-    at: usize,
-}
-
-impl AsyncRead for Arrivals {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        cx: &mut TaskContext<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        let me = self.get_mut();
-        let room = buf.remaining();
-        if room == 0 {
-            return Poll::Ready(Ok(()));
-        }
-        // A caller reading a header asks for eight bytes, and the piece in hand
-        // is a whole packet: the rest of it stays here for the read after.
-        if me.at < me.pending.len() {
-            let taken = room.min(me.pending.len() - me.at);
-            buf.put_slice(&me.pending[me.at..me.at + taken]);
-            me.at += taken;
-            return Poll::Ready(Ok(()));
-        }
-        match me.pieces.poll_recv(cx) {
-            Poll::Ready(Some(Ok(piece))) => {
-                let taken = room.min(piece.len());
-                buf.put_slice(&piece[..taken]);
-                me.pending = piece;
-                me.at = taken;
-                Poll::Ready(Ok(()))
-            }
-            Poll::Ready(Some(Err(e))) => Poll::Ready(Err(e)),
-            // Nothing filled and nothing left: the end of the stream.
-            Poll::Ready(None) => Poll::Ready(Ok(())),
-            Poll::Pending => Poll::Pending,
-        }
-    }
-}
-
-struct Bulk {
+pub struct Bulk {
     from_car: Arrivals,
     to_car: tokio::fs::File,
 }
@@ -653,56 +545,5 @@ impl AsyncWrite for Bulk {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    use openlife_proto::frame;
-
-    /// A reader holding a queue that can be filled the way the reading thread
-    /// fills it.
-    fn fed(pieces: Vec<Vec<u8>>) -> Arrivals {
-        let (tx, pieces_rx) = mpsc::channel(pieces.len().max(1));
-        for piece in pieces {
-            tx.try_send(Ok(piece)).expect("room for it");
-        }
-        drop(tx);
-        Arrivals {
-            pieces: pieces_rx,
-            pending: Vec::new(),
-            at: 0,
-        }
-    }
-
-    fn message() -> Vec<u8> {
-        frame::encode(frame::CMD, 0x0001_8001, 0, &[0x08, 0x03, 0x10, 0x00])
-    }
-
-    #[tokio::test]
-    async fn a_body_in_its_own_read_is_joined_to_its_header() {
-        // A head unit writes the eight-byte outer header and then the message
-        // as two transfers, so two reads. Where one read ends must not matter.
-        let message = message();
-        let mut reader = fed(vec![
-            frame::outer_head(frame::CMD, message.len()).to_vec(),
-            message.clone(),
-        ]);
-
-        let chunk = frame::read_chunk(&mut reader).await.unwrap().expect("a chunk");
-        assert_eq!(chunk.channel, frame::CMD);
-        assert_eq!(chunk.body, message);
-    }
-
-    #[tokio::test]
-    async fn a_header_is_taken_out_of_a_read_that_carries_more() {
-        // The other half: whatever a read brought in and the caller did not
-        // want stays for the read after it, rather than being dropped.
-        let message = message();
-        let mut both = frame::outer_head(frame::CMD, message.len()).to_vec();
-        both.extend_from_slice(&message);
-        let mut reader = fed(vec![both]);
-
-        let chunk = frame::read_chunk(&mut reader).await.unwrap().expect("a chunk");
-        assert_eq!(chunk.channel, frame::CMD);
-        assert_eq!(chunk.body, message);
-    }
-}
+#[path = "../tests/gadget/mod.rs"]
+mod tests;

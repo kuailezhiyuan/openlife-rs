@@ -5,6 +5,7 @@ pub mod names;
 pub mod now_playing;
 pub mod press;
 pub mod proto;
+pub mod transport;
 
 pub use auth::Signer;
 pub use frame::{Chunk, Message};

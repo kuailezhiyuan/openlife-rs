@@ -98,7 +98,9 @@ impl Usb {
                 // its function stays registered and its directory will not go.
                 // Leaving nothing behind is what makes a start that failed a
                 // start that can be tried again.
-                let _ = Self::clear();
+                if let Err(cleanup) = Self::clear() {
+                    tracing::error!("usb.setup_cleanup_failed err={cleanup:#}");
+                }
                 return Err(e);
             }
         };
@@ -125,10 +127,12 @@ impl Usb {
         // One configuration, and one function in it. The name `c.1` is not
         // written down anywhere else.
         let strings = self.root.join("configs/c.1/strings/0x409");
-        fs::create_dir_all(&strings)
-            .with_context(|| format!("creating {}", strings.display()))?;
+        fs::create_dir_all(&strings).with_context(|| format!("creating {}", strings.display()))?;
         self.attribute(&strings.join("configuration"), &identity.serial)?;
-        self.attribute(&self.root.join("configs/c.1/MaxPower"), &MAX_POWER_MA.to_string())?;
+        self.attribute(
+            &self.root.join("configs/c.1/MaxPower"),
+            &MAX_POWER_MA.to_string(),
+        )?;
 
         // The FunctionFS function, linked into the configuration. Left empty on
         // purpose: what goes into it is written below, and the instance is not
@@ -184,7 +188,10 @@ impl Usb {
         // configfs reads the empty line as "off the controller".
         match fs::write(self.root.join("UDC"), b"\n") {
             Ok(()) => Ok(()),
-            Err(e) if e.raw_os_error() == Some(libc::ENODEV) => Ok(()),
+            Err(e) if e.raw_os_error() == Some(libc::ENODEV) => {
+                tracing::debug!("usb.already_unbound err={e}");
+                Ok(())
+            }
             Err(e) => Err(e).with_context(|| format!("unbinding {}", self.root.display())),
         }
     }
@@ -202,7 +209,7 @@ impl Usb {
                     Some(name) => format!(" by {name}"),
                     None => ", and no gadget in configfs claims it".to_string(),
                 };
-                Err(anyhow!("{} is already held{who}", self.controller))
+                Err(e).with_context(|| format!("{} is already held{who}", self.controller))
             }
             Err(e) => Err(e).with_context(|| {
                 format!(
@@ -217,13 +224,18 @@ impl Usb {
     /// descriptor. None of them says what the device is: that comes from the
     /// descriptors in `desc`, which stay the same in both forms.
     fn write_identity(&self, identity: &Identity) -> Result<()> {
-        self.attribute(&self.root.join("idVendor"), &format!("{:#06x}", identity.vid))?;
-        self.attribute(&self.root.join("idProduct"), &format!("{:#06x}", identity.pid))?;
+        self.attribute(
+            &self.root.join("idVendor"),
+            &format!("{:#06x}", identity.vid),
+        )?;
+        self.attribute(
+            &self.root.join("idProduct"),
+            &format!("{:#06x}", identity.pid),
+        )?;
         self.attribute(&self.root.join("bcdUSB"), "0x0200")?;
 
         let strings = self.root.join("strings/0x409");
-        fs::create_dir_all(&strings)
-            .with_context(|| format!("creating {}", strings.display()))?;
+        fs::create_dir_all(&strings).with_context(|| format!("creating {}", strings.display()))?;
         self.attribute(&strings.join("serialnumber"), &identity.serial)?;
         self.attribute(&strings.join("manufacturer"), &identity.manufacturer)?;
         self.attribute(&strings.join("product"), &identity.product)?;
@@ -264,7 +276,10 @@ impl Usb {
         let field = |name: &str| {
             fs::read_to_string(dir.join(name))
                 .map(|s| s.trim().to_string())
-                .unwrap_or_else(|_| "unknown".to_string())
+                .unwrap_or_else(|e| {
+                    tracing::debug!("usb.link_field_unavailable field={name} err={e}");
+                    "unknown".to_string()
+                })
         };
         format!("speed={} state={}", field("current_speed"), field("state"))
     }
@@ -285,12 +300,17 @@ impl Usb {
         let link = Path::new(CONTROLLER_DIR).join(&self.controller);
         // The attribute belongs to the controller rather than to the gadget: the
         // class link points into the controller's directory, a level or two below.
-        let mode = fs::canonicalize(link).ok().and_then(|dir| {
-            dir.ancestors()
-                .take(4)
-                .map(|dir| dir.join("mode"))
-                .find(|path| path.is_file())
-        });
+        let mode = fs::canonicalize(&link)
+            .inspect_err(|e| {
+                tracing::debug!("usb.mode_path_unavailable path={} err={e}", link.display())
+            })
+            .ok()
+            .and_then(|dir| {
+                dir.ancestors()
+                    .take(4)
+                    .map(|dir| dir.join("mode"))
+                    .find(|path| path.is_file())
+            });
         let Some(mode) = mode else {
             // Not a musb controller, or a kernel that offers no choice. There is
             // nothing here to undo, and a board that needs none is the usual
@@ -317,7 +337,9 @@ impl Usb {
         }
         // Off the controller first, so the endpoints the mount is holding stop
         // being used, and so the tree below can be removed at all.
-        let _ = fs::write(root.join("UDC"), b"\n");
+        if let Err(e) = fs::write(root.join("UDC"), b"\n") {
+            tracing::debug!("usb.cleanup_unbind path={} err={e}", root.display());
+        }
         unmount_functionfs();
         // What has to work: a gadget takes the groups configfs made for it with
         // it, so this is the one removal whose failure means something is still
@@ -337,6 +359,10 @@ impl Usb {
                     break;
                 }
                 Err(e) => {
+                    tracing::debug!(
+                        "usb.cleanup_rmdir path={} attempt={attempt} err={e}",
+                        root.display()
+                    );
                     refused = Some(e);
                     if attempt + 1 < CLEAR_ATTEMPTS {
                         std::thread::sleep(CLEAR_RETRY);
@@ -361,7 +387,9 @@ impl Usb {
     /// which holds the controller. It has to go before a gadget of ours can bind,
     /// and nothing else on a board like this is using it.
     fn evict_squatter() -> Result<()> {
-        let modules = fs::read_to_string("/proc/modules").unwrap_or_default();
+        let modules = fs::read_to_string("/proc/modules")
+            .inspect_err(|e| tracing::debug!("usb.read_modules_failed err={e}"))
+            .unwrap_or_default();
         if !modules
             .lines()
             .any(|line| line.split_whitespace().next() == Some(SQUATTER))
@@ -394,10 +422,18 @@ fn endpoint(name: &str) -> Result<fs::File> {
 
 /// The one file that says which gadget is on the controller, when one is.
 fn holder() -> Option<String> {
-    let entries = fs::read_dir(CONFIGFS).ok()?;
-    for entry in entries.flatten() {
+    let entries = fs::read_dir(CONFIGFS)
+        .inspect_err(|e| tracing::warn!("usb.holder_scan_failed path={CONFIGFS} err={e}"))
+        .ok()?;
+    for entry in entries.filter_map(|entry| {
+        entry
+            .inspect_err(|e| tracing::warn!("usb.holder_entry_failed err={e}"))
+            .ok()
+    }) {
         let name = entry.file_name().to_string_lossy().into_owned();
-        let bound = fs::read_to_string(entry.path().join("UDC")).unwrap_or_default();
+        let bound = fs::read_to_string(entry.path().join("UDC"))
+            .inspect_err(|e| tracing::debug!("usb.holder_read_failed gadget={name} err={e}"))
+            .unwrap_or_default();
         if !bound.trim().is_empty() {
             return Some(name);
         }
@@ -410,7 +446,11 @@ fn holder() -> Option<String> {
 fn controller() -> Result<String> {
     let mut names: Vec<String> = fs::read_dir(CONTROLLER_DIR)
         .with_context(|| format!("reading {CONTROLLER_DIR}"))?
-        .flatten()
+        .filter_map(|entry| {
+            entry
+                .inspect_err(|e| tracing::warn!("usb.controller_entry_failed err={e}"))
+                .ok()
+        })
         .map(|entry| entry.file_name().to_string_lossy().into_owned())
         .collect();
     names.sort();
@@ -447,7 +487,7 @@ fn mount_functionfs() -> Result<()> {
 /// Detached rather than plain, so that a mount left behind by a run that was
 /// killed — with files still open on it — can be taken away as well.
 fn unmount_functionfs() {
-    let Ok(target) = c(MOUNTPOINT) else { return };
+    let target = c(MOUNTPOINT).expect("constant mount path contains no NUL");
     // Safe: the path only has to outlive the call.
     let rc = unsafe { libc::umount2(target.as_ptr(), libc::MNT_DETACH) };
     if rc != 0 {

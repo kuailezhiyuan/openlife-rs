@@ -1,0 +1,9 @@
+[package]
+name = "openlife-tcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+openlife-proto.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }

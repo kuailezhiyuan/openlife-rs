@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/openlife-proto", "crates/openlife-md", "crates/openlife-hu"]
+members = ["crates/*"]
 resolver = "2"
 
 [workspace.package]

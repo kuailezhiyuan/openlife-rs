@@ -4,17 +4,25 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = ["functionfs"]
+functionfs = ["dep:openlife-usb", "dep:libc"]
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = { workspace = true, optional = true }
+openlife-usb = { path = "../openlife-usb", optional = true }
+
 [dependencies]
 openlife-proto.workspace = true
 anyhow.workspace = true
 chrono.workspace = true
 futures-util.workspace = true
-libc.workspace = true
 serde_json.workspace = true
-tokio = { workspace = true, features = ["fs", "sync", "time", "macros", "rt"] }
+tokio = { workspace = true, features = ["sync", "time", "macros", "rt"] }
 tracing.workspace = true
 
 [dev-dependencies]
+openlife-tcp = { path = "../openlife-tcp" }
 base64.workspace = true
 rand.workspace = true
 rsa.workspace = true

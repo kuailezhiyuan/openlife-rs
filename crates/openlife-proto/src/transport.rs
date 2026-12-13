@@ -1,0 +1,51 @@
+//! A connection carries complete inner messages. Only the backend knows
+//! whether channels share one byte stream or use independent sockets.
+
+use crate::frame::{self, Chunk};
+use std::{future::Future, io};
+use tokio::io::{self as aio, AsyncRead, AsyncWrite};
+
+pub trait Transport {
+    type Rx: Receiver;
+    type Tx: Sender;
+
+    fn split(self) -> (Self::Rx, Self::Tx);
+}
+
+pub trait Receiver: Send + 'static {
+    /// None marks a clean disconnect. Discard the connection on error.
+    fn recv(&mut self) -> impl Future<Output = io::Result<Option<Chunk>>> + Send;
+}
+
+pub trait Sender: Send + 'static {
+    /// Accept one complete inner message, in order within its channel.
+    /// A saturated video lane may reject a whole frame with WouldBlock.
+    fn send(&mut self, chunk: Chunk) -> impl Future<Output = io::Result<()>> + Send;
+}
+
+/// One duplex byte stream with the eight-byte USB channel envelope.
+/// Also useful with tokio::io::duplex for in-memory peers.
+pub struct Multiplexed<S>(pub S);
+
+impl<S: AsyncRead + AsyncWrite + Send + Unpin + 'static> Transport for Multiplexed<S> {
+    type Rx = Multiplexed<aio::ReadHalf<S>>;
+    type Tx = Multiplexed<aio::WriteHalf<S>>;
+
+    fn split(self) -> (Self::Rx, Self::Tx) {
+        let (rx, tx) = aio::split(self.0);
+        (Multiplexed(rx), Multiplexed(tx))
+    }
+}
+
+impl<R: AsyncRead + Send + Unpin + 'static> Receiver for Multiplexed<R> {
+    async fn recv(&mut self) -> io::Result<Option<Chunk>> {
+        frame::read_chunk(&mut self.0).await
+    }
+}
+
+impl<W: AsyncWrite + Send + Unpin + 'static> Sender for Multiplexed<W> {
+    async fn send(&mut self, chunk: Chunk) -> io::Result<()> {
+        frame::validate_inner(chunk.channel, &chunk.body)?;
+        frame::write_chunk(&mut self.0, chunk.channel, &chunk.body).await
+    }
+}

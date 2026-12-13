@@ -1,19 +1,19 @@
-//! The CarLife half: this program plays the phone a head unit plugs into.
-//!
-//! The car asks for a session and never the other way round, so everything here
-//! reacts. What the program hands over is `Ports` and what it runs is `Md`;
-//! `press`, `now_playing` and `media` are the vocabulary the two ends share.
+//! CarLife mobile-device sessions. Use [session::run_transport] with an
+//! existing connection and [Ports] to connect the application. On Linux,
+//! the default `functionfs` feature also provides the gadget-owning `Md`.
 pub mod channels;
 pub mod link;
 pub mod machine;
 pub mod outlet;
 pub mod report;
 
-mod carlife;
-mod desc;
+#[cfg(all(target_os = "linux", feature = "functionfs"))]
+mod functionfs;
 mod gps;
 mod ports;
+pub mod session;
 
-pub use carlife::Md;
+#[cfg(all(target_os = "linux", feature = "functionfs"))]
+pub use functionfs::Md;
 pub use openlife_proto::*;
 pub use ports::Ports;
