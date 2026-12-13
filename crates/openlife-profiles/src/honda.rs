@@ -2,6 +2,9 @@ use crate::{Hud, Profile, VideoQueueLimits, VideoRecovery};
 use openlife_md::machine::Size;
 use std::time::Duration;
 
+// HeadSwap = YegorkaPomidorka/headswap@8297ac0. Box = SadykovIV/Carlife_on_box@d9397d90.
+// HeadSwap AaBridge.kt identifies this Civic by HONDA_20772104_CHANNEL. We scope
+// the whole profile to this ID, including HUD rules upstream applies to more Hondas.
 pub(crate) const CHANNEL_20772104: &str = "20772104";
 
 pub const fn base() -> Profile {
@@ -11,38 +14,54 @@ pub const fn base() -> Profile {
 pub const fn hu_20772104() -> Profile {
     let mut profile = base();
     profile.channel = Some(CHANNEL_20772104);
+    // Box NativeServiceState.applicationMicrophone raises VR before MIC_START.
+    // docs/CARLIFE_SERVICES_STATUS.md records VR PCM disabling the Honda mic.
+    // The Siri handoff from capture to Ch5 playback is a local adaptation.
     profile.siri_half_duplex = true;
-    // Field captures show DOWN, DOWN, UP. Headswap h725 bounds the duplicate.
+    // HeadSwap DupDownFilter.kt AUTO_WINDOW_MS covers same-point DOWN, DOWN, UP (h725/h864).
     profile.duplicate_down_window = Some(Duration::from_millis(150));
-    // Headswap h137: an UPDATE alone cannot wake a dormant cluster.
+    // HeadSwap AaMeta.kt TURN_MIN_MS, NAVI_RESHOW_MS / NAVI_SHOW_EVERY_MS and
+    // SUB_WAIT_MS. A sleeping cluster needs SHOW after NAVI rearm (h137).
     profile.hud = Some(Hud {
         update_interval: Duration::from_secs(1),
         rearm_after: Duration::from_secs(10),
         resubscribe_timeout: Duration::from_millis(1500),
     });
-    // P2L returns 720p to this unit's 1024x768 INIT and keeps paused v2 video alive.
+    // Box MdMain.nativeVideoMode and VideoMode.requested provide the 720p preset.
+    // Pinning it over this HU's 1024x768 request is local. FPS stays negotiated.
     profile.video.fixed_size = Some(Size {
         width: 1280,
         height: 720,
     });
+    // Box tools/boot_native MdMain.maybeSendNativePauseHeartbeat sends empty VIDEO_DATA.
     profile.video.pause_keepalive = Some(Duration::from_secs(2));
+    // OneAboveAll1964/ft-app@fc88f0c8 (#13) CarLifeSession.kt resumes on 0x18025
+    // and 0x18097. Only 0x18025 gets the ACK from 0x5e/cp2cl@c7a26e2 carlife/session.rs.
+    // Locally both signals must wait for the first START.
     profile.video.recover_on_foreground = true;
-    // P2L limits the entire access unit, including SPS/PPS, on this unit.
+    // HeadSwap AaBridge.kt HONDA_20772122_IDR_HARD_LIMIT (ADR 0056) targets XR-V IDRs.
+    // We apply it to every AU including SPS/PPS. No measured 20772104 threshold.
     profile.video.max_frame_bytes = Some(580_000);
-    // Carlife_on_box d9397d90 VideoQueue, counting payload bytes as in P2L.
+    // Box android-md VideoQueue.java MAX_FRAMES / MAX_BYTES / MAX_AGE_MS.
+    // Its native writer counts packet headers. Our eight-frame queue counts payload only.
     profile.video.queue = Some(VideoQueueLimits {
         max_bytes: 256 * 1024,
         max_age: Duration::from_millis(250),
     });
     profile.video.recovery = Some(VideoRecovery {
+        // HeadSwap ADR 0005, BridgeService.kt IDR_SPLICE_MS. On an empty queue
+        // we ask the phone for an IDR instead of encoding one locally.
         refresh_after: Duration::from_secs(2),
+        // Box VideoQueue.SYNC_INTERVAL_MS throttles sync requests after loss.
+        // We also use it to retry until an IDR is written.
         retry_interval: Duration::from_millis(1500),
     });
     profile
 }
 
-// Headswap HondaClusterRoad: the cluster measures UTF-8 bytes as UTF-16
-// length. Short labels need trailing spaces, while a NUL ends the label.
+// HeadSwap HondaClusterRoad.kt fit limits cells, characters and UTF-8 bytes,
+// then pads for the cluster's UTF-16 length calculation. The empty-road labels
+// adapt AaMeta.noRoadName to Chinese.
 pub(crate) fn cluster_road(name: &str, turn: i32) -> String {
     let mut road = String::with_capacity(31);
     let (mut cells, mut chars) = (0, 0);
