@@ -20,7 +20,8 @@ pub struct ProfileBehavior {
     bluetooth_music: bool,
 }
 
-// P2L speech phases. The session finishes one phase's writes before the next intent.
+// Local Siri phases follow the recorder ordering in Carlife_on_box@d9397d90
+// NativeServiceState.applicationMicrophone. Each phase finishes writing before the next.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Speech {
     Waiting,
@@ -32,7 +33,7 @@ enum Speech {
 struct HudState {
     route: Option<RouteId>,
     tts: bool,
-    // A raise can be reused only before its first SHOW, even across routes.
+    // HeadSwap@8297ac0 AaBridge.rearmNavi reuses a fresh NAVI=1 only before its first SHOW.
     unused_raise: Option<Instant>,
     waiting_start: bool,
     latest: Option<NextTurn>,
@@ -98,7 +99,7 @@ impl HudState {
     ) -> Vec<SessionAction> {
         let was_active = self.active();
         self.set_route(Some(route));
-        // HeadSwap also treats a distance jump of 40 m as a new maneuver.
+        // HeadSwap AaMeta.NEW_TURN_JUMP_M treats a 40 m increase as a new maneuver.
         let same = self.latest.as_ref().is_some_and(|last| {
             last.next_turn == turn.next_turn
                 && last.road_name == turn.road_name
@@ -135,6 +136,7 @@ impl HudState {
             .as_ref()
             .filter(|(at, _)| now < *at + config.rearm_after)
         {
+            // AaMeta.NAVI_KEEPALIVE_MS allows an unchanged turn through every five seconds.
             if self.latest.as_ref() == Some(last) && now < *sent + Duration::from_secs(5) {
                 self.due = None;
                 return Vec::new();
@@ -145,7 +147,7 @@ impl HudState {
             }
             return self.send_turn(now, false);
         }
-        // Only the first SHOW or recovery after silence needs a NAVI transition.
+        // AaBridge.NAVI_REARM_FRESH_MS avoids toggling NAVI twice before the first SHOW.
         if self
             .unused_raise
             .is_some_and(|at| now < at + Duration::from_secs(5))
@@ -186,6 +188,7 @@ impl ProfileBehavior {
     }
 
     fn accept_voice_key(&mut self, now: Instant) -> bool {
+        // HeadSwap@8297ac0 AaBridge.VOICE_KEY_DEBOUNCE_MS covers both Ch1 and Ch6.
         if self
             .last_voice_key
             .is_some_and(|at| now < at + Duration::from_millis(500))
@@ -223,6 +226,8 @@ impl SessionBehavior for ProfileBehavior {
     }
 
     fn feature_configs(&mut self, configs: &[(String, i32)]) {
+        // HeadSwap@8297ac0 AaBridge.kt hondaBtMusic protects the HU's Bluetooth source.
+        // Here mode 1 stays latched for the session and only gates CarLife music.
         self.bluetooth_music |= configs
             .iter()
             .any(|(key, value)| key == "AUDIO_TRANSMISSION_MODE" && *value == 1);
@@ -247,6 +252,7 @@ impl SessionBehavior for ProfileBehavior {
         if !self.profile.siri_half_duplex || command != Command::Siri {
             return true;
         }
+        // HeadSwap CarLifeSession.VR_ECHO_MS suppresses reflected VR=1 before key debounce.
         self.last_vr_report
             .is_none_or(|at| now >= at + Duration::from_millis(1500))
             && self.accept_voice_key(now)
@@ -273,7 +279,7 @@ impl SessionBehavior for ProfileBehavior {
                 writes
             }
             Reply if self.speech != Speech::Reply => {
-                // P2L begin_vr_reply: RUNNING alone may start implicit capture.
+                // Local Siri rule. Even a direct reply closes possible capture after VR_RUNNING.
                 let init = VrInit {
                     rate: 16_000,
                     channels: 1,
@@ -352,8 +358,9 @@ impl SessionBehavior for ProfileBehavior {
         use HostNavigation::*;
         use SessionEvent::*;
 
-        // Keep route and prompt ownership across late identification. Standard
-        // sessions raise NAVI for a route only, Honda also for a prompt alone.
+        // HeadSwap@8297ac0 AaBridge.routeNavi / releaseTtsNavi share NAVI between route
+        // and prompt. Locally we carry both across identification and wait for the NAVI
+        // write before Ch4 INIT instead of using the upstream fixed delay.
         let was_active = self.hud.route.is_some() || (self.profile.hud.is_some() && self.hud.tts);
         if let ChannelId(channel) = &event {
             let profile = resolve(channel.as_deref());
