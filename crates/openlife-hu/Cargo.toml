@@ -6,3 +6,11 @@ license.workspace = true
 
 [dependencies]
 openlife-proto.workspace = true
+anyhow.workspace = true
+rand.workspace = true
+tokio = { workspace = true, features = ["macros", "sync", "time"] }
+
+[dev-dependencies]
+openlife-md = { path = "../openlife-md", default-features = false }
+openlife-tcp = { path = "../openlife-tcp" }
+tokio = { workspace = true, features = ["rt", "test-util", "net"] }
