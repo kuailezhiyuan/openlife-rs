@@ -38,6 +38,31 @@ struct Phone {
     sessions: Mutex<Vec<bool>>,
 }
 
+impl Phone {
+    fn new() -> (Arc<Self>, mpsc::UnboundedReceiver<Press>) {
+        let (keys, pressed) = mpsc::unbounded_channel();
+        (
+            Arc::new(Self {
+                keys,
+                sessions: Mutex::default(),
+            }),
+            pressed,
+        )
+    }
+
+    fn ports(self: &Arc<Self>, outlet: Arc<Outlet>) -> Ports<'_> {
+        Ports {
+            input: self.clone(),
+            delegate: self.as_ref(),
+            location: self.clone(),
+            voice: self.clone(),
+            home: Arc::new(Notify::new()),
+            report: Arc::new(Report::new()),
+            outlet,
+        }
+    }
+}
+
 impl Input for Phone {
     fn press(&self, command: Press) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + '_>> {
         self.keys.send(command).unwrap();
@@ -83,22 +108,10 @@ async fn exercise(
     version: (i32, i32),
     outlet: Arc<Outlet>,
 ) {
-    let (keys, mut pressed) = mpsc::unbounded_channel();
-    let phone = Arc::new(Phone {
-        keys,
-        sessions: Mutex::default(),
-    });
-    let sink = outlet.sink();
+    let (phone, mut pressed) = Phone::new();
+    let ports = phone.ports(outlet);
+    let sink = ports.outlet.sink();
     sink.stream(true);
-    let ports = Ports {
-        input: phone.clone(),
-        delegate: phone.as_ref(),
-        location: phone.clone(),
-        voice: phone.clone(),
-        home: Arc::new(Notify::new()),
-        report: Arc::new(Report::new()),
-        outlet,
-    };
     let machine = Machine::default();
     let config = Config {
         version,
@@ -215,4 +228,74 @@ async fn tcp_video_audio_and_input() {
     })
     .await
     .unwrap();
+}
+
+/// Run only with an explicitly selected local copy of HeadSwap's pc-headunit.
+#[tokio::test]
+#[ignore = "requires HEADSWAP_HU pointing to carlife_hu.py and seven free localhost ports"]
+async fn headswap_honda_against_openlife_md() {
+    let script = std::env::var_os("HEADSWAP_HU").expect("set HEADSWAP_HU to carlife_hu.py");
+    let listener =
+        openlife_tcp::Listeners::bind(openlife_tcp::default_addresses(Ipv4Addr::LOCALHOST.into()))
+            .await
+            .unwrap();
+    let output = std::env::temp_dir().join(format!("openlife-headswap-{}", std::process::id()));
+    std::fs::create_dir(&output).unwrap();
+    let mut child = std::process::Command::new("python3")
+        .arg(script)
+        .args([
+            "--transport",
+            "tcp6",
+            "--extra-data-socket",
+            "--size",
+            "1280x720",
+            "--duration",
+            "17",
+            "--touch-test",
+            "--pause-cycles",
+            "1",
+            "--pause-every",
+            "3",
+            "--pause-for",
+            "1",
+            "--out",
+        ])
+        .arg(&output)
+        .spawn()
+        .unwrap();
+    let (phone, mut pressed) = Phone::new();
+    let ports = phone.ports(Arc::new(Outlet::new()));
+    let sink = ports.outlet.sink();
+    sink.stream(true);
+    let device = timeout(LIMIT, listener.accept(LIMIT))
+        .await
+        .unwrap()
+        .unwrap();
+    let machine = Machine::default();
+    let mut clock = tokio::time::interval(Duration::from_millis(100));
+    let mut touch = Vec::new();
+    timeout(Duration::from_secs(22), async {
+        let run = run_transport(device, &machine, None, &ports);
+        tokio::pin!(run);
+        loop {
+            tokio::select! {
+                result = &mut run => break result.unwrap(),
+                _ = clock.tick() => sink.video(FRAME.to_vec(), true),
+                Some(Press::Touch(points)) = pressed.recv() => touch.push(points[0].down),
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(child.wait().unwrap().success());
+    assert_eq!(touch, [true, false]);
+    let log = std::fs::read_to_string(output.join("carlife_hu.log")).unwrap();
+    assert!(log.contains("auth: AUTH OK"));
+    assert!(
+        log.contains("pause #1: paused_frames=0, start->first_frame=")
+            && log.contains("after START")
+    );
+    let video = std::fs::read(output.join("carlife_video.h264")).unwrap();
+    assert!(!video.is_empty() && video.chunks(FRAME.len()).all(|frame| frame == FRAME));
+    println!("HeadSwap capture: {}", output.display());
 }
