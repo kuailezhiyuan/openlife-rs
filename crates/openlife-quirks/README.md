@@ -3,6 +3,9 @@
 Optional head-unit profiles for OpenLife MD. Static media overrides and
 navigation settings live in the profile. Each connection owns its own HUD state.
 
+See [profile sources and regression cases](src/profiles/SOURCES.md) for the
+evidence behind each built-in channel and setting.
+
 ## Profile API in 0.1.0
 
 `Profile` gained an optional `navigation` field and is now `#[non_exhaustive]`.

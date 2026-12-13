@@ -113,7 +113,7 @@ async fn exercise(channel: &str, art_size: usize, expected_art: usize, truncate:
         ] {
             expect(&mut pipe, id).await;
         }
-        // Independent vectors for the P2L 255-byte title and artist cases.
+        // Check both three- and four-byte characters against the 255-byte limit.
         let title = "路".repeat(86);
         let artist = "🎵".repeat(64);
         let art = vec![0x55; art_size];
@@ -165,7 +165,7 @@ async fn exercise(channel: &str, art_size: usize, expected_art: usize, truncate:
 }
 
 #[tokio::test]
-async fn honda_matches_p2l_text_and_empty_artwork_fields() {
+async fn honda_limits_utf8_text_and_sends_an_empty_artwork_field() {
     exercise("20772104", 8, 0, true).await;
 }
 

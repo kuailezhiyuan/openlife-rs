@@ -1,4 +1,4 @@
-//! Navigation regression cases from P2L phone_metadata, observed on the MD wire.
+//! HUD navigation behavior observed on the MD wire. See src/profiles/SOURCES.md.
 use openlife_md::{
     channels::ChannelEntry,
     frame,
