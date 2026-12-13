@@ -1,0 +1,67 @@
+use openlife_md::{
+    HandshakeEvent, HostNavigation, KeyframeReason, RouteId, SessionBehavior, SessionEvent::*,
+    StandardBehavior, Subscriptions,
+};
+use openlife_profiles::{honda, resolve, Profile, ProfileBehavior};
+use std::time::{Duration, Instant};
+
+#[test]
+fn only_the_exact_channel_selects_the_honda_unit() {
+    assert_eq!(honda::base(), Profile::generic());
+    assert_eq!(Profile::generic().channel, None);
+    assert_eq!(honda::hu_20772104().channel, Some("20772104"));
+    assert_eq!(resolve(Some("20772104")), honda::hu_20772104());
+    for channel in [None, Some(""), Some("20772105"), Some("20772104 ")] {
+        assert_eq!(resolve(channel), Profile::generic());
+    }
+}
+
+#[test]
+fn channel_updates_preserve_standard_actions_and_throttling() {
+    let mut behavior = ProfileBehavior::new(Subscriptions {
+        navigation: true,
+        media: true,
+    });
+    let mut standard = StandardBehavior::default();
+    let now = Instant::now();
+    let demand = VideoKeyframeDemand(KeyframeReason::QueueDrop);
+    assert_eq!(behavior.profile(), Profile::generic());
+    for event in [VideoStream(true), demand.clone(), TbtSubscription(true)] {
+        assert_eq!(
+            behavior.on_event(now, event.clone()),
+            standard.on_event(now, event)
+        );
+    }
+
+    for channel in [Some("20772104"), Some("20772104"), None, Some("20062100")] {
+        for event in [
+            ChannelId(channel.map(str::to_owned)),
+            Host(HostNavigation::TurnHidden(RouteId(1))),
+            demand.clone(),
+        ] {
+            assert_eq!(
+                behavior.on_event(now, event.clone()),
+                standard.on_event(now, event)
+            );
+        }
+        assert_eq!(behavior.profile(), resolve(channel));
+        assert_eq!(behavior.tts_requires_navi(), channel == Some("20772104"));
+        if channel != Some("20772104") {
+            for event in [TtsStarting, TtsEnded] {
+                assert_eq!(
+                    behavior.on_event(now, event.clone()),
+                    standard.on_event(now, event)
+                );
+            }
+        }
+        assert!(behavior.subscriptions().navigation);
+        assert!(behavior.subscriptions().media);
+        let stats = HandshakeEvent::Statistics { online: true };
+        assert_eq!(behavior.handshake(stats), standard.handshake(stats));
+    }
+    let later = now + Duration::from_secs(2);
+    assert_eq!(
+        behavior.on_event(later, demand.clone()),
+        standard.on_event(later, demand)
+    );
+}

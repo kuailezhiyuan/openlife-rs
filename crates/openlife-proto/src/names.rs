@@ -62,6 +62,7 @@ fn name(service_type: u32) -> &'static str {
         HU_FEATURE_CONFIG_RESPONSE => "MSG_CMD_HU_FEATURE_CONFIG_RESPONSE",
         HU_ERROR_CODE => "MSG_CMD_ERROR_CODE",
         0x0001_8056 => "MSG_CMD_VIDEO_ENCODER_JPEG",
+        HU_VEHICLE_FOREGROUND => "MSG_CMD_VEHICLE_FOREGROUND",
         // The command channel, phone to car.
         MATCH_STATUS => "MSG_CMD_PROTOCOL_VERSION_MATCH_STATUS",
         MD_INFO => "MSG_CMD_MD_INFO",
@@ -230,6 +231,10 @@ mod tests {
         assert_eq!(
             ServiceType(0x0001_8007).to_string(),
             "0x00018007(MSG_CMD_VIDEO_ENCODER_INIT)"
+        );
+        assert_eq!(
+            ServiceType(0x0001_8097).to_string(),
+            "0x00018097(MSG_CMD_VEHICLE_FOREGROUND)"
         );
         assert_eq!(
             ServiceType(0x0003_0001).to_string(),

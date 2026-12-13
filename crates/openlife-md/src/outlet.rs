@@ -6,15 +6,14 @@
 //! where it left them. Between sessions nothing drains them, and the senders
 //! drop rather than wait.
 //!
-//! The pictures are the one queue that does not work that way: a picture that
-//! arrives to find no room costs the queue an older one, not itself. See
-//! `Video`.
+//! Pictures have their own overflow and recovery rules. See `Video`.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use tokio::sync::{mpsc, watch, Notify};
+use tokio::time::Instant;
 
 use openlife_proto::media::{Media, Navi, Voice};
 use openlife_proto::now_playing::NowPlaying;
@@ -39,6 +38,15 @@ pub struct Frame {
     pub keyframe: bool,
 }
 
+/// Optional constraints in addition to the eight-picture backlog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VideoQueueLimits {
+    /// Total queued payload bytes. One larger picture may stand alone.
+    pub max_bytes: usize,
+    /// Maximum time a picture may wait before being read.
+    pub max_age: std::time::Duration,
+}
+
 /// A point-in-time view of the video queue.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -53,25 +61,24 @@ pub struct VideoQueueSnapshot {
 pub enum VideoAdmission {
     /// The picture entered the queue, possibly displacing an older picture.
     Queued,
-    /// No session held the queue, or the session ended during submission.
+    /// The picture exceeded the queue budget or depended on a lost picture.
+    Dropped,
+    /// No reader held the queue, or its video timeline changed during submission.
     NoReader,
 }
 
 /// The pictures waiting for the car.
 ///
-/// Bounded by count, and holding the newest it can rather than the oldest: a
-/// picture that is late is not worth showing, so one that arrives to find every
-/// place taken costs the queue an older picture instead. Which one goes is the
-/// oldest picture a decoder could not have started at — a keyframe is the last
-/// thing given up — and since whatever followed that picture can no longer be
-/// decoded, the drop also asks the phone for a fresh keyframe.
+/// By default a full queue gives up its oldest delta and asks for a keyframe.
+/// With `VideoQueueLimits`, an overflow or expiry discards the broken chain
+/// and blocks dependent pictures until a fresh keyframe arrives.
 ///
 /// A session empties the queue when it takes it, so a car plugged out and back
 /// in does not inherit the last one's pictures.
 pub struct Video {
     waiting: Mutex<Waiting>,
-    /// Read before locking so a submission delayed across a reconnect cannot
-    /// reach the next reader. Only changed while holding the queue lock.
+    /// Submissions delayed across a reconnect, source change or decoder reset
+    /// cannot reach the new timeline. Changed under the queue lock.
     session: AtomicUsize,
     /// Whether the car has started its encoder, which is the only state in
     /// which it wants pictures. A phone streams as soon as CarPlay is up, and
@@ -90,9 +97,106 @@ pub struct Video {
 struct Waiting {
     /// Whether a session holds the queue: one car, one owner.
     taken: bool,
-    frames: VecDeque<Frame>,
-    /// Pictures dropped for want of room since the program started.
+    frames: VecDeque<(Frame, Instant)>,
+    limits: Option<VideoQueueLimits>,
+    frame_limit: usize,
+    needs_keyframe: bool,
+    /// While set, the last dequeued picture and this many queued pictures
+    /// precede the lost delta. Only a later IDR can repair it.
+    before_loss: Option<usize>,
+    /// Pictures dropped since the encoder started.
     dropped: u64,
+}
+
+impl Waiting {
+    fn clear_chain(&mut self) {
+        self.dropped += self.frames.len() as u64;
+        self.frames.clear();
+        self.before_loss = Some(0);
+    }
+
+    // A consumed request does not reopen admission. Only a queued IDR puts
+    // pictures after the loss, and only dequeuing it can cover that loss.
+    fn awaiting_idr(&self) -> bool {
+        self.before_loss == Some(self.frames.len())
+    }
+
+    // Expire before admission too, so a new IDR cannot be lost with a stale prefix.
+    fn expire(&mut self, limits: VideoQueueLimits) -> bool {
+        while let Some((frame, queued)) = self.frames.front() {
+            if queued.elapsed() <= limits.max_age {
+                break;
+            }
+            if !frame.data.is_empty() {
+                let ask = !self.awaiting_idr();
+                self.clear_chain();
+                self.needs_keyframe |= ask;
+                return ask;
+            }
+            self.pop();
+            self.dropped += 1;
+        }
+        false
+    }
+
+    fn pop(&mut self) -> Option<Frame> {
+        let (frame, _) = self.frames.pop_front()?;
+        self.before_loss = self.before_loss.and_then(|n| n.checked_sub(1));
+        Some(frame)
+    }
+
+    fn admit(&mut self, frame: &Frame, limits: VideoQueueLimits) -> (VideoAdmission, bool) {
+        let ask = self.expire(limits);
+        if frame.data.is_empty() {
+            if self.frames.len() == BACKLOG {
+                self.dropped += 1;
+                return (VideoAdmission::Dropped, ask);
+            }
+            // A heartbeat may pass while waiting, but cannot repair a lost picture.
+            if self.awaiting_idr() {
+                self.before_loss = Some(self.frames.len() + 1);
+            }
+            return (VideoAdmission::Queued, ask);
+        }
+        if frame.data.len() > self.frame_limit {
+            tracing::warn!(
+                bytes = frame.data.len(),
+                cap = self.frame_limit,
+                "carlife.video.frame_too_large"
+            );
+            let request = !self.awaiting_idr();
+            self.before_loss = Some(self.frames.len());
+            self.needs_keyframe |= request;
+            self.dropped += 1;
+            return (VideoAdmission::Dropped, request || ask);
+        }
+        let idr = frame.keyframe;
+        if !idr && self.awaiting_idr() {
+            self.dropped += 1;
+            return (VideoAdmission::Dropped, ask);
+        }
+
+        let bytes: usize = self.frames.iter().map(|(f, _)| f.data.len()).sum();
+        if self.frames.len() >= BACKLOG
+            || (bytes > 0 && bytes + frame.data.len() > limits.max_bytes)
+        {
+            // A lone large picture is still decodable when its suffix is lost.
+            if !idr && self.frames.len() == 1 && bytes > limits.max_bytes {
+                self.before_loss = Some(1);
+            } else {
+                self.clear_chain();
+            }
+            if !idr {
+                self.needs_keyframe = true;
+                self.dropped += 1;
+                return (VideoAdmission::Dropped, true);
+            }
+        }
+        if idr {
+            self.needs_keyframe = false;
+        }
+        (VideoAdmission::Queued, false)
+    }
 }
 
 impl Video {
@@ -101,6 +205,10 @@ impl Video {
             waiting: Mutex::new(Waiting {
                 taken: false,
                 frames: VecDeque::new(),
+                limits: None,
+                frame_limit: usize::MAX,
+                needs_keyframe: false,
+                before_loss: None,
                 dropped: 0,
             }),
             session: AtomicUsize::new(0),
@@ -121,41 +229,61 @@ impl Video {
         }
     }
 
-    /// Adds one picture, making room by dropping the oldest one a decoder could
-    /// not have started at.
+    pub(crate) fn set_limits(&self, limits: Option<VideoQueueLimits>, frame_limit: usize) {
+        let mut waiting = self.waiting();
+        waiting.limits = limits;
+        waiting.frame_limit = frame_limit;
+    }
+
     fn push(&self, session: usize, frame: Frame) -> VideoAdmission {
-        let dropped = {
+        let (admission, previous, count, ask) = {
             let mut waiting = self.waiting();
             if !waiting.taken || self.session.load(Ordering::Relaxed) != session {
                 return VideoAdmission::NoReader;
             }
-            let dropped = if waiting.frames.len() >= BACKLOG {
+            let previous = waiting.dropped;
+            let (admission, ask) = if let Some(limits) = waiting.limits {
+                waiting.admit(&frame, limits)
+            } else if waiting.frames.len() >= BACKLOG {
                 // The oldest picture that is not a keyframe. A queue holding
                 // nothing else gives up its oldest keyframe, which no stream of
                 // pictures does, but leaves the rule total.
                 let oldest = waiting
                     .frames
                     .iter()
-                    .position(|waiting| !waiting.keyframe)
+                    .position(|(frame, _)| !frame.keyframe)
                     .unwrap_or(0);
-                let lost = waiting
+                let (lost, _) = waiting
                     .frames
                     .remove(oldest)
                     .expect("the index is one of the pictures");
+                if !lost.keyframe {
+                    waiting.needs_keyframe = true;
+                    waiting.before_loss = Some(oldest);
+                } else if let Some(n) = &mut waiting.before_loss {
+                    *n = n.saturating_sub(1);
+                }
                 waiting.dropped += 1;
-                Some((waiting.dropped, !lost.keyframe))
+                (VideoAdmission::Queued, !lost.keyframe)
             } else {
-                None
+                (VideoAdmission::Queued, false)
             };
-            waiting.frames.push_back(frame);
-            dropped
+            if admission == VideoAdmission::Queued {
+                waiting.frames.push_back((frame, Instant::now()));
+            }
+            (admission, previous, waiting.dropped, ask)
         };
-        self.ready.notify_one();
+        if admission == VideoAdmission::Queued {
+            self.ready.notify_one();
+        }
+        if previous != count {
+            self.report_drop(session, previous, count, ask);
+        }
+        admission
+    }
 
-        let Some((count, broke)) = dropped else {
-            return VideoAdmission::Queued;
-        };
-        if broke {
+    fn report_drop(&self, session: usize, previous: u64, count: u64, ask: bool) {
+        if ask {
             // A new reader may have acquired the queue since we released the
             // lock. Do not wake that connection for the previous one's drop.
             self.asks.send_if_modified(|asks| {
@@ -171,10 +299,10 @@ impl Video {
         // the rate is what says how badly. A stream that keeps arriving with
         // nowhere to go would otherwise print a line per frame — and a car
         // that is still being waited for is exactly that, every start.
-        if count % REPORT_EVERY == 0 && self.encoding.load(Ordering::Relaxed) {
+        if count / REPORT_EVERY != previous / REPORT_EVERY && self.encoding.load(Ordering::Relaxed)
+        {
             tracing::warn!("carlife.outlet_backlog_dropped channel=video dropped={count}");
         }
-        VideoAdmission::Queued
     }
 
     /// Says whether the car has started its encoder: the pictures are wanted
@@ -193,25 +321,70 @@ impl Video {
     }
 
     pub(crate) fn discard_pending(&self) {
-        self.waiting().frames.clear();
+        let mut waiting = self.waiting();
+        waiting.frames.clear();
+        waiting.needs_keyframe = false;
+        waiting.before_loss = None;
+        self.session.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn generation(&self) -> usize {
+        self.session.load(Ordering::Relaxed)
     }
 
     /// The next picture, if one is waiting.
     pub fn try_recv(&self) -> Option<Frame> {
-        self.waiting().frames.pop_front()
+        self.try_recv_tagged().map(|(_, frame)| frame)
+    }
+
+    fn try_recv_tagged(&self) -> Option<(usize, Frame)> {
+        let mut waiting = self.waiting();
+        let session = self.generation();
+        let previous = waiting.dropped;
+        let ask = waiting.limits.is_some_and(|limits| waiting.expire(limits));
+        let frame = waiting.pop();
+        let count = waiting.dropped;
+        // Reconnect takes the watch lock before the queue lock.
+        drop(waiting);
+        if previous != count {
+            self.report_drop(session, previous, count, ask);
+        }
+        Some((session, frame?))
     }
 
     /// The next picture, waiting for one if the queue is empty.
     pub async fn recv(&self) -> Frame {
+        self.recv_tagged().await.1
+    }
+
+    pub(crate) async fn recv_tagged(&self) -> (usize, Frame) {
         loop {
             // Registered before the queue is looked at, so a picture that
             // arrives in between is a wakeup rather than a wait.
             let ready = self.ready.notified();
-            if let Some(frame) = self.try_recv() {
-                return frame;
+            if let Some(tagged) = self.try_recv_tagged() {
+                return tagged;
             }
             ready.await;
         }
+    }
+
+    // A watch wakeup can survive a source change after its frames are gone.
+    pub(crate) fn take_keyframe_demand(&self) -> bool {
+        std::mem::take(&mut self.waiting().needs_keyframe)
+    }
+
+    // No other picture is dequeued while an IDR write is pending.
+    pub(crate) fn confirm_idr(&self, generation: usize) -> Option<bool> {
+        let mut waiting = self.waiting();
+        if self.generation() != generation {
+            return None;
+        }
+        let covers_loss = waiting.before_loss.is_none();
+        if covers_loss {
+            waiting.needs_keyframe = false;
+        }
+        Some(covers_loss)
     }
 
     /// A request for a keyframe, for the session that can make one.
@@ -278,6 +451,10 @@ impl Outlet {
         })
     }
 
+    pub(crate) fn video_generation(&self) -> usize {
+        self.video.generation()
+    }
+
     /// Whether the phone's screen stream is open.
     pub fn streaming(&self) -> watch::Receiver<bool> {
         self.stream_rx.clone()
@@ -293,6 +470,9 @@ impl Outlet {
         }
         self.video.encoding(false);
         waiting.frames.clear();
+        waiting.limits = None;
+        waiting.needs_keyframe = false;
+        waiting.before_loss = None;
         waiting.taken = true;
         self.video.session.fetch_add(1, Ordering::Relaxed);
         Some(self.video.clone())
@@ -428,7 +608,7 @@ impl Sink {
     /// Submits an Annex-B access unit and reports whether it entered the queue.
     /// Admission does not guarantee delivery to the car.
     pub fn submit_video(&self, data: Vec<u8>, keyframe: bool) -> VideoAdmission {
-        let session = self.video.session.load(Ordering::Relaxed);
+        let session = self.video.generation();
         let admission = self.video.push(session, Frame { data, keyframe });
         // Nothing holds the queue while no car has a session, which is the
         // normal order now: the phone is asked to start before a car turns up,
@@ -484,7 +664,16 @@ impl Sink {
     }
 
     pub fn stream(&self, open: bool) {
-        let _ = self.stream.send(open);
+        // Clear the previous source before publishing the change. A close and
+        // reopen can coalesce into a single watch notification.
+        self.stream.send_if_modified(|current| {
+            if *current == open {
+                return false;
+            }
+            self.video.discard_pending();
+            *current = open;
+            true
+        });
     }
 }
 

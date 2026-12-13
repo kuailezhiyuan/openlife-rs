@@ -166,7 +166,9 @@ impl<W: Sender> Session<'_, W> {
             .into_iter()
             .map(|id| {
                 let state = match id {
-                    proto::MUSIC_MODULE => i32::from(self.media_format.is_some()),
+                    proto::MUSIC_MODULE => {
+                        i32::from(self.behavior.carlife_music() && self.media_format.is_some())
+                    }
                     proto::VR_MODULE => self.vr_module,
                     proto::NAVI_MODULE => self.navi_module,
                     _ => proto::MODULE_IDLE,

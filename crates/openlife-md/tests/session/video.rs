@@ -1,7 +1,7 @@
 use super::transport::{confirm_info, gated_info, Gated};
 use super::*;
 use crate::{
-    KeyframeReason::{EncoderStart, QueueDrop, TransportBackpressure},
+    KeyframeReason::{EncoderReset, EncoderStart, QueueDrop, TransportBackpressure},
     SessionEvent::{VideoEncoder, VideoIdrSent, VideoKeyframeDemand, VideoStream},
     VideoEncoderState::{Paused, Reset, Started},
 };
@@ -178,6 +178,7 @@ async fn behavior_observes_every_start_pause_reset_and_stream_change_independent
             car.send(service, &[]).await;
             assert_eq!(events.recv().await, Some(VideoEncoder(state)));
         }
+        assert_eq!(events.recv().await, Some(VideoKeyframeDemand(EncoderReset)));
         sink.stream(false);
         assert_eq!(events.recv().await, Some(VideoStream(false)));
         drop(car);
@@ -286,6 +287,38 @@ async fn transport_backpressure_requests_a_keyframe_and_the_next_picture_passes(
     })
     .await;
     assert!(presses.0.lock().unwrap().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn bounded_video_waits_for_a_new_idr_after_transport_loss() {
+    struct Bounded;
+    impl SessionBehavior for Bounded {
+        fn video_queue_limits(&self) -> Option<crate::VideoQueueLimits> {
+            Some(crate::VideoQueueLimits {
+                max_bytes: 1024,
+                max_age: Duration::from_secs(1),
+            })
+        }
+    }
+    let watched = Watched {
+        behavior: Some(Box::new(|| Box::new(Bounded))),
+        ..Default::default()
+    };
+    let (ports, _) = setup(&watched);
+    let sink = ports.outlet.sink();
+    connect(&ports, Busy, async |mut car| {
+        car.handshake(asked()).await;
+        car.start_the_encoder().await;
+        // Busy rejects the first picture. Its dependent must never reach the car.
+        sink.video(vec![1], true);
+        sink.video(vec![2], false);
+        sink.video(vec![3], true);
+        sink.video(vec![4], false);
+        for n in [3, 4] {
+            assert_eq!(car.expect(VIDEO_DATA).await.body, [n]);
+        }
+    })
+    .await;
 }
 
 #[tokio::test(start_paused = true)]
@@ -589,6 +622,372 @@ async fn unrelated_prompt_and_keyframe_do_not_wait_for_a_host_module_write() {
             car.expect(NAVI_TTS_INIT).await;
             car.expect(NAVI_TTS_DATA).await;
             pending.send(Ok(())).unwrap();
+        },
+    )
+    .await;
+}
+
+async fn reset(car: &mut Car) {
+    car.send(HU_VIDEO_ENCODER_RESET, &[]).await;
+    car.send(HU_GO_TO_FOREGROUND, &[]).await;
+    car.expect(GO_TO_FOREGROUND_RESPONSE).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn reset_without_start_recovers_once_at_the_end_of_the_default_cooldown() {
+    let watched = Watched::default();
+    let (ports, presses) = setup(&watched);
+    let sink = ports.outlet.sink();
+    sink.stream(true);
+    connect(&ports, Multiplexed, async |mut car| {
+        car.introduce_as("20062100", 2).await;
+        car.send(HU_VIDEO_ENCODER_INIT, &proto::video_encoder_info(asked()))
+            .await;
+        car.expect(VIDEO_ENCODER_INIT_DONE).await;
+        car.expect(FOREGROUND).await;
+        car.start_the_encoder().await;
+        reset(&mut car).await;
+        reset(&mut car).await;
+        assert_eq!(ports.report.json(serde_json::Value::Null)["encoding"], true);
+        sink.video(vec![1], false);
+        sink.navi(Navi::Pcm {
+            timestamp_ms: 0,
+            data: vec![1, 2],
+        });
+        car.expect(NAVI_TTS_INIT).await;
+        car.expect(NAVI_TTS_DATA).await;
+        car.expect(NAVI_TTS_END).await;
+        car.expect(VIDEO_HEARTBEAT).await;
+        assert_eq!(*presses.0.lock().unwrap(), [Command::KeyFrame]);
+        car.expect(VIDEO_HEARTBEAT).await;
+        car.expect_silence(Duration::from_millis(1)).await;
+        assert_eq!(*presses.0.lock().unwrap(), [Command::KeyFrame; 2]);
+        sink.video(vec![2], false);
+        sink.video(vec![3], true);
+        sink.video(vec![4], false);
+        for n in [3, 4] {
+            assert_eq!(car.expect(VIDEO_DATA).await.body, [n]);
+        }
+        advance(Duration::from_secs(2)).await;
+        car.expect(VIDEO_HEARTBEAT).await;
+        assert_eq!(*presses.0.lock().unwrap(), [Command::KeyFrame; 2]);
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn reset_never_starts_a_stopped_unnegotiated_or_legacy_encoder() {
+    for (major, init, start, pause) in [
+        (2, false, false, false),
+        (2, false, true, false),
+        (2, true, false, false),
+        (2, true, true, true),
+        (1, true, true, false),
+    ] {
+        let watched = Watched::default();
+        let (ports, presses) = setup(&watched);
+        let sink = ports.outlet.sink();
+        sink.stream(true);
+        connect(&ports, Multiplexed, async |mut car| {
+            car.introduce_as("20062100", major).await;
+            if init {
+                car.send(HU_VIDEO_ENCODER_INIT, &proto::video_encoder_info(asked()))
+                    .await;
+                car.expect(VIDEO_ENCODER_INIT_DONE).await;
+                car.expect(FOREGROUND).await;
+            }
+            if start {
+                car.start_the_encoder().await;
+            }
+            if pause {
+                car.send(HU_VIDEO_ENCODER_PAUSE, &[]).await;
+            }
+            reset(&mut car).await;
+            assert_eq!(
+                ports.report.json(serde_json::Value::Null)["encoding"],
+                false
+            );
+            for n in 0..=8 {
+                sink.video(vec![n], n == 0);
+            }
+            car.expect_silence(Duration::from_millis(2100)).await;
+            assert_eq!(presses.0.lock().unwrap().len(), usize::from(start));
+        })
+        .await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_rejected_recovery_idr_keeps_dependent_frames_blocked() {
+    for from_reset in [true, false] {
+        let watched = Watched::default();
+        let (ports, _) = setup(&watched);
+        let sink = ports.outlet.sink();
+        sink.stream(true);
+        connect(&ports, Busy, async |mut car| {
+            car.handshake(asked()).await;
+            car.start_the_encoder().await;
+            if from_reset {
+                reset(&mut car).await;
+            } else {
+                sink.video(vec![0; frame::max_body(frame::VIDEO) as usize + 1], false);
+            }
+            sink.video(vec![1], true);
+            sink.video(vec![2], false);
+            sink.video(vec![3], true);
+            sink.video(vec![4], false);
+            for n in [3, 4] {
+                assert_eq!(car.expect(VIDEO_DATA).await.body, [n]);
+            }
+        })
+        .await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn reset_invalidates_both_the_in_flight_idr_and_its_queued_successor() {
+    let watched = Watched::default();
+    let (ports, presses) = setup(&watched);
+    let sink = ports.outlet.sink();
+    sink.stream(true);
+    let (tx, mut gates) = mpsc::channel(1);
+    connect(
+        &ports,
+        |pipe| Gated(pipe, tx),
+        async |mut car| {
+            car.greet(3).await;
+            confirm_info(&mut car, gates.recv().await.unwrap()).await;
+            car.send(HU_VIDEO_ENCODER_INIT, &proto::video_encoder_info(asked()))
+                .await;
+            car.expect(VIDEO_ENCODER_INIT_DONE).await;
+            car.expect(FOREGROUND).await;
+            car.start_the_encoder().await;
+            sink.video(vec![1], true);
+            assert_eq!(car.expect(VIDEO_DATA).await.body, [1]);
+            let old = gates.recv().await.unwrap();
+            sink.video(vec![2], true);
+            reset(&mut car).await;
+            old.send(Ok(())).unwrap();
+            sink.video(vec![3], false);
+            advance(Duration::from_secs(2)).await;
+            car.expect(VIDEO_HEARTBEAT).await;
+            car.expect_silence(Duration::from_millis(1)).await;
+            assert_eq!(*presses.0.lock().unwrap(), [Command::KeyFrame; 2]);
+            sink.video(vec![4], true);
+            assert_eq!(car.expect(VIDEO_DATA).await.body, [4]);
+            gates.recv().await.unwrap().send(Ok(())).unwrap();
+            sink.video(vec![5], false);
+            assert_eq!(car.expect(VIDEO_DATA).await.body, [5]);
+        },
+    )
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn switching_streams_retires_queued_and_unconfirmed_idrs_even_if_watch_coalesces() {
+    for initially_open in [false, true] {
+        let host = Host::default();
+        let (ports, _) = setup(&host);
+        let sink = ports.outlet.sink();
+        sink.stream(initially_open);
+        let (tx, mut gates) = mpsc::channel(1);
+        connect(
+            &ports,
+            |pipe| Gated(pipe, tx),
+            async |mut car| {
+                let info = gated_info(&mut car, &mut gates).await;
+                confirm_info(&mut car, info).await;
+                let (_, mut events) = host.take();
+                assert_eq!(events.recv().await, Some(VideoStream(initially_open)));
+                car.start_the_encoder().await;
+                expect_start(&mut events).await;
+                sink.video(vec![1], true);
+                assert_eq!(car.expect(VIDEO_DATA).await.body, [1]);
+                let old = gates.recv().await.unwrap();
+                for n in 0..=8 {
+                    sink.video(vec![n], false);
+                }
+                sink.stream(false);
+                sink.stream(true);
+                sink.video(vec![3], true);
+                old.send(Ok(())).unwrap();
+                assert_eq!(events.recv().await, Some(VideoStream(true)));
+                assert_eq!(car.expect(VIDEO_DATA).await.body, [3]);
+                assert!(events.is_empty());
+                gates.recv().await.unwrap().send(Ok(())).unwrap();
+                assert_eq!(events.recv().await, Some(VideoIdrSent));
+            },
+        )
+        .await;
+    }
+}
+
+fn recovering() -> StandardBehavior {
+    let mut standard = StandardBehavior::default();
+    standard.set_video_recovery(Some(crate::VideoRecovery {
+        refresh_after: Duration::from_secs(2),
+        retry_interval: Duration::from_millis(1500),
+    }));
+    standard
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_older_idr_confirmation_cannot_cancel_a_later_queue_drop() {
+    let watched = Watched {
+        behavior: Some(Box::new(|| Box::new(recovering()))),
+        ..Default::default()
+    };
+    let (ports, presses) = setup(&watched);
+    let sink = ports.outlet.sink();
+    sink.stream(true);
+    let (tx, mut gates) = mpsc::channel(1);
+    connect(
+        &ports,
+        |pipe| Gated(pipe, tx),
+        async |mut car| {
+            let info = gated_info(&mut car, &mut gates).await;
+            confirm_info(&mut car, info).await;
+            car.start_the_encoder().await;
+            sink.video(vec![0], true);
+            car.expect(VIDEO_DATA).await;
+            let old = gates.recv().await.unwrap();
+            // Both the in-flight IDR and the queued IDR precede the lost P frame.
+            sink.video(vec![1], true);
+            for n in 2..=9 {
+                sink.video(vec![n], false);
+            }
+            // Process the drop while the write is still pending.
+            car.expect_silence(Duration::from_millis(100)).await;
+            old.send(Ok(())).unwrap();
+            assert_eq!(car.expect(VIDEO_DATA).await.body, [1]);
+            gates.recv().await.unwrap().send(Ok(())).unwrap();
+            for n in 3..=9 {
+                assert_eq!(car.expect(VIDEO_DATA).await.body, [n]);
+            }
+            car.expect_silence(Duration::from_millis(1401)).await;
+            assert_eq!(*presses.0.lock().unwrap(), [Command::KeyFrame; 2]);
+            sink.video(vec![10], true);
+            car.expect(VIDEO_DATA).await;
+            gates.recv().await.unwrap().send(Ok(())).unwrap();
+            sink.video(vec![11], false);
+            assert_eq!(car.expect(VIDEO_DATA).await.body, [11]);
+            advance(Duration::from_millis(1600)).await;
+            car.expect(VIDEO_HEARTBEAT).await;
+            car.expect_silence(Duration::from_millis(1)).await;
+            assert_eq!(*presses.0.lock().unwrap(), [Command::KeyFrame; 2]);
+        },
+    )
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_shared_tick_requests_video_before_the_pending_navigation_write_completes() {
+    struct SharedTick(StandardBehavior);
+
+    impl SessionBehavior for SharedTick {
+        fn subscriptions(&self) -> crate::Subscriptions {
+            crate::Subscriptions {
+                navigation: true,
+                media: false,
+            }
+        }
+        fn next_deadline(&self) -> Option<std::time::Instant> {
+            self.0.next_deadline()
+        }
+        fn on_event(&mut self, now: std::time::Instant, event: SessionEvent) -> Vec<SessionAction> {
+            let tick = matches!(event, SessionEvent::Tick { .. });
+            let mut actions = self.0.on_event(now, event);
+            if tick {
+                actions.extend(self.0.on_event(
+                    now,
+                    SessionEvent::Host(HostNavigation::TurnHidden(RouteId(1))),
+                ));
+            }
+            actions
+        }
+    }
+
+    for pause in [true, false] {
+        let watched = Watched {
+            behavior: Some(Box::new(|| Box::new(SharedTick(recovering())))),
+            ..Default::default()
+        };
+        let (ports, presses) = setup(&watched);
+        let sink = ports.outlet.sink();
+        sink.stream(true);
+        let (tx, mut gates) = mpsc::channel(1);
+        connect(
+            &ports,
+            |pipe| Gated(pipe, tx),
+            async |mut car| {
+                let info = gated_info(&mut car, &mut gates).await;
+                confirm_info(&mut car, info).await;
+                car.send(HU_DATA_SUBSCRIBE_START, &module_list(&[0])).await;
+                car.start_the_encoder().await;
+                watched
+                    .handle()
+                    .try_send(HostCommand::Navigation(HostNavigation::RouteStarted(
+                        RouteId(1),
+                    )))
+                    .unwrap();
+                car.expect(MODULE_STATUS).await;
+                let pending = gates.recv().await.unwrap();
+                car.expect(VIDEO_HEARTBEAT).await;
+                car.expect_silence(Duration::from_millis(501)).await;
+                assert_eq!(*presses.0.lock().unwrap(), [Command::KeyFrame; 2]);
+                if pause {
+                    car.send(HU_VIDEO_ENCODER_PAUSE, &[]).await;
+                } else {
+                    sink.stream(false);
+                }
+                car.ask(&[0]).await;
+                pending.send(Ok(())).unwrap();
+                car.expect(NEXT_TURN).await;
+                advance(Duration::from_millis(1600)).await;
+                if !pause {
+                    car.expect(VIDEO_HEARTBEAT).await;
+                }
+                car.expect_silence(Duration::from_millis(1)).await;
+                assert_eq!(*presses.0.lock().unwrap(), [Command::KeyFrame; 2]);
+            },
+        )
+        .await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn idr_confirmation_stops_retries_and_starts_the_refresh_clock() {
+    let watched = Watched {
+        behavior: Some(Box::new(|| Box::new(recovering()))),
+        ..Default::default()
+    };
+    let (ports, presses) = setup(&watched);
+    let sink = ports.outlet.sink();
+    sink.stream(true);
+    let (tx, mut gates) = mpsc::channel(1);
+    connect(
+        &ports,
+        |pipe| Gated(pipe, tx),
+        async |mut car| {
+            let info = gated_info(&mut car, &mut gates).await;
+            confirm_info(&mut car, info).await;
+            car.start_the_encoder().await;
+            sink.video(vec![1], true);
+            car.expect(VIDEO_DATA).await;
+            let idr = gates.recv().await.unwrap();
+            sink.video(vec![2], false);
+            car.expect(VIDEO_HEARTBEAT).await;
+            car.expect_silence(Duration::from_millis(600)).await;
+            assert_eq!(*presses.0.lock().unwrap(), [Command::KeyFrame; 2]);
+            let confirmed = Instant::now();
+            idr.send(Ok(())).unwrap();
+            assert_eq!(car.expect(VIDEO_DATA).await.body, [2]);
+            car.expect(VIDEO_HEARTBEAT).await;
+            car.expect_silence(Duration::from_millis(599)).await;
+            assert_eq!(confirmed.elapsed(), Duration::from_millis(1999));
+            assert_eq!(*presses.0.lock().unwrap(), [Command::KeyFrame; 2]);
+            car.expect_silence(Duration::from_millis(2)).await;
+            assert_eq!(*presses.0.lock().unwrap(), [Command::KeyFrame; 3]);
         },
     )
     .await;

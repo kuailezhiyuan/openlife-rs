@@ -1,7 +1,8 @@
 //! Per-connection control. The session owns the behavior and executes its
 //! actions in order on the same writer that received the event.
-use super::audio::AudioCommand;
+use super::audio::{AssistantCommand, AudioCommand};
 use super::handshake::{HandshakeEvent, HandshakeStep};
+use super::video::{Keyframes, VideoRecovery};
 use crate::{link::Subscriptions, NextTurn, Track, TurnDetail};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
@@ -34,6 +35,8 @@ pub enum VideoEncoderState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeyframeReason {
     EncoderStart,
+    EncoderReset,
+    FrameTooLarge,
     QueueDrop,
     TransportBackpressure,
 }
@@ -48,7 +51,8 @@ pub enum SessionEvent {
     VideoEncoder(VideoEncoderState),
     /// Initial screen state followed by updates from the outlet.
     VideoStream(bool),
-    /// The local keyframe write completed. This is not a decoder ACK.
+    /// A local keyframe write covering the latest queue loss completed.
+    /// This is not a decoder ACK.
     VideoIdrSent,
     VideoKeyframeDemand(KeyframeReason),
     /// The first Ch4 PCM frame is held until EmitTtsInit.
@@ -89,6 +93,67 @@ pub trait SessionBehavior: Send {
         Subscriptions::default()
     }
 
+    /// Queue Ch4 INIT behind any pending NAVI module write.
+    fn tts_requires_navi(&self) -> bool {
+        false
+    }
+
+    /// Filter commands sent to Input. The delegate still observes the raw event.
+    fn accept_input(&mut self, _now: Instant, _event: &crate::InputEvent) -> bool {
+        true
+    }
+
+    /// Map additional module controls to input. The delegate still sees the raw control.
+    fn module_command(&self, _control: crate::ModuleControl) -> Option<crate::Command> {
+        None
+    }
+
+    /// Filter mapped module commands independently from physical input.
+    fn accept_module_command(&mut self, _now: Instant, _command: crate::Command) -> bool {
+        true
+    }
+
+    /// A standalone VR_RUNNING report was submitted on the command channel.
+    fn vr_running_reported(&mut self, _now: Instant) {}
+
+    /// HU feature lists may arrive before the channel ID and may be repeated.
+    fn feature_configs(&mut self, _configs: &[(String, i32)]) {}
+
+    /// When disabled, keep MUSIC idle and Ch3 silent. Metadata is independent.
+    fn carlife_music(&self) -> bool {
+        true
+    }
+
+    /// Expand one assistant intent into ordered, individually confirmed writes.
+    fn assistant(&mut self, _command: AssistantCommand) -> Vec<AudioCommand> {
+        Vec::new()
+    }
+
+    /// Override the first INIT size independently of the frame rate.
+    fn fixed_video_size(&self) -> Option<crate::machine::Size> {
+        None
+    }
+
+    /// Interval between empty VIDEO_DATA messages while paused on v2 or later.
+    fn video_pause_keepalive(&self) -> Option<Duration> {
+        None
+    }
+
+    fn recover_video_on_foreground(&self) -> bool {
+        false
+    }
+
+    /// Maximum VIDEO_DATA access unit size, excluding protocol headers.
+    fn max_video_frame_bytes(&self) -> Option<usize> {
+        None
+    }
+
+    /// Limit the unsent video chain and wait for an IDR after loss.
+    /// Sampled at connection and after each channel identification.
+    fn video_queue_limits(&self) -> Option<crate::VideoQueueLimits> {
+        None
+    }
+
     /// Only the outgoing copy is mutable. The original is retained for replay.
     fn filter_media(&mut self, _track: &mut Track, _art: &mut Option<Vec<u8>>) {}
 
@@ -104,28 +169,30 @@ pub trait SessionBehavior: Send {
 
 #[derive(Default)]
 pub struct StandardBehavior {
-    stream_open: bool,
-    last_request: Option<Instant>,
+    keyframes: Keyframes,
     tbt_active: bool,
 }
 
+impl StandardBehavior {
+    pub fn tbt_active(&self) -> bool {
+        self.tbt_active
+    }
+
+    pub fn set_video_recovery(&mut self, recovery: Option<VideoRecovery>) {
+        self.keyframes.configure(recovery);
+    }
+}
+
 impl SessionBehavior for StandardBehavior {
+    fn next_deadline(&self) -> Option<Instant> {
+        self.keyframes.next_deadline()
+    }
+
     fn on_event(&mut self, now: Instant, event: SessionEvent) -> Vec<SessionAction> {
         use HostNavigation::*;
         use SessionAction::*;
         match event {
             SessionEvent::TtsStarting => return vec![EmitTtsInit],
-            SessionEvent::VideoStream(open) => self.stream_open = open,
-            SessionEvent::VideoKeyframeDemand(_) if self.stream_open => {
-                // Count attempts, including failed ones. Suppressed requests never retry.
-                if self
-                    .last_request
-                    .is_none_or(|last| now.duration_since(last) >= Duration::from_secs(2))
-                {
-                    self.last_request = Some(now);
-                    return vec![RequestKeyframe];
-                }
-            }
             SessionEvent::TbtSubscription(active) => self.tbt_active = active,
             SessionEvent::Host(command) => match command {
                 RouteStarted(_) => return vec![SetNaviModule(NavigationStatus::Running)],
@@ -145,7 +212,7 @@ impl SessionBehavior for StandardBehavior {
                 }
                 _ => {}
             },
-            _ => {}
+            _ => return self.keyframes.on_event(now, event),
         }
         Vec::new()
     }
@@ -157,11 +224,14 @@ pub enum HostCommand {
     /// The first audio command takes over voice for this connection. Do not
     /// mix it with the outlet voice feed. Music and Ch4 remain independent.
     Audio(AudioCommand),
+    /// Supported profiles take over the voice feed until AssistantCommand::End.
+    /// Finish the turn before submitting ordinary call audio or raw commands.
+    Assistant(AssistantCommand),
 }
 
 /// One bounded FIFO per connection. Success means queued, not written.
-/// Commands wait for MD_INFO, and a navigation command at the head waits
-/// for the initial module list before it or any later command can run.
+/// Commands wait for MD_INFO. Navigation and assistant commands also hold
+/// the FIFO until the initial module list has been sent.
 #[derive(Debug, Clone)]
 pub struct SessionHandle(mpsc::Sender<HostCommand>);
 

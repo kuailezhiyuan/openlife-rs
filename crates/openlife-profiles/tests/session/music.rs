@@ -1,0 +1,176 @@
+use super::*;
+use openlife_md::{Media, Navi, NowPlaying, Position, Track};
+
+async fn mode(hu: &mut DuplexStream, value: i32) {
+    let mut entry = Vec::new();
+    proto::put_str(&mut entry, 1, "AUDIO_TRANSMISSION_MODE");
+    proto::put_int(&mut entry, 2, value);
+    let mut body = vec![8, 1];
+    proto::put_bytes(&mut body, 2, &entry);
+    send(hu, HU_FEATURE_CONFIG_RESPONSE, &body).await;
+}
+
+fn format() -> Media {
+    Media::Format {
+        rate: 44100,
+        channels: 2,
+    }
+}
+
+async fn expect_start(hu: &mut DuplexStream) {
+    for service in [MEDIA_INIT, MEDIA_STOP, MEDIA_INIT] {
+        expect(hu, service).await;
+    }
+    for state in [0, 1] {
+        assert_eq!(
+            expect(hu, MODULE_STATUS).await,
+            proto::module_status(3, state)
+        );
+    }
+}
+
+async fn expect_bluetooth(hu: &mut DuplexStream, host: &AudioHost) {
+    for state in [0, 1, 1] {
+        send(hu, HU_MODULE_CONTROL, &[8, 3, 16, state]).await;
+        assert_eq!(expect(hu, MODULE_STATUS).await, proto::module_status(3, 0));
+    }
+    assert!(host.presses.lock().unwrap().is_empty());
+    assert_eq!(
+        *host.events.lock().unwrap(),
+        [0, 1, 1].map(|state| Event::ModuleControl(proto::ModuleControl { module: 3, state }))
+    );
+    for key in [0x1f, 0x20] {
+        send(hu, TOUCH_HARD_KEY, &[8, key]).await;
+    }
+    sync_input(hu).await;
+    assert_eq!(
+        *host.presses.lock().unwrap(),
+        [Command::Play, Command::Pause]
+    );
+
+    let sink = host.outlet.sink();
+    for playing in [true, false, true] {
+        sink.playing(NowPlaying::Position(Position {
+            elapsed_ms: 1000,
+            playing: Some(playing),
+        }));
+    }
+    sink.playing(NowPlaying::Track(Track {
+        song: Some("Song".into()),
+        ..Default::default()
+    }));
+    sink.playing(NowPlaying::Artwork(vec![1, 2, 3]));
+    for _ in 0..2 {
+        expect(hu, MEDIA_INFO).await;
+    }
+    host.report
+        .with(|r| assert_eq!(r.now_playing.playing, Some(true)));
+    assert_eq!(*host.report.artwork().unwrap().bytes, [1, 2, 3]);
+    sink.media(format());
+    sink.media(Media::Pcm {
+        timestamp_ms: 20,
+        data: vec![7, 8],
+    });
+    sink.media(Media::Ended);
+    // The next timer fires only once the queued audio has drained.
+    expect(hu, MEDIA_PROGRESS_BAR).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn bluetooth_from_host_or_early_features_keeps_keys_metadata_and_speech() {
+    for bluetooth in [true, false] {
+        replay_audio(bluetooth, |mut hu, _, host| async move {
+            if !bluetooth {
+                mode(&mut hu, 1).await;
+            }
+            identify(&mut hu, "20772104").await;
+            mode(&mut hu, 0).await;
+            send(&mut hu, HU_FEATURE_CONFIG_RESPONSE, &[]).await;
+            identify(&mut hu, "20772104").await;
+            host.outlet.sink().media(format());
+            assert_eq!(
+                expect(&mut hu, MODULE_STATUS).await,
+                proto::module_statuses(&[(1, 0), (2, 0), (3, 0), (4, 0), (6, 0), (8, 0), (9, 0)])
+            );
+            expect_bluetooth(&mut hu, &host).await;
+
+            let sink = host.outlet.sink();
+            sink.navi(Navi::Pcm {
+                timestamp_ms: 0,
+                data: vec![1, 2],
+            });
+            assert_eq!(
+                expect(&mut hu, MODULE_STATUS).await,
+                proto::module_status(2, 1)
+            );
+            expect(&mut hu, NAVI_TTS_INIT).await;
+            assert_eq!(expect(&mut hu, NAVI_TTS_DATA).await, [1, 2]);
+            sink.voice(openlife_md::Voice::Pcm {
+                timestamp_ms: 0,
+                data: vec![3, 4],
+            });
+            for service in [MIC_RECOG_START, VR_MODULE_STATUS, MODULE_STATUS, VR_INIT] {
+                expect(&mut hu, service).await;
+            }
+            assert_eq!(expect(&mut hu, VR_DATA).await, [3, 4]);
+        })
+        .await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn late_bluetooth_overrides_an_open_stream_before_the_snapshot_and_resume() {
+    replay_audio(false, |mut hu, _, host| async move {
+        identify(&mut hu, "20772104").await;
+        host.outlet.sink().media(format());
+        expect_start(&mut hu).await;
+        for value in [1, 1, 0] {
+            mode(&mut hu, value).await;
+        }
+        assert_eq!(
+            expect(&mut hu, MODULE_STATUS).await,
+            proto::module_statuses(&[(1, 0), (2, 0), (3, 0), (4, 0), (6, 0), (8, 0), (9, 0)])
+        );
+        expect_bluetooth(&mut hu, &host).await;
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn usb_and_other_units_keep_standard_music_and_repeated_controls() {
+    for (channel, bluetooth) in [("20772104", false), ("20772105", true)] {
+        replay_audio(bluetooth, |mut hu, _, host| async move {
+            mode(&mut hu, i32::from(bluetooth)).await;
+            identify(&mut hu, channel).await;
+            expect(&mut hu, MODULE_STATUS).await;
+            for state in [0, 1, 1] {
+                send(&mut hu, HU_MODULE_CONTROL, &[8, 3, 16, state]).await;
+            }
+            sync_input(&mut hu).await;
+            assert_eq!(
+                *host.presses.lock().unwrap(),
+                [Command::Pause, Command::Play, Command::Play]
+            );
+            let sink = host.outlet.sink();
+            sink.media(format());
+            expect_start(&mut hu).await;
+            sink.media(Media::Pcm {
+                timestamp_ms: 20,
+                data: vec![7, 8],
+            });
+            assert_eq!(expect(&mut hu, MEDIA_DATA).await, [7, 8]);
+            for playing in [true, false, true] {
+                sink.playing(NowPlaying::Position(Position {
+                    elapsed_ms: 1000,
+                    playing: Some(playing),
+                }));
+            }
+            expect(&mut hu, MEDIA_PAUSE).await;
+            expect(&mut hu, MEDIA_RESUME_PLAY).await;
+            expect_start(&mut hu).await;
+            sink.media(Media::Ended);
+            expect(&mut hu, MEDIA_STOP).await;
+        })
+        .await;
+    }
+}

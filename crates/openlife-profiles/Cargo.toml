@@ -1,0 +1,11 @@
+[package]
+name = "openlife-profiles"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+openlife-md = { path = "../openlife-md", default-features = false }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt", "test-util"] }
