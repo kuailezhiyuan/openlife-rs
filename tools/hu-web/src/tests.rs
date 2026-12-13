@@ -1,0 +1,60 @@
+use super::*;
+use openlife_proto::proto::media_init;
+
+#[test]
+fn touch_formats_and_pointer_indices() {
+    for (mode, action, points, id) in [
+        ("action3", 0x105, 2, TOUCH_MULTI),
+        ("action", 2, 2, TOUCH_ACTION),
+        ("legacy", 6, 2, TOUCH_POINTER_UP),
+        ("legacy", 0x106, 2, TOUCH_OTHER_POINTER_UP),
+        ("gesture", 7, 1, TOUCH_LONG_PRESS),
+    ] {
+        let input = json!({"mode":mode,"action":action,"points":&[[0,0,0],[1,1279,719]][..points]});
+        let event = touch(&input.to_string(), (1280, 720)).unwrap();
+        assert_eq!(event.service_type(), id);
+        assert_eq!(InputEvent::decode(id, &event.encode()), Some(event));
+    }
+}
+
+#[test]
+fn rejects_invalid_contacts() {
+    for points in [
+        json!([]),
+        json!([[0, 1280, 0]]),
+        json!([[0, 1, 1], [0, 2, 2]]),
+    ] {
+        let input = json!({"mode":"action3","action":2,"points":points});
+        assert!(touch(&input.to_string(), (1280, 720)).is_err());
+    }
+}
+
+#[test]
+fn independent_audio_lanes_and_stop() {
+    let mut formats = [(0, 0); 3];
+    let mut send = |service_type, body| {
+        pcm(
+            &mut formats,
+            openlife_proto::Message {
+                service_type,
+                body,
+                timestamp_ms: Some(0),
+            },
+        )
+    };
+    send(MEDIA_INIT, media_init(44100, 2)).unwrap();
+    send(NAVI_TTS_INIT, media_init(16000, 1)).unwrap();
+    assert_eq!(
+        send(MEDIA_DATA, vec![1, 2, 3, 4]).unwrap().unwrap(),
+        [3, 0, 0, 172, 68, 2, 1, 2, 3, 4]
+    );
+    assert_eq!(
+        send(NAVI_TTS_DATA, vec![1, 2]).unwrap().unwrap(),
+        [4, 0, 0, 62, 128, 1, 1, 2]
+    );
+    assert_eq!(
+        send(MEDIA_STOP, vec![]).unwrap().unwrap(),
+        [3, 0, 0, 0, 0, 0]
+    );
+    assert!(send(MEDIA_DATA, vec![1, 2]).is_err());
+}

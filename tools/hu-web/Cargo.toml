@@ -1,0 +1,17 @@
+[workspace]
+
+[package]
+name = "openlife-hu-web"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+anyhow = "1"
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "ws", "query"] }
+openlife-hu = { path = "../../crates/openlife-hu", features = ["usb"] }
+openlife-proto = { path = "../../crates/openlife-proto" }
+openlife-tcp = { path = "../../crates/openlife-tcp" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt", "macros", "net", "sync", "time"] }
