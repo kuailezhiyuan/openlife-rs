@@ -192,6 +192,10 @@ impl Video {
         self.waiting().dropped = 0;
     }
 
+    pub(crate) fn discard_pending(&self) {
+        self.waiting().frames.clear();
+    }
+
     /// The next picture, if one is waiting.
     pub fn try_recv(&self) -> Option<Frame> {
         self.waiting().frames.pop_front()

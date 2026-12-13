@@ -1,3 +1,4 @@
+use super::transport::{confirm_info, gated_info, Gated};
 use super::*;
 use crate::{
     KeyframeReason::{EncoderStart, QueueDrop, TransportBackpressure},
@@ -439,41 +440,6 @@ async fn immediate_reconnect_owns_every_feed_before_old_drop_returns() {
     assert_closed(&control);
 }
 
-struct DelayedIdr<T>(T, Option<tokio::sync::oneshot::Receiver<()>>);
-
-impl Transport for DelayedIdr<DuplexStream> {
-    type Rx = Multiplexed<tokio::io::ReadHalf<DuplexStream>>;
-    type Tx = DelayedIdr<Multiplexed<tokio::io::WriteHalf<DuplexStream>>>;
-
-    fn split(self) -> (Self::Rx, Self::Tx) {
-        let (rx, tx) = Multiplexed(self.0).split();
-        (rx, DelayedIdr(tx, self.1))
-    }
-}
-
-impl<T: Sender> Sender for DelayedIdr<T> {
-    async fn send(&mut self, chunk: frame::Chunk) -> io::Result<()> {
-        self.0.send(chunk).await
-    }
-
-    async fn send_confirmed(&mut self, chunk: frame::Chunk) -> io::Result<()> {
-        self.0.send_confirmed(chunk).await
-    }
-
-    async fn start_confirmed(
-        &mut self,
-        chunk: frame::Chunk,
-    ) -> io::Result<openlife_proto::transport::WriteCompletion> {
-        assert_eq!(chunk.channel, frame::VIDEO);
-        self.send(chunk).await?;
-        let gate = self.1.take().unwrap();
-        Ok(Box::pin(async move {
-            gate.await.unwrap();
-            Ok(())
-        }))
-    }
-}
-
 struct SampleQueue {
     deadline: Option<std::time::Instant>,
     events: mpsc::UnboundedSender<SessionEvent>,
@@ -512,12 +478,13 @@ async fn pending_idr_keeps_commands_live_and_tick_samples_pictures_waiting_behin
     };
     let (ports, _) = setup(&watched);
     let sink = ports.outlet.sink();
-    let (release, blocked) = tokio::sync::oneshot::channel();
+    let (tx, mut gates) = mpsc::channel(1);
     connect(
         &ports,
-        |pipe| DelayedIdr(pipe, Some(blocked)),
+        |pipe| Gated(pipe, tx),
         async |mut car| {
-            car.handshake(asked()).await;
+            let info = gated_info(&mut car, &mut gates).await;
+            confirm_info(&mut car, info).await;
             car.start_the_encoder().await;
             sink.video(vec![1], true);
             assert_eq!(car.expect(VIDEO_DATA).await.body, [1]);
@@ -530,9 +497,98 @@ async fn pending_idr_keeps_commands_live_and_tick_samples_pictures_waiting_behin
                 })
             );
             assert!(events.is_empty());
-            release.send(()).unwrap();
+            gates.recv().await.unwrap().send(Ok(())).unwrap();
             assert_eq!(events.recv().await, Some(VideoIdrSent));
             assert_eq!(car.expect(VIDEO_DATA).await.body, [2]);
+        },
+    )
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_an_idr_from_the_latest_encoder_start_notifies_the_behavior() {
+    for transition in [
+        Some((HU_VIDEO_ENCODER_PAUSE, Paused, false)),
+        Some((HU_VIDEO_ENCODER_PAUSE, Paused, true)),
+        Some((HU_VIDEO_ENCODER_RESET, Reset, false)),
+        Some((HU_VIDEO_ENCODER_RESET, Reset, true)),
+        None, // A repeated START also requests a fresh keyframe.
+    ] {
+        let host = Host::default();
+        let (ports, _) = setup(&host);
+        let sink = ports.outlet.sink();
+        let (tx, mut gates) = mpsc::channel(1);
+        connect(
+            &ports,
+            |pipe| Gated(pipe, tx),
+            async |mut car| {
+                let info = gated_info(&mut car, &mut gates).await;
+                confirm_info(&mut car, info).await;
+                let (_, mut events) = host.take();
+                assert_eq!(events.recv().await, Some(VideoStream(false)));
+                car.start_the_encoder().await;
+                expect_start(&mut events).await;
+                sink.video(vec![1], true);
+                assert_eq!(car.expect(VIDEO_DATA).await.body, [1]);
+                let old = gates.recv().await.unwrap();
+                sink.video(vec![99], true);
+
+                if let Some((service, state, restart)) = transition {
+                    car.send(service, &[]).await;
+                    assert_eq!(events.recv().await, Some(VideoEncoder(state)));
+                    if !restart {
+                        old.send(Ok(())).unwrap();
+                        assert!(timeout(Duration::from_millis(10), events.recv())
+                            .await
+                            .is_err());
+                        return;
+                    }
+                }
+                car.start_the_encoder().await;
+                expect_start(&mut events).await;
+                old.send(Ok(())).unwrap();
+                sink.video(vec![2], true);
+                assert_eq!(car.expect(VIDEO_DATA).await.body, [2]);
+                assert!(events.is_empty(), "stale IDR after {transition:?}");
+                gates.recv().await.unwrap().send(Ok(())).unwrap();
+                assert_eq!(events.recv().await, Some(VideoIdrSent));
+                assert!(events.is_empty());
+            },
+        )
+        .await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn unrelated_prompt_and_keyframe_do_not_wait_for_a_host_module_write() {
+    let watched = Watched::default();
+    let (ports, presses) = setup(&watched);
+    let sink = ports.outlet.sink();
+    sink.stream(true);
+    let (tx, mut gates) = mpsc::channel(1);
+    connect(
+        &ports,
+        |pipe| Gated(pipe, tx),
+        async |mut car| {
+            let info = gated_info(&mut car, &mut gates).await;
+            confirm_info(&mut car, info).await;
+            watched
+                .handle()
+                .try_send(HostCommand::Navigation(
+                    crate::HostNavigation::RouteStarted(crate::RouteId(1)),
+                ))
+                .unwrap();
+            car.expect(MODULE_STATUS).await;
+            let pending = gates.recv().await.unwrap();
+            car.start_the_encoder().await;
+            assert_eq!(*presses.0.lock().unwrap(), [Command::KeyFrame]);
+            sink.navi(Navi::Pcm {
+                timestamp_ms: 0,
+                data: vec![1, 2],
+            });
+            car.expect(NAVI_TTS_INIT).await;
+            car.expect(NAVI_TTS_DATA).await;
+            pending.send(Ok(())).unwrap();
         },
     )
     .await;

@@ -45,15 +45,25 @@ impl AudioCommand {
     }
 }
 
+pub(super) enum AfterWrite {
+    Done,
+    Recording(bool),
+    ReportVr(i32),
+}
+
 impl<W: Sender> Session<'_, W> {
     pub(super) async fn audio_command(&mut self, command: AudioCommand) -> Result<()> {
         use AudioCommand::*;
-        match command {
+        let write = match command {
             MicStart | MicEnd => {
                 let on = command == MicStart;
-                self.confirm(if on { MIC_RECOG_START } else { MIC_RECORD_END }, 0, &[])
-                    .await?;
-                self.mic_recording = on;
+                self.start_write(
+                    if on { MIC_RECOG_START } else { MIC_RECORD_END },
+                    0,
+                    &[],
+                    AfterWrite::Recording(on),
+                )
+                .await?
             }
             SetVrModule(status) => {
                 let state = match status {
@@ -61,18 +71,42 @@ impl<W: Sender> Session<'_, W> {
                     VrStatus::Running => proto::VR_RUNNING,
                 };
                 let body = proto::module_status(proto::VR_MODULE, state);
-                self.confirm(VR_MODULE_STATUS, 0, &body).await?;
-                self.confirm(MODULE_STATUS, 0, &body).await?;
-                self.vr_module = state;
+                self.start_write(VR_MODULE_STATUS, 0, &body, AfterWrite::ReportVr(state))
+                    .await?
             }
             VrInit { rate, channels } => {
-                self.confirm(VR_INIT, 0, &proto::media_init(rate, channels))
-                    .await?;
+                self.start_write(
+                    VR_INIT,
+                    0,
+                    &proto::media_init(rate, channels),
+                    AfterWrite::Done,
+                )
+                .await?
             }
             VrData { timestamp_ms, data } => {
-                self.confirm(VR_DATA, timestamp_ms, &data).await?;
+                self.start_write(VR_DATA, timestamp_ms, &data, AfterWrite::Done)
+                    .await?
             }
-            VrStop => self.confirm(VR_STOP, 0, &[]).await?,
+            VrStop => self.start_write(VR_STOP, 0, &[], AfterWrite::Done).await?,
+        };
+        self.writes.audio = Some(write);
+        Ok(())
+    }
+
+    pub(super) async fn audio_written(&mut self, after: AfterWrite) -> Result<()> {
+        match after {
+            AfterWrite::Done => {}
+            AfterWrite::Recording(on) => self.mic_recording = on,
+            AfterWrite::ReportVr(state) => {
+                let body = proto::module_status(proto::VR_MODULE, state);
+                self.writes.audio = Some(
+                    self.start_write(MODULE_STATUS, 0, &body, AfterWrite::Done)
+                        .await?,
+                );
+                // Any later snapshot joins the same ordered command lane.
+                // It must reflect this status even while confirmation is pending.
+                self.vr_module = state;
+            }
         }
         Ok(())
     }

@@ -1,5 +1,6 @@
-//! Default opening sequence from 0x5e/cp2cl f73ed161, with the same
-//! advertised identity for RSA and UTF-8 v2 challenge handling.
+//! CarLife phone greeting from 5e80069, based on the wire behavior of
+//! YegorkaPomidorka/headswap c531d54507fc512badfcce82034ef62d53f6cf6b.
+//! Neither HU_INFO nor a channel ID is required to start the session.
 use super::{Session, SessionEvent};
 use anyhow::{ensure, Result};
 use openlife_proto::{auth, frame, proto, service::*, transport::Sender};
@@ -45,39 +46,70 @@ impl HandshakeEvent<'_> {
     pub fn standard(self) -> Vec<HandshakeStep> {
         use HandshakeStep::*;
         match self {
-            Self::Version { body, .. } => {
-                let (major, minor) = proto::decode_protocol_version(body);
-                vec![MatchVersion(major, minor)]
-            }
-            Self::HuInfo { version } => {
-                let mut steps = vec![
-                    Foreground,
-                    MobileInfo,
-                    ScreenOn,
-                    JudgeChannel,
-                    RequestFeatures,
-                ];
-                if version.is_some_and(|(major, _)| major > 2) {
-                    steps.push(SubscribeVehicles);
+            Self::Version { body, previous } => {
+                let Some(version @ (major, minor)) = proto::checked_protocol_version(body) else {
+                    tracing::warn!("carlife.handshake.invalid_version");
+                    return Vec::new();
+                };
+                if let Some(current) = previous {
+                    if current != version {
+                        tracing::warn!(?current, ?version, "carlife.handshake.conflicting_version");
+                    }
+                    return Vec::new();
                 }
-                steps.push(ModulesAtRest);
-                steps
+                let mut modules = vec![
+                    proto::PHONE_MODULE,
+                    proto::NAVI_MODULE,
+                    proto::MUSIC_MODULE,
+                    proto::VR_MODULE,
+                    6,
+                ];
+                if major >= 2 {
+                    modules.extend([8, 9]);
+                }
+                vec![
+                    MatchVersion(major, minor),
+                    Foreground,
+                    ScreenOn,
+                    MobileInfo,
+                    DeferredModules {
+                        delay: Duration::from_millis(500),
+                        modules,
+                    },
+                ]
             }
-            Self::Statistics { online: true } => vec![JudgeChannel],
-            Self::Statistics { online: false } => Vec::new(),
+            Self::HuInfo { .. } => Vec::new(),
+            Self::Statistics { .. } => vec![JudgeChannel, RequestFeatures, SubscribeVehicles],
         }
     }
 }
 
 impl<W: Sender> Session<'_, W> {
     pub(super) async fn handshake(&mut self, event: HandshakeEvent<'_>) -> Result<()> {
+        let steps = self.behavior.handshake(event);
+        self.run_handshake(steps.into_iter()).await
+    }
+
+    pub(super) async fn run_handshake(
+        &mut self,
+        mut steps: std::vec::IntoIter<HandshakeStep>,
+    ) -> Result<()> {
         use HandshakeStep::*;
-        for step in self.behavior.handshake(event) {
+        // Validate the identity before writing any part of the greeting.
+        let info = if steps.as_slice().contains(&MobileInfo) {
+            let bytes = self.identity.encode();
+            ensure!(
+                bytes.len() <= frame::max_body(frame::CMD) as usize,
+                "MD_INFO exceeds command channel limit"
+            );
+            bytes
+        } else {
+            Vec::new()
+        };
+        while let Some(step) = steps.next() {
             match step {
                 MatchVersion(major, minor) => {
-                    let version = (major, minor);
-                    self.car_version = Some(version);
-                    self.status.with(|s| s.carlife.protocol = Some(version));
+                    self.car_version = Some((major, minor));
                     self.send(
                         MATCH_STATUS,
                         &proto::protocol_version_match_status(proto::MATCH),
@@ -87,16 +119,14 @@ impl<W: Sender> Session<'_, W> {
                 Foreground => self.send(FOREGROUND, &[]).await?,
                 ScreenOn => self.send(SCREEN_ON, &[]).await?,
                 MobileInfo => {
-                    let info = self.identity.encode();
-                    ensure!(
-                        info.len() <= frame::max_body(frame::CMD) as usize,
-                        "MD_INFO exceeds command channel limit"
-                    );
                     // A retained host handle can submit VR writes on another channel.
                     if self.host_rx.is_closed() && self.host_rx.is_empty() {
                         self.send(MD_INFO, &info).await?;
                     } else {
-                        self.confirm(MD_INFO, 0, &info).await?;
+                        ensure!(self.writes.greeting.is_none(), "overlapping MD_INFO writes");
+                        self.writes.greeting =
+                            Some(self.start_write(MD_INFO, 0, &info, steps).await?);
+                        return Ok(());
                     }
                 }
                 JudgeChannel => self.judge().await?,
@@ -122,7 +152,10 @@ impl<W: Sender> Session<'_, W> {
 
     fn online(&mut self) {
         self.up = true;
-        self.status.with(|s| s.carlife.session_up = true);
+        self.status.with(|s| {
+            s.carlife.protocol = self.car_version;
+            s.carlife.session_up = true;
+        });
         tracing::info!(version = ?self.car_version, "carlife.session_up");
         self.ports.delegate.session(true);
     }
@@ -135,6 +168,7 @@ impl<W: Sender> Session<'_, W> {
                 let state = match id {
                     proto::MUSIC_MODULE => i32::from(self.media_format.is_some()),
                     proto::VR_MODULE => self.vr_module,
+                    proto::NAVI_MODULE => self.navi_module,
                     _ => proto::MODULE_IDLE,
                 };
                 (id, state)

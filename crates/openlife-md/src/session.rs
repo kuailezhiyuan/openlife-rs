@@ -1,8 +1,8 @@
 //! One mobile-device session. The peer speaks first. Transport backends
 //! supply complete messages, whether the channels share a pipe or not.
 //!
-//! VERSION reports the match. HU_INFO triggers the phone greeting, feature
-//! requests and module report. Statistics may arrive on either side of HU_INFO.
+//! A valid VERSION starts the phone greeting and schedules the module report.
+//! Statistics trigger the channel verdict, feature request and vehicle subscription.
 //! The session behavior can select an alternate order before connection.
 //!
 //! * **Touch and panel keys go one way.** They arrive on the sixth channel and
@@ -31,6 +31,7 @@ pub(crate) mod behavior;
 pub(crate) mod handshake;
 use handshake::HandshakeEvent;
 mod subscriptions;
+mod writes;
 use crate::link::{Event, Location};
 use crate::machine::Machine;
 use crate::outlet::{Frame, Video};
@@ -45,6 +46,7 @@ use openlife_proto::media::{Media, Navi, Voice};
 use openlife_proto::now_playing::{NowPlaying, Track};
 use openlife_proto::press::{Command, TouchContact, PHONE_DROP, PHONE_HOOK_SWITCH, PHONE_MUTE};
 use openlife_proto::{frame, names, proto};
+use writes::{Pending, Writes};
 
 use openlife_proto::service::*;
 
@@ -173,6 +175,7 @@ pub(crate) async fn serve(
     let mut session = Session {
         feeds: Some(feeds),
         host_rx,
+        writes: Writes::default(),
         streaming: outlet.streaming(),
         subscriptions: subscriptions::State::new(behavior.subscriptions()),
         behavior,
@@ -192,6 +195,7 @@ pub(crate) async fn serve(
         voice_open: false,
         mic_recording: false,
         vr_module: proto::MODULE_IDLE,
+        navi_module: proto::NAVI_IDLE,
         track: Track::default(),
         art: None,
         // Nothing is known about where the song is until the phone says, and
@@ -234,16 +238,22 @@ pub(crate) async fn serve(
     // clock rather than the video one's, and a session whose picture is paused
     // still has a song playing behind the panel.
     let mut progress_at = Instant::now() + PROGRESS_PERIOD;
-    const INBOUND_QUOTA: usize = 8;
+    const INPUT_QUOTA: usize = 8;
+    let mut incoming_due = 0;
+    let mut host_due = 0;
     let mut inbound_while_waiting = 0;
     let mut waiting_navigation = None;
     let mut host_open = true;
     let mut host_voice = false;
-    let mut idr_write: Option<WriteCompletion> = None;
     enum Dispatch {
         Incoming(Option<std::io::Result<frame::Chunk>>),
         Host(Option<HostCommand>),
         ModulesDue,
+        Tick,
+        Greeted(Result<std::vec::IntoIter<handshake::HandshakeStep>>),
+        AudioWritten(Result<audio::AfterWrite>),
+        ModuleWritten(Result<()>),
+        PromptEnded(Result<()>),
     }
 
     loop {
@@ -255,12 +265,26 @@ pub(crate) async fn serve(
         };
         let modules_due = session.modules_due.as_ref().map(|(at, _)| *at);
         let plugin_deadline = session.behavior.next_deadline().map(Instant::from_std);
-        let poll_host = host_open && session.up && waiting_navigation.is_none();
+        let poll_host = host_open
+            && session.up
+            && waiting_navigation.is_none()
+            && session.writes.greeting.is_none()
+            && session.writes.audio.is_none()
+            && session.writes.module.is_none();
+        // Count only inputs processed while the timer is due. Traffic before
+        // the deadline must not use up the budget for a queued STOP or cancel.
+        let due = plugin_deadline.is_some_and(|at| at <= Instant::now());
+        if !due {
+            incoming_due = 0;
+            host_due = 0;
+        }
+        // A queued host cancellation is still ahead of Tick while the
+        // preceding FIFO write is pending. Its completion wakes this loop.
+        let defer_tick = !poll_host
+            && session.up
+            && host_due < INPUT_QUOTA
+            && (waiting_navigation.is_some() || !session.host_rx.is_empty());
         tokio::select! {
-            _ = wait_until(plugin_deadline) => {
-                let video_queue_empty = feeds.video.as_ref().is_none_or(|v| v.snapshot().queued_frames == 0);
-                session.dispatch(SessionEvent::Tick { video_queue_empty }).await?;
-            }
             changed = session.streaming.changed() => {
                 changed.context("screen stream publisher disconnected")?;
                 session.observe_stream().await?;
@@ -270,11 +294,37 @@ pub(crate) async fn serve(
             next = async {
                 tokio::select! {
                     biased;
+                    steps = Pending::finish(&mut session.writes.greeting) => Dispatch::Greeted(steps),
+                    written = Pending::finish(&mut session.writes.audio) => Dispatch::AudioWritten(written),
+                    written = Pending::finish(&mut session.writes.module) => Dispatch::ModuleWritten(written),
+                    written = Pending::finish(&mut session.writes.tts_end) => Dispatch::PromptEnded(written),
                     _ = wait_until(modules_due) => Dispatch::ModulesDue,
-                    arriving = incoming.next(), if inbound_while_waiting < INBOUND_QUOTA => Dispatch::Incoming(arriving),
-                    command = session.host_rx.recv(), if poll_host => Dispatch::Host(command),
+                    arriving = incoming.next(), if (defer_tick || incoming_due < INPUT_QUOTA) && (!poll_host || inbound_while_waiting < INPUT_QUOTA) => Dispatch::Incoming(arriving),
+                    command = session.host_rx.recv(), if poll_host && host_due < INPUT_QUOTA => Dispatch::Host(command),
+                    _ = wait_until(plugin_deadline), if !defer_tick => Dispatch::Tick,
                 }
             } => match next {
+                Dispatch::Greeted(steps) => session.run_handshake(steps?).await?,
+                Dispatch::AudioWritten(result) => session.audio_written(result?).await?,
+                Dispatch::ModuleWritten(result) => {
+                    result?;
+                    session.flush_actions().await?;
+                }
+                Dispatch::PromptEnded(result) => {
+                    result?;
+                    session.dispatch(SessionEvent::TtsEnded).await?;
+                }
+                Dispatch::Tick => {
+                    // A command may have arrived while the timer slept and
+                    // the blocked FIFO was not being polled.
+                    if !poll_host && session.up && host_due < INPUT_QUOTA && !session.host_rx.is_empty() {
+                        continue;
+                    }
+                    incoming_due = 0;
+                    host_due = 0;
+                    let video_queue_empty = feeds.video.as_ref().is_none_or(|v| v.snapshot().queued_frames == 0);
+                    session.dispatch(SessionEvent::Tick { video_queue_empty }).await?;
+                }
                 Dispatch::ModulesDue => {
                     session.initial_modules().await?;
                     session.dispatch(SessionEvent::Ready).await?;
@@ -283,6 +333,7 @@ pub(crate) async fn serve(
                     }
                 }
                 Dispatch::Incoming(Some(Ok(chunk))) => {
+                    incoming_due += usize::from(due);
                     if poll_host && !session.host_rx.is_empty() {
                         inbound_while_waiting += 1;
                     }
@@ -291,6 +342,7 @@ pub(crate) async fn serve(
                 Dispatch::Incoming(Some(Err(e))) => return Err(e.into()),
                 Dispatch::Incoming(None) => return Ok(()),
                 Dispatch::Host(command) => {
+                    host_due += usize::from(due);
                     inbound_while_waiting = 0;
                     match command {
                         Some(HostCommand::Audio(command)) => {
@@ -311,13 +363,13 @@ pub(crate) async fn serve(
             },
             // TCP admission is not a completed write. Keep the confirmation
             // in this loop so a slow video socket cannot block other channels.
-            result = async { idr_write.as_mut().unwrap().await }, if idr_write.is_some() => {
-                result.context("write video keyframe")?;
-                idr_write = None;
-                session.dispatch(SessionEvent::VideoIdrSent).await?;
+            current = Pending::finish(&mut session.writes.idr) => {
+                if current? {
+                    session.dispatch(SessionEvent::VideoIdrSent).await?;
+                }
             }
-            frame = recv_video(&mut feeds.video), if idr_write.is_none() => {
-                idr_write = session.send_video(frame).await?;
+            frame = recv_video(&mut feeds.video), if session.writes.idr.is_none() => {
+                session.writes.idr = session.send_video(frame).await?.map(Pending::idr);
             }
             // A picture the queue had no room for went, so the ones behind it
             // cannot be decoded: the phone is asked to start again. The request
@@ -337,7 +389,7 @@ pub(crate) async fn serve(
             // The prompt, on the channel the car keeps for speech. Written as it
             // arrives for the same reason as the music, but the end of it is
             // also decided here: see `TTS_IDLE`.
-            item = recv_feed(&mut feeds.navi), if !matches!(session.prompt, Prompt::Buffered { .. }) => match item {
+            item = recv_feed(&mut feeds.navi), if session.writes.tts_end.is_none() && !matches!(session.prompt, Prompt::Buffered { .. }) => match item {
                 Some(item) => session.send_navi(item).await?,
                 None => feeds.navi = None,
             },
@@ -610,6 +662,7 @@ enum Prompt {
 struct Session<'a, W: Sender> {
     behavior: Box<dyn SessionBehavior>,
     host_rx: mpsc::Receiver<HostCommand>,
+    writes: Writes,
     streaming: watch::Receiver<bool>,
     feeds: Option<Feeds<'a>>,
     subscriptions: subscriptions::State,
@@ -656,6 +709,8 @@ struct Session<'a, W: Sender> {
     mic_recording: bool,
     /// Last VR module status, independent of capture.
     vr_module: i32,
+    /// Last navigation status queued before the initial module snapshot.
+    navi_module: i32,
     /// What the phone has said about the song that is playing, folded together.
     /// It describes one attribute per update and the car's message is the whole
     /// song, so this is what the two are reconciled through.
@@ -727,48 +782,6 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 impl<W: Sender> Session<'_, W> {
-    /// Run the synchronous decision first, then complete its actions in order.
-    async fn dispatch(&mut self, event: SessionEvent) -> Result<()> {
-        let actions = self.behavior.on_event(Instant::now().into_std(), event);
-        for action in actions {
-            match action {
-                SessionAction::SetNaviModule(status) => {
-                    let state = match status {
-                        NavigationStatus::Idle => proto::NAVI_IDLE,
-                        NavigationStatus::Running => proto::NAVI_RUNNING,
-                    };
-                    let body = proto::module_status(proto::NAVI_MODULE, state);
-                    self.confirm(MODULE_STATUS, 0, &body).await?;
-                }
-                SessionAction::SendNextTurn(turn) => {
-                    if self.subscriptions.tbt_active() {
-                        self.send(NEXT_TURN, &turn.encode()).await?;
-                    }
-                }
-                SessionAction::RequestKeyframe => {
-                    if let Err(error) = self.ports.input.press(Command::KeyFrame).await {
-                        tracing::warn!(%error, "carlife.video.keyframe_request_failed");
-                    }
-                }
-                SessionAction::EmitTtsInit => self.emit_tts_init().await?,
-                SessionAction::ResendNowPlaying => self.write_media().await?,
-            }
-        }
-        Ok(())
-    }
-
-    /// A cross-channel dependency requires completion of the local write.
-    async fn confirm(&mut self, service: u32, timestamp: u32, body: &[u8]) -> Result<()> {
-        let channel = service >> 16;
-        self.writer
-            .send_confirmed(frame::Chunk {
-                channel,
-                body: frame::encode(channel, service, timestamp, body),
-            })
-            .await
-            .with_context(|| format!("confirm write {service:#010x}"))
-    }
-
     /// The bytes of a frame this code could not read, as the one line that says
     /// so.
     ///
@@ -1159,6 +1172,7 @@ impl<W: Sender> Session<'_, W> {
                     names::ServiceType(HU_VIDEO_ENCODER_START)
                 );
                 let now = Instant::now();
+                self.reset_video_timeline();
                 self.started_at = Some(now);
                 self.status.with(|s| s.carlife.encoding = true);
                 // From here the car is reading pictures, so a picture the queue
@@ -1184,6 +1198,7 @@ impl<W: Sender> Session<'_, W> {
                     "carlife.msg.recv service_type={}",
                     names::ServiceType(message.service_type)
                 );
+                self.reset_video_timeline();
                 self.started_at = None;
                 self.status.with(|s| s.carlife.encoding = false);
                 // A paused car is not one to report a drop to: the pictures
@@ -1529,6 +1544,17 @@ impl<W: Sender> Session<'_, W> {
         Ok(())
     }
 
+    fn reset_video_timeline(&mut self) {
+        // A completed write may already have left its slot while older
+        // pictures are still queued. Neither belongs to the next decoder.
+        if let Some(write) = &mut self.writes.idr {
+            write.invalidate();
+        }
+        if let Some(video) = &self.feeds.as_ref().expect("live session").video {
+            video.discard_pending();
+        }
+    }
+
     /// One picture from the CarPlay side, on the video channel.
     ///
     /// A frame that arrives before the car has started the encoder, or while it
@@ -1682,9 +1708,8 @@ impl<W: Sender> Session<'_, W> {
 
     async fn close_navi(&mut self) -> Result<()> {
         if matches!(self.prompt, Prompt::Playing { .. }) {
-            self.confirm(NAVI_TTS_END, 0, &[]).await?;
+            self.writes.tts_end = Some(self.start_write(NAVI_TTS_END, 0, &[], ()).await?);
             self.prompt = Prompt::Closed;
-            self.dispatch(SessionEvent::TtsEnded).await?;
         }
         Ok(())
     }

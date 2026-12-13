@@ -95,7 +95,7 @@ async fn connect<F: std::future::Future<Output = ()>>(
 impl Panel {
     async fn report_channel(&mut self, channel: &str) {
         self.car.send(HU_STATISTIC_INFO, &statistics(channel)).await;
-        assert_eq!(self.car.expect(MD_AUTHEN_RESULT).await.body, [8, 1]);
+        assert_eq!(self.car.expect_statistics_reply().await.body, [8, 1]);
     }
 
     fn artwork(&self, bytes: &[u8]) {

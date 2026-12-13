@@ -310,31 +310,18 @@ impl Car {
         assert_eq!(self.expect(MATCH_STATUS).await.body, [8, 1]);
     }
 
-    // A gated writer can hold MD_INFO here until the peer confirms the write.
-    async fn request_info(&mut self) -> frame::Message {
-        self.send(HU_INFO, &[]).await;
+    async fn greet(&mut self, major: i32) -> frame::Message {
+        self.version(major).await;
         assert!(self.expect(FOREGROUND).await.body.is_empty());
+        assert!(self.expect(SCREEN_ON).await.body.is_empty());
         self.expect(MD_INFO).await
     }
 
-    async fn expect_configuration(&mut self, major: i32) {
+    async fn expect_statistics_reply(&mut self) -> frame::Message {
+        let verdict = self.expect(MD_AUTHEN_RESULT).await;
         assert!(self.expect(FEATURE_CONFIG_REQUEST).await.body.is_empty());
-        if major > 2 {
-            assert!(self.expect(CAR_DATA_SUBSCRIBE).await.body.is_empty());
-        }
-        assert_eq!(
-            self.expect(MODULE_STATUS).await.body,
-            proto::modules_at_rest()
-        );
-    }
-
-    /// Complete the exchange without sending statistics.
-    async fn greet(&mut self, major: i32) -> frame::Message {
-        self.version(major).await;
-        let info = self.request_info().await;
-        assert!(self.expect(SCREEN_ON).await.body.is_empty());
-        self.expect_configuration(major).await;
-        info
+        assert!(self.expect(CAR_DATA_SUBSCRIBE).await.body.is_empty());
+        verdict
     }
 
     async fn introduce(&mut self, channel: &str) -> frame::Message {
@@ -342,16 +329,11 @@ impl Car {
     }
 
     async fn introduce_as(&mut self, channel: &str, major: i32) -> frame::Message {
-        self.version(major).await;
+        self.greet(major).await;
         self.send(HU_STATISTIC_INFO, &statistics(channel)).await;
-        self.request_info_with_statistics(major).await
-    }
-
-    async fn request_info_with_statistics(&mut self, major: i32) -> frame::Message {
-        self.request_info().await;
-        assert!(self.expect(SCREEN_ON).await.body.is_empty());
-        let verdict = self.expect(MD_AUTHEN_RESULT).await;
-        self.expect_configuration(major).await;
+        let verdict = self.expect_statistics_reply().await;
+        self.send(HU_INFO, &[]).await;
+        self.expect(MODULE_STATUS).await;
         verdict
     }
 
@@ -2063,7 +2045,7 @@ fn the_cars_stamp_is_read_as_utc_plus_eight() {
 }
 
 #[tokio::test]
-async fn protocol_two_skips_vehicle_subscription_but_accepts_unsolicited_reports() {
+async fn protocol_two_subscribes_and_accepts_reports_before_acknowledgement() {
     let cfg = Machine::default();
     let (device, pipe) = tokio::io::duplex(64 * 1024);
     let status = Arc::new(Report::new());
@@ -2073,8 +2055,7 @@ async fn protocol_two_skips_vehicle_subscription_but_accepts_unsolicited_reports
         let mut car = Car { pipe };
         car.introduce_as("20062100", 2).await;
 
-        // A car that reports regardless, which is the other half: the
-        // position reaches the page, and so does the speed.
+        // The HU can report position and speed before acknowledging the subscription.
         car.send(HU_CAR_GPS, &position()).await;
         car.send(HU_CAR_VELOCITY, &speed(37)).await;
         // A message the session answers, so that both are known to have been

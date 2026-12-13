@@ -35,13 +35,13 @@ The library does not launch ADB or configure port forwarding.
 
 ## Handshake and authentication
 
-The default sequence follows [cp2cl f73ed161](https://github.com/0x5e/cp2cl/blob/f73ed1614e980ba93d44fc96ad24471cd12e0734/crates/carlife-md/src/carlife/session.rs#L868-L997).
-The MD replies to `HU_PROTOCOL_VERSION` with `MATCH_STATUS` only. On `HU_INFO`
-it sends `FOREGROUND`, `MD_INFO` and `SCREEN_ON`, then reports the channel
-verdict if the HU has already sent statistics. Otherwise the verdict follows
-the statistics when they arrive. The MD requests features and, for protocol
-major versions above 2, vehicle data. It sends the four idle module states
-before calling `Delegate::session(true)` and delivering `SessionEvent::Ready`.
+The first valid `HU_PROTOCOL_VERSION` triggers the CarLife 2.0 phone greeting
+in order: `MATCH_STATUS`, `FOREGROUND`, `SCREEN_ON`, then `MD_INFO`.
+The MD calls `Delegate::session(true)` after the greeting. It reports five
+modules for v1 or seven for v2 and later after 500 ms, then delivers
+`SessionEvent::Ready`. Repeated versions and `HU_INFO` do not restart the greeting.
+Each `HU_STATISTIC_INFO` triggers `MD_AUTHEN_RESULT`, `FEATURE_CONFIG_REQUEST`
+and `CAR_DATA_SUBSCRIBE`, independently of `HU_INFO`.
 
 Override `Delegate::mobile_identity` to supply a `proto::MobileIdentity`
 once per connection. The MD uses the same identity for `MD_INFO` and authentication.

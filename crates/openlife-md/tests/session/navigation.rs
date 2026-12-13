@@ -127,15 +127,13 @@ async fn ready_waits_for_the_whole_initial_report_and_releases_queued_commands_i
         session
             .try_send(HostCommand::Audio(AudioCommand::MicStart))
             .unwrap();
-        car.version(2).await;
-        car.request_info().await;
-        car.expect(SCREEN_ON).await;
-        car.expect(FEATURE_CONFIG_REQUEST).await;
+        car.greet(2).await;
+        tokio::time::advance(Duration::from_millis(500)).await;
         // Only the outer header fits. The initial report is still blocked.
         assert!(host.events.lock().unwrap().is_empty());
         assert_eq!(
             car.expect(MODULE_STATUS).await.body,
-            proto::module_statuses(&[(1, 0), (2, 0), (3, 0), (4, 0)])
+            proto::module_statuses(&[(1, 0), (2, 0), (3, 0), (4, 0), (6, 0), (8, 0), (9, 0)])
         );
         module(&mut car, proto::NAVI_RUNNING).await;
         car.expect(MIC_RECOG_START).await;
@@ -253,14 +251,14 @@ async fn reconnect_replaces_the_handle_and_resets_readiness_and_subscription() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn repeated_hu_info_replays_the_idle_report_without_repeating_ready() {
+async fn repeated_hu_info_and_version_do_not_reset_navigation_or_repeat_ready() {
     let host = Host::default();
     host.connect(65536, |mut car, session| async move {
         car.introduce("20062100").await;
         session.send(Navigation(RouteStarted(ROUTE))).await.unwrap();
         module(&mut car, proto::NAVI_RUNNING).await;
-        assert_eq!(car.request_info_with_statistics(3).await.body, [8, 1]);
-        car.version(3).await;
+        car.send(HU_INFO, &[]).await;
+        car.send(HU_PROTOCOL_VERSION, &[8, 3, 16, 0]).await;
         car.ask(&[TURN_BY_TURN]).await;
     })
     .await;
@@ -350,4 +348,219 @@ async fn sustained_input_yields_one_command_per_eight_frames() {
             .count(),
         1024
     );
+}
+
+#[derive(Default)]
+struct TimedTurn(Option<std::time::Instant>);
+
+impl SessionBehavior for TimedTurn {
+    fn subscriptions(&self) -> Subscriptions {
+        Subscriptions {
+            navigation: true,
+            media: false,
+        }
+    }
+
+    fn on_event(&mut self, now: std::time::Instant, event: SessionEvent) -> Vec<SessionAction> {
+        match event {
+            TbtSubscription(true) => self.0 = Some(now + Duration::from_millis(100)),
+            TbtSubscription(false) | FromHost(RouteEnded(ROUTE)) => {
+                assert!(self.0.take().is_some(), "Tick ran before cancellation");
+                return vec![SessionAction::SetNaviModule(crate::NavigationStatus::Idle)];
+            }
+            SessionEvent::Tick { .. } => {
+                assert!(now >= self.0.take().unwrap());
+                return vec![SessionAction::SendNextTurn(turn(30))];
+            }
+            _ => {}
+        }
+        Vec::new()
+    }
+
+    fn next_deadline(&self) -> Option<std::time::Instant> {
+        self.0
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn ready_cancellations_precede_tick_but_sustained_input_cannot_starve_it() {
+    enum Input {
+        Stop,
+        RouteEnd,
+        Burst,
+    }
+    for input in [Input::Stop, Input::RouteEnd, Input::Burst] {
+        let watched = Watched {
+            behavior: Some(Box::new(|| Box::<TimedTurn>::default())),
+            ..Default::default()
+        };
+        let ports = ports(
+            Arc::new(Outlet::new()),
+            &watched,
+            home(),
+            Arc::new(Report::new()),
+            no_location(),
+        );
+        let settings = Machine::default();
+        let (device, pipe) = tokio::io::duplex(65536);
+        let mut car = Car { pipe };
+        let mut session = Box::pin(run(device, &settings, None, &ports));
+        tokio::select! {
+            result = &mut session => panic!("premature disconnect: {result:?}"),
+            _ = async {
+                car.greet(3).await;
+                car.expect(MODULE_STATUS).await;
+                start(&mut car).await;
+            } => {}
+        }
+
+        // Keep the session unpolled until both input and the timer are ready.
+        let frames = if matches!(input, Input::Burst) { 64 } else { 4 };
+        let media = module_list(&[MEDIA]);
+        for _ in 0..frames {
+            car.send(HU_DATA_SUBSCRIBE_START, &media).await;
+        }
+        match input {
+            Input::Stop => {
+                car.send(HU_DATA_SUBSCRIBE_STOP, &module_list(&[TURN_BY_TURN]))
+                    .await
+            }
+            Input::RouteEnd => watched
+                .handle()
+                .try_send(Navigation(RouteEnded(ROUTE)))
+                .unwrap(),
+            // The reply marks the end of the burst on the wire.
+            Input::Burst => car.send(HU_GO_TO_FOREGROUND, &[]).await,
+        }
+        tokio::time::advance(Duration::from_millis(101)).await;
+        let peer = async move {
+            if matches!(input, Input::Burst) {
+                assert_eq!(car.expect(NEXT_TURN).await.body, turn(30).encode());
+                car.expect(GO_TO_FOREGROUND_RESPONSE).await;
+            } else {
+                module(&mut car, proto::NAVI_IDLE).await;
+            }
+        };
+        let (result, ()) = tokio::join!(session, peer);
+        result.unwrap();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn queued_route_end_precedes_tick_while_vr_write_is_pending() {
+    use super::transport::{confirm_info, gated_info, Gated};
+    let watched = Watched {
+        behavior: Some(Box::new(|| Box::<TimedTurn>::default())),
+        ..Default::default()
+    };
+    let ports = ports(
+        quiet(),
+        &watched,
+        home(),
+        Arc::new(Report::new()),
+        no_location(),
+    );
+    let (device, pipe) = tokio::io::duplex(65536);
+    let (tx, mut gates) = mpsc::channel(1);
+    let settings = Machine::default();
+    let peer = async {
+        let mut car = Car { pipe };
+        let info = gated_info(&mut car, &mut gates).await;
+        confirm_info(&mut car, info).await;
+        start(&mut car).await;
+        watched
+            .handle()
+            .try_send(HostCommand::Audio(AudioCommand::VrStop))
+            .unwrap();
+        car.expect(VR_STOP).await;
+        let pending = gates.recv().await.unwrap();
+        watched
+            .handle()
+            .try_send(Navigation(RouteEnded(ROUTE)))
+            .unwrap();
+        car.expect_silence(Duration::from_millis(101)).await;
+        pending.send(Ok(())).unwrap();
+        module(&mut car, proto::NAVI_IDLE).await;
+        gates.recv().await.unwrap().send(Ok(())).unwrap();
+    };
+    let (result, ()) = tokio::join!(
+        run_transport(Gated(device, tx), &settings, None, &ports),
+        peer
+    );
+    result.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_continuously_refilled_host_fifo_yields_to_the_due_tick() {
+    struct BusyHost {
+        handle: Arc<std::sync::OnceLock<SessionHandle>>,
+        remaining: usize,
+        deadline: Option<std::time::Instant>,
+    }
+    impl SessionBehavior for BusyHost {
+        fn on_event(&mut self, now: std::time::Instant, event: SessionEvent) -> Vec<SessionAction> {
+            match event {
+                Ready => {
+                    self.deadline = Some(now);
+                    self.handle
+                        .get()
+                        .unwrap()
+                        .try_send(Navigation(RouteStarted(ROUTE)))
+                        .unwrap();
+                }
+                FromHost(RouteStarted(_)) => {
+                    self.remaining -= 1;
+                    if self.remaining > 0 {
+                        self.handle
+                            .get()
+                            .unwrap()
+                            .try_send(Navigation(RouteStarted(ROUTE)))
+                            .unwrap();
+                    }
+                }
+                SessionEvent::Tick { .. } => {
+                    assert_eq!(self.remaining, 24);
+                    self.deadline = None;
+                    return vec![SessionAction::SetNaviModule(crate::NavigationStatus::Idle)];
+                }
+                _ => {}
+            }
+            Vec::new()
+        }
+        fn next_deadline(&self) -> Option<std::time::Instant> {
+            self.deadline
+        }
+    }
+    let handle = Arc::new(std::sync::OnceLock::new());
+    let shared = handle.clone();
+    let watched = Watched {
+        behavior: Some(Box::new(move || {
+            Box::new(BusyHost {
+                handle: shared.clone(),
+                remaining: 32,
+                deadline: None,
+            })
+        })),
+        ..Default::default()
+    };
+    let ports = ports(
+        quiet(),
+        &watched,
+        home(),
+        Arc::new(Report::new()),
+        no_location(),
+    );
+    let settings = Machine::default();
+    let (device, pipe) = tokio::io::duplex(65536);
+    let mut car = Car { pipe };
+    let mut session = Box::pin(run(device, &settings, None, &ports));
+    assert!(futures_util::poll!(&mut session).is_pending());
+    handle.set(watched.handle()).unwrap();
+    let peer = async move {
+        car.greet(2).await;
+        car.expect(MODULE_STATUS).await;
+        module(&mut car, proto::NAVI_IDLE).await;
+    };
+    let (result, ()) = tokio::join!(session, peer);
+    result.unwrap();
 }
