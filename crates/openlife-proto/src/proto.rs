@@ -244,6 +244,81 @@ pub fn decode_video_encoder_info(body: &[u8]) -> VideoEncoderInfo {
     }
 }
 
+/// The v2 proof covers the textual SDK, not the numeric SDK in field 21.
+pub fn decode_mobile_identity(body: &[u8]) -> Option<MobileIdentity> {
+    let fields = Reader::parse(body)?;
+    let text = |n| {
+        std::str::from_utf8(fields.bytes(n).unwrap_or_default())
+            .ok()
+            .map(str::to_owned)
+    };
+    let identity = MobileIdentity {
+        device: DeviceInfo {
+            os: text(1)?,
+            brand: text(4)?,
+            model: text(14)?,
+            release: text(19)?,
+            sdk_int: fields.int(21).unwrap_or_default(),
+            bt_address: text(23)?,
+        },
+        manufacturer: text(13)?,
+        sdk: text(20)?,
+        carlife_version: text(24)?,
+        carlife_type: fields.int(25).unwrap_or_default(),
+    };
+    if identity.device.brand.is_empty()
+        || identity.device.model.is_empty()
+        || identity.sdk.is_empty()
+    {
+        return None;
+    }
+    Some(identity)
+}
+
+pub fn authen_request(value: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    put_required_str(&mut out, 1, value);
+    out
+}
+
+// Both authentication messages carry a single UTF-8 string in field 1.
+pub use decode_authen_request as decode_authen_response;
+
+pub fn protocol_version(major: i32, minor: i32) -> Vec<u8> {
+    let mut out = Vec::new();
+    put_int(&mut out, 1, major);
+    put_int(&mut out, 2, minor);
+    out
+}
+
+pub fn decode_protocol_version_match_status(body: &[u8]) -> Option<i32> {
+    Reader::parse(body)?.uint(1)?.try_into().ok()
+}
+
+pub fn statistic_info(info: &StatisticInfo<'_>) -> Vec<u8> {
+    let mut out = Vec::new();
+    put_required_str(&mut out, 1, info.cuid);
+    put_required_str(&mut out, 2, info.version_name);
+    put_int(&mut out, 3, info.version_code);
+    put_required_str(&mut out, 4, info.channel);
+    put_int(&mut out, 5, info.connect_count);
+    put_int(&mut out, 6, info.connect_success_count);
+    put_int(&mut out, 7, info.connect_time);
+    out
+}
+
+pub fn feature_configs(configs: &[(&str, i32)]) -> Vec<u8> {
+    let mut out = Vec::new();
+    put_int(&mut out, 1, configs.len() as i32);
+    for &(key, value) in configs {
+        let mut entry = Vec::new();
+        put_required_str(&mut entry, 1, key);
+        put_int(&mut entry, 2, value);
+        put_bytes(&mut out, 2, &entry);
+    }
+    out
+}
+
 /// `MSG_CMD_MD_AUTHEN_RESPONSE` — the answer to the car's authentication
 /// challenge, which is `carlife::auth`'s business to produce.
 pub fn authen_response(encrypt_value: &str) -> Vec<u8> {
