@@ -275,3 +275,30 @@ async fn full_receive_queue_cannot_hold_the_other_lanes_open_forever() {
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn wheelplay_empty_heartbeat_on_cmd_keeps_the_session_open() {
+    timeout(LIMIT, async {
+        let (mut rx, _tx, mut peer) = raw_peer().await;
+        let heartbeat = [0, 0, 0, 0, 0, 2, 0, 2];
+        let version = [0, 4, 0, 0, 0, 1, 0x80, 1, 8, 3, 16, 0];
+        peer[0].write_all(&heartbeat).await.unwrap();
+        peer[0].write_all(&version).await.unwrap();
+        assert_eq!(rx.recv().await.unwrap().unwrap().body, heartbeat);
+        assert_eq!(rx.recv().await.unwrap().unwrap().body, version);
+        for invalid in [
+            frame::encode(CMD, 0x20002, 0, &[1]),
+            frame::encode(CMD, 0x20001, 0, &[]),
+        ] {
+            assert_eq!(
+                frame::read_inner(&mut invalid.as_slice(), CMD)
+                    .await
+                    .unwrap_err()
+                    .kind(),
+                ErrorKind::InvalidData
+            );
+        }
+    })
+    .await
+    .unwrap();
+}

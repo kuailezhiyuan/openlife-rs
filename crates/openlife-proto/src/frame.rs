@@ -125,6 +125,13 @@ pub async fn read_inner<R: AsyncRead + Unpin>(
         n if n < size => return Err(io::ErrorKind::UnexpectedEof.into()),
         _ => {}
     }
+    // WheelPlay d4398b95 sends its empty video heartbeat with a CMD header.
+    if channel == CMD && header[..8] == [0, 0, 0, 0, 0, 2, 0, 2] {
+        return Ok(Some(Chunk {
+            channel,
+            body: header[..size].to_vec(),
+        }));
+    }
     let total = inner_size(channel, &header[..size])?;
     let mut body = vec![0; total];
     body[..size].copy_from_slice(&header[..size]);
