@@ -186,3 +186,22 @@ fn hu_checks_the_identity_used_in_the_v2_proof() {
         assert!(decode_mobile_identity(&[encoded.as_slice(), tail].concat()).is_none());
     }
 }
+
+#[test]
+fn video_reply_requires_complete_fields_in_range() {
+    use openlife_proto::proto::{checked_video_encoder_info, video_encoder_info, VideoEncoderInfo};
+    let video = VideoEncoderInfo {
+        width: 1280,
+        height: 720,
+        frame_rate: 30,
+    };
+    let mut body = video_encoder_info(video);
+    assert_eq!(checked_video_encoder_info(&body), Some(video));
+    assert_eq!(checked_video_encoder_info(&body[..body.len() - 2]), None);
+    body.push(0x80);
+    assert_eq!(checked_video_encoder_info(&body), None);
+    assert_eq!(
+        checked_video_encoder_info(b"\x08\x81\x80\x80\x80\x10\x10\x01\x18\x01"),
+        None
+    );
+}

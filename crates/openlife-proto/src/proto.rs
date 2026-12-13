@@ -236,6 +236,16 @@ pub fn video_encoder_info(info: VideoEncoderInfo) -> Vec<u8> {
     out
 }
 
+/// Require a complete encoder reply before starting playback.
+pub fn checked_video_encoder_info(body: &[u8]) -> Option<VideoEncoderInfo> {
+    let fields = Reader::parse(body)?;
+    Some(VideoEncoderInfo {
+        width: fields.uint(1)?.try_into().ok()?,
+        height: fields.uint(2)?.try_into().ok()?,
+        frame_rate: fields.uint(3)?.try_into().ok()?,
+    })
+}
+
 pub fn decode_video_encoder_info(body: &[u8]) -> VideoEncoderInfo {
     VideoEncoderInfo {
         width: int_of(body, 1).unwrap_or(0) as i32,
