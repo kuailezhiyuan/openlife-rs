@@ -1,0 +1,22 @@
+[workspace]
+members = ["crates/openlife-proto", "crates/openlife-md", "crates/openlife-hu"]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+
+[workspace.dependencies]
+openlife-proto = { path = "crates/openlife-proto" }
+anyhow = "1"
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+futures-util = "0.3"
+libc = "0.2"
+rand = "0.8"
+rsa = "0.9"
+serde_json = "1"
+tokio = { version = "1", features = ["io-util"] }
+tracing = "0.1"
+tracing-subscriber = "0.3"
