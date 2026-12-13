@@ -58,6 +58,32 @@ sends HIDE for an absent route only when that flag is still set.
 clear priority. [Duplex tests](../../tests/navigation_session.rs) check module
 order, the timeout boundary, SHOW and HIDE on the wire.
 
+### Video recovery
+
+- **2,000 ms before an opportunistic refresh.**
+  [HeadSwap c531d545, ADR 0005](https://github.com/YegorkaPomidorka/headswap/blob/c531d54507fc512badfcce82034ef62d53f6cf6b/docs/adr/0005-own-idr-in-passthrough.md)
+  describes Honda Vezel and Civic 11 decoders resetting after the reversing
+  camera or menus without PAUSE or START. HeadSwap generates a replacement
+  IDR every two seconds to reduce black-screen time. OpenLife adopts the
+  interval and asks the host for a keyframe. Actual recovery depends on the
+  source responding and the frame reaching the decoder.
+- **1,500 ms between request attempts.**
+  [Carlife_on_box d9397d90, VideoQueue](https://github.com/SadykovIV/Carlife_on_box/blob/d9397d90a1f32670f034eb07cdbe28d887a179d8/android-md/src/org/carlife/hulab/VideoQueue.java#L59-L63)
+  throttles requests while waiting for an IDR after a broken frame chain.
+  [VideoQueueTest](https://github.com/SadykovIV/Carlife_on_box/blob/d9397d90a1f32670f034eb07cdbe28d887a179d8/android-md/tests/org/carlife/hulab/VideoQueueTest.java#L13)
+  permits a request at 0 ms, suppresses it at 10 ms and retries at 1,500 ms.
+
+OpenLife combines these timings for this profile. An admitted phone IDR starts
+the refresh clock. The first optional refresh requires an empty MD video queue.
+OpenLife rechecks a busy queue after 100 ms. Explicit MD requests and outstanding
+retries share one cooldown and can proceed with queued frames. The policy
+leaves P-frames flowing. These are scheduling choices for the host, independent
+of [cp2cl's built-in two-second throttle](https://github.com/0x5e/cp2cl/blob/f73ed1614e980ba93d44fc96ad24471cd12e0734/crates/carlife-md/src/carlife/session.rs#L168-L172).
+
+[Video policy tests](../../tests/video.rs) cover the 1,999/2,000 ms and
+1,499/1,500 ms boundaries, backlog, source replacement and delayed feedback.
+They exercise the scheduler with an explicit clock, without a physical decoder.
+
 ## Mazda Connect 2 · 20622111
 
 [HeadSwap c531d545, cases h238 and h359](https://github.com/YegorkaPomidorka/headswap/blob/c531d54507fc512badfcce82034ef62d53f6cf6b/android/app/src/main/java/com/yegorkapomidorka/headswap/aa/AaBridge.kt#L382)

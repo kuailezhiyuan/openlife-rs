@@ -1,7 +1,7 @@
 # openlife-quirks
 
-Optional head-unit profiles for OpenLife MD. Static media overrides and
-navigation settings live in the profile. Each connection owns its own HUD state.
+Optional head-unit profiles for OpenLife MD. Profiles hold static media, navigation
+and video recovery settings. Each connection owns its runtime state.
 
 See [profile sources and regression cases](src/profiles/SOURCES.md) for the
 evidence behind each built-in channel and setting.
@@ -85,3 +85,32 @@ See [the duplex host](tests/navigation_session.rs) for complete callback wiring.
 - On phone replacement send `SourceChanged` and retain the HU subscription.
   On disconnect discard the controller or send `Disconnected` and discard all
   old connection events and receipts. No timers or transport tasks run here.
+
+## Video recovery policy
+
+Only the built-in Honda 20772104 profile supplies `video_recovery`. The field
+is optional and omitted from JSON when absent. Selecting a profile alone
+leaves MD's built-in keyframe handling unchanged. There is no background task.
+
+```rust
+use openlife_quirks::{Matcher, policies::video::VideoRecoveryPolicy};
+
+let matcher = Matcher::default();
+let policy = matcher.matched(Some("20772104"))
+    .and_then(|profile| profile.video_recovery)
+    .map(VideoRecoveryPolicy::new);
+```
+
+- Pass MD events in order with `Event::Md`. Assign a fresh `SourceId` to each
+  validated phone stream. Retire it with `SourceUnavailable` on source loss.
+- Call `handle(now, event)` with monotonic durations from one origin. Report
+  `PhoneIdrAccepted` only for a phone IDR admitted while encoding is enabled.
+  Exclude UI frames and rejected submissions.
+- Dispatch each `RequestKeyframe` immediately. Report `RequestFinished(id)`
+  once even on cancellation or failure, logging errors in the host. The
+  receipt frees the slot. Only an admitted IDR satisfies a live request.
+- Reschedule `next_deadline()` after each event. At the deadline deliver
+  `Tick { queue_empty }` with a fresh MD queue snapshot. Process already
+  available IDR and source changes before advancing the timer.
+- Discard the policy and pending events on disconnect. The host owns I/O,
+  including cancellation of any outstanding request when its source retires.

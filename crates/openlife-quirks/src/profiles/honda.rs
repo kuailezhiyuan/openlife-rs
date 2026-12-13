@@ -1,4 +1,4 @@
-use crate::{NavigationConfig, Profile, Rule};
+use crate::{NavigationConfig, Profile, Rule, VideoRecoveryConfig};
 use openlife_md::{Override, PolicyPatch};
 
 // Channel and regression references are in SOURCES.md.
@@ -19,4 +19,7 @@ pub(super) fn profile() -> Profile {
             retrigger_on_new_route: true,
             stale_subscription_timeout_ms: 1_500,
         })
+        // HeadSwap c531d545 ADR 0005 (refresh) and Carlife_on_box d9397d90
+        // VideoQueueTest (retry). See SOURCES.md for the different mechanisms.
+        .with_video_recovery(VideoRecoveryConfig::new(2_000, 1_500).expect("positive intervals"))
 }

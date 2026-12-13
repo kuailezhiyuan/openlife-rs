@@ -161,3 +161,51 @@ fn navigation_settings_round_trip_without_session_state() {
     assert_eq!(custom.navigation, None);
     assert_eq!(custom.with_navigation(config).navigation, Some(config));
 }
+
+#[test]
+fn video_recovery_is_opt_in_and_serializes_only_static_timings() {
+    use openlife_quirks::VideoRecoveryConfig;
+    let matcher = Matcher::default();
+    let honda = matcher.matched(Some("20772104")).unwrap();
+    assert_eq!(honda.video_recovery, VideoRecoveryConfig::new(2000, 1500));
+    let json = serde_json::to_value(honda).unwrap();
+    assert_eq!(
+        json["video_recovery"],
+        serde_json::json!({
+            "refresh_after_ms": 2000,
+            "min_request_interval_ms": 1500
+        })
+    );
+    assert_eq!(serde_json::from_value::<Profile>(json).unwrap(), *honda);
+    for channel in [None, Some("20622111"), Some("207721040"), Some("unknown")] {
+        assert!(matcher
+            .matched(channel)
+            .and_then(|p| p.video_recovery)
+            .is_none());
+    }
+    let custom = Profile::new("custom", "Custom");
+    assert!(serde_json::to_value(&custom)
+        .unwrap()
+        .get("video_recovery")
+        .is_none());
+    let config = VideoRecoveryConfig::new(900, 300).unwrap();
+    assert_eq!(
+        custom.with_video_recovery(config).video_recovery,
+        Some(config)
+    );
+}
+
+#[test]
+fn zero_video_intervals_cannot_create_an_immediate_retry_loop() {
+    use openlife_quirks::VideoRecoveryConfig;
+    for (refresh, retry) in [(0, 10), (10, 0)] {
+        assert!(VideoRecoveryConfig::new(refresh, retry).is_none());
+        assert!(
+            serde_json::from_value::<VideoRecoveryConfig>(serde_json::json!({
+                "refresh_after_ms": refresh,
+                "min_request_interval_ms": retry
+            }))
+            .is_err()
+        );
+    }
+}

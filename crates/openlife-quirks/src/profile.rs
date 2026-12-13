@@ -1,5 +1,6 @@
 use openlife_md::PolicyPatch;
 use serde::{Deserialize, Serialize};
+use std::num::NonZeroU64;
 
 /// Stable identifier for a saved manual selection.
 pub type ProfileId = String;
@@ -20,6 +21,27 @@ pub struct NavigationConfig {
     pub stale_subscription_timeout_ms: u64,
 }
 
+/// Timing for optional, source-driven keyframe recovery. Both intervals must
+/// be positive so a retry cannot continually reschedule itself at the same time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct VideoRecoveryConfig {
+    /// Age of the latest admitted phone IDR before checking for an idle queue.
+    pub refresh_after_ms: NonZeroU64,
+    /// Minimum interval between attempts across all request reasons.
+    pub min_request_interval_ms: NonZeroU64,
+}
+
+impl VideoRecoveryConfig {
+    /// Returns None if either interval is zero.
+    pub fn new(refresh_after_ms: u64, min_request_interval_ms: u64) -> Option<Self> {
+        Some(Self {
+            refresh_after_ms: NonZeroU64::new(refresh_after_ms)?,
+            min_request_interval_ms: NonZeroU64::new(min_request_interval_ms)?,
+        })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct Profile {
@@ -32,6 +54,9 @@ pub struct Profile {
     /// None leaves navigation entirely under host control.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub navigation: Option<NavigationConfig>,
+    /// The host must explicitly install a scheduler to use these timings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video_recovery: Option<VideoRecoveryConfig>,
 }
 
 impl Profile {
@@ -43,6 +68,7 @@ impl Profile {
             rules: Vec::new(),
             policy: PolicyPatch::new(),
             navigation: None,
+            video_recovery: None,
         }
     }
 
@@ -53,6 +79,11 @@ impl Profile {
 
     pub fn with_policy(mut self, policy: PolicyPatch) -> Self {
         self.policy = policy;
+        self
+    }
+
+    pub fn with_video_recovery(mut self, config: VideoRecoveryConfig) -> Self {
+        self.video_recovery = Some(config);
         self
     }
 
