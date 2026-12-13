@@ -108,6 +108,8 @@ impl NavigationPermit<'_> {
 
 impl NavigationControl {
     /// Resolves on disconnect or cancellation, even before initialization.
+    /// Like `VideoControl::closed()`, this waits until the session has returned
+    /// all outlet feeds it acquired, so a replacement can reuse the outlet.
     pub async fn closed(&self) {
         self.tx.closed().await;
     }

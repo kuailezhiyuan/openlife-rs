@@ -502,3 +502,31 @@ async fn disconnect_before_hu_info_wakes_closed_and_replaces_the_controller() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn closed_wakes_after_all_feeds_are_reusable_on_eof_and_cancellation() {
+    let host = Host::default();
+    let ports = ports(
+        host.outlet.clone(),
+        &host,
+        home(),
+        Arc::new(Report::new()),
+        no_location(),
+    );
+    let settings = Machine::default();
+    for cancel in [false, true] {
+        let (device, peer) = tokio::io::duplex(65536);
+        let mut session = Box::pin(run(device, &settings, None, &ports));
+        assert!(futures_util::poll!(&mut session).is_pending());
+        let control = host.control.lock().unwrap().clone().unwrap();
+        let assert_returned =
+            close::watch_feeds(host.outlet.clone(), async move { control.closed().await });
+        if cancel {
+            drop(session);
+        } else {
+            drop(peer);
+            session.await.expect("clean EOF");
+        }
+        assert_returned();
+    }
+}

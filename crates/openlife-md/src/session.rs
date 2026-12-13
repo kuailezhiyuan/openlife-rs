@@ -407,7 +407,6 @@ impl Drop for Feeds<'_> {
 
 impl<W: Sender> Drop for Session<'_, W> {
     fn drop(&mut self) {
-        self.navigation.close();
         // The car has gone, and its position went with it: a phone still connected
         // to us would otherwise keep using the last place the car was.
         self.take_back_from_phone();
@@ -424,11 +423,12 @@ impl<W: Sender> Drop for Session<'_, W> {
             s.carlife.speed = None;
         });
         // Retire observations before another session can reuse this outlet.
-        // Both closed() and session(false) may immediately start a replacement.
+        // Either closed() waiter or session(false) may immediately reconnect.
         if let Some(video) = &self.video_control {
             video.retire();
         }
         self.feeds = None;
+        self.navigation.close();
         self.video_control = None;
         if self.car_version.is_some() {
             self.ports.delegate.session(false);

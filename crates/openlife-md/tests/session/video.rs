@@ -444,37 +444,6 @@ async fn immediate_reconnect_owns_every_feed_before_old_drop_returns() {
 
 #[tokio::test]
 async fn closed_wakes_after_all_feeds_are_reusable_even_on_cancellation() {
-    use std::task::{Context, Wake, Waker};
-
-    struct OnClose {
-        closed: Mutex<futures_util::future::BoxFuture<'static, ()>>,
-        outlet: Arc<Outlet>,
-        checked: std::sync::atomic::AtomicBool,
-    }
-
-    impl Wake for OnClose {
-        fn wake(self: Arc<Self>) {
-            // Check at the wake itself, before dropping the session can finish.
-            let waker = Waker::from(self.clone());
-            let mut closed = self.closed.lock().unwrap();
-            if closed
-                .as_mut()
-                .poll(&mut Context::from_waker(&waker))
-                .is_ready()
-            {
-                let outlet = &self.outlet;
-                let _video = outlet.take_video().expect("video returned before closed");
-                outlet.return_media(outlet.take_media().unwrap());
-                outlet.return_navi(outlet.take_navi().unwrap());
-                outlet.return_voice(outlet.take_voice().unwrap());
-                outlet.return_playing(outlet.take_playing().unwrap());
-                outlet.return_video();
-                self.checked
-                    .store(true, std::sync::atomic::Ordering::Relaxed);
-            }
-        }
-    }
-
     let host = Host::default();
     let (ports, _) = setup(&host);
     let settings = Machine::default();
@@ -482,14 +451,8 @@ async fn closed_wakes_after_all_feeds_are_reusable_even_on_cancellation() {
     let mut session = Box::pin(run(device, &settings, None, &ports));
     assert!(futures_util::poll!(&mut session).is_pending());
     let (control, _events) = host.take();
-    let check = Arc::new(OnClose {
-        closed: Mutex::new(async move { control.closed().await }.boxed()),
-        outlet: ports.outlet.clone(),
-        checked: Default::default(),
-    });
-    // Register the waiter. Intermediate state changes can wake it before EOF.
-    check.clone().wake();
-    assert!(!check.checked.load(std::sync::atomic::Ordering::Relaxed));
+    let assert_returned =
+        close::watch_feeds(ports.outlet.clone(), async move { control.closed().await });
     drop(session);
-    assert!(check.checked.load(std::sync::atomic::Ordering::Relaxed));
+    assert_returned();
 }
