@@ -305,7 +305,8 @@ fn cancellation_during_the_wait_commits_idle_before_hide() {
     p.hide(12, applied(1, true));
     p.step(13, applied(1, true), []);
     p.step(1500, Tick, []);
-    p.step(1501, start(2), []);
+    p.hide(1501, start(2));
+    p.step(1502, applied(2, true), []);
 }
 
 #[test]
@@ -423,10 +424,15 @@ fn a_visible_turn_is_cleared_if_the_next_route_ends_before_its_first_turn() {
         p.step(1, start(2), [show(800)]);
         p.step(2, applied(2, true), []);
         p.step(3, RouteStarted(B), [SetModule(Idle)]);
+        let replay = matches!(end, RouteEnded(_));
         p.step(4, end, []);
         p.hide(5, applied(2, true));
         p.step(6, applied(2, true), []);
-        p.step(7, start(3), []);
+        if replay {
+            p.hide(7, start(3));
+        } else {
+            p.step(7, start(3), []);
+        }
     }
 }
 
@@ -539,4 +545,75 @@ fn resubscription_without_a_replacement_turn_still_clears_the_hud() {
         })],
     );
     p.step(5, applied(3, true), []);
+}
+
+#[test]
+fn source_clear_survives_maneuver_hide() {
+    let mut p = Driver::waiting();
+    p.step(1, start(2), [show(800)]);
+    p.step(2, applied(2, true), []);
+    p.step(3, SourceChanged, [SetModule(Idle)]);
+    p.step(4, RouteStarted(B), []);
+    p.step(5, TurnChanged(B, turn(SHOW, 160)), []);
+    p.step(6, applied(2, true), [SetModule(Running)]);
+    p.hide(7, applied(2, true));
+    p.step(8, TurnHidden(B), []);
+    p.step(9, Subscription(snapshot(3, false)), []);
+    p.step(10, Event::Result(NotSubscribed), []);
+    p.step(11, TurnChanged(B, turn(UPDATE, 90)), []);
+    p.hide(12, start(4));
+    p.step(13, applied(4, true), [show(90)]);
+}
+
+#[test]
+fn only_tick_releases_a_due_turn() {
+    let mut p = Driver::waiting();
+    p.step(1500, TurnChanged(A, turn(UPDATE, 100)), []);
+    p.deadline(Some(1500));
+    p.step(1500, Tick, [show(100)]);
+}
+
+#[test]
+fn end_hide_replays_only_for_starts_after_its_commit() {
+    for sequence in [1, 2] {
+        let mut p = Driver::waiting();
+        p.step(1, RouteEnded(A), [SetModule(Idle)]);
+        p.hide(2, applied(1, true));
+        p.step(3, start(2), []);
+        if sequence == 1 {
+            p.hide(4, applied(1, true));
+            p.step(5, applied(2, true), []);
+        } else {
+            p.step(4, applied(2, true), []);
+        }
+        p.step(6, RouteStarted(B), [SetModule(Running)]);
+        p.step(7, applied(2, true), []);
+        p.step(8, start(3), []);
+        p.step(9, TurnChanged(B, turn(UPDATE, 90)), [show(90)]);
+    }
+}
+
+#[test]
+fn switching_source_during_an_older_routes_show_clears_only_an_applied_turn() {
+    let c = RouteId(3);
+    for accepted in [true, false] {
+        let mut p = Driver::waiting();
+        p.step(1, start(2), [show(800)]);
+        p.step(2, RouteStarted(B), []);
+        p.step(3, SourceChanged, []);
+        p.step(4, RouteStarted(c), []);
+        p.step(5, TurnChanged(c, turn(UPDATE, 90)), []);
+        if accepted {
+            p.step(6, applied(2, true), [SetModule(Idle)]);
+            p.step(7, applied(2, true), [SetModule(Running)]);
+            p.hide(8, applied(2, true));
+            p.step(9, applied(2, true), []);
+        } else {
+            p.step(6, Subscription(snapshot(3, false)), []);
+            p.step(7, Event::Result(NotSubscribed), [SetModule(Idle)]);
+            p.step(8, applied(3, false), [SetModule(Running)]);
+            p.step(9, applied(3, false), []);
+        }
+        p.step(10, start(4), [show(90)]);
+    }
 }

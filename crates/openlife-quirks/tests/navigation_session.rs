@@ -362,6 +362,7 @@ async fn media_and_hide_bypass_the_wait_and_cleared_turns_never_replay() {
                 car.expect(MEDIA_INFO).await;
 
                 let ends_route = !matches!(cancel, TurnHidden(_));
+                let replay_hide = matches!(cancel, RouteEnded(_));
                 car.input(cancel);
                 if ends_route {
                     car.module(NAVI_IDLE).await;
@@ -371,6 +372,9 @@ async fn media_and_hide_bypass_the_wait_and_cleared_turns_never_replay() {
                 advance(Duration::from_millis(1500)).await;
                 car.query().await;
                 car.send(HU_DATA_SUBSCRIBE_START, TBT).await;
+                if replay_hide {
+                    car.hide().await;
+                }
                 car.query().await;
                 // Check the next actual driver output too. A replay queued
                 // behind the query reply would otherwise escape at EOF.
@@ -440,6 +444,22 @@ async fn manual_honda_selection_overrides_the_reported_mazda_channel() {
 
 #[tokio::test(start_paused = true)]
 async fn full_md_queue_resumes_once_without_a_second_ready_event() {
+    full_queue(Pressure::Start).await;
+}
+#[tokio::test(start_paused = true)]
+async fn cancellation_before_admission_replaces_the_queued_turn() {
+    full_queue(Pressure::Cancel).await;
+}
+#[tokio::test(start_paused = true)]
+async fn updates_before_admission_replace_the_queued_turn() {
+    full_queue(Pressure::Update).await;
+}
+enum Pressure {
+    Start,
+    Cancel,
+    Update,
+}
+async fn full_queue(case: Pressure) {
     use openlife_md::{NavigationCommand::SetModule, NavigationStatus::Idle};
     let host = Arc::<Host>::default();
     let ports = host.ports();
@@ -454,6 +474,12 @@ async fn full_md_queue_resumes_once_without_a_second_ready_event() {
             car = async {
                 let mut car = Car { pipe, nav: host.nav(), sink: ports.outlet.sink() };
                 car.handshake(HONDA).await;
+                if !matches!(case, Pressure::Start) {
+                    car.input(RouteStarted(A));
+                    car.module(NAVI_RUNNING).await;
+                    car.send(HU_DATA_SUBSCRIBE_START, TBT).await;
+                    car.query().await;
+                }
                 car
             } => car,
         };
@@ -473,19 +499,35 @@ async fn full_md_queue_resumes_once_without_a_second_ready_event() {
             control.try_submit(SetModule(Idle)),
             Err(tokio::sync::mpsc::error::TrySendError::Full(_))
         ));
-        car.input(RouteStarted(A));
-        yield_now().await;
+        if matches!(case, Pressure::Start) {
+            car.input(RouteStarted(A));
+            yield_now().await;
+        }
         car.input(TurnChanged(A, turn(SHOW, 800)));
-        car.input(TurnChanged(A, turn(UPDATE, 100)));
+        yield_now().await;
+        if matches!(case, Pressure::Cancel) {
+            car.input(RouteEnded(A));
+        } else {
+            car.input(TurnChanged(A, turn(UPDATE, 100)));
+        }
         yield_now().await;
         let peer = async move {
             for receipt in receipts {
                 car.module(NAVI_IDLE).await;
                 receipt.await.unwrap().unwrap();
             }
-            car.module(NAVI_RUNNING).await;
-            car.send(HU_DATA_SUBSCRIBE_START, TBT).await;
-            car.maneuver(SHOW, 100).await;
+            match case {
+                Pressure::Start => {
+                    car.module(NAVI_RUNNING).await;
+                    car.send(HU_DATA_SUBSCRIBE_START, TBT).await;
+                    car.maneuver(SHOW, 100).await;
+                }
+                Pressure::Cancel => {
+                    car.module(NAVI_IDLE).await;
+                    car.hide().await;
+                }
+                Pressure::Update => car.maneuver(SHOW, 100).await,
+            }
             car.query().await;
         };
         let (result, ()) = tokio::join!(md, peer);
@@ -566,6 +608,101 @@ async fn a_late_honda_match_retains_the_unsubscribed_maneuver_for_start() {
             car.send(HU_DATA_SUBSCRIBE_START, TBT).await;
             car.maneuver(SHOW, 125).await;
             car.query().await;
+        })
+        .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn start_before_statistics_recovers_first_show() {
+    Arc::<Host>::default()
+        .connect(|mut car| async move {
+            car.introduce().await;
+            car.input(RouteStarted(A));
+            car.module(NAVI_RUNNING).await;
+            car.input(TurnChanged(A, turn(UPDATE, 125)));
+            car.query().await;
+            car.send(HU_DATA_SUBSCRIBE_START, TBT).await;
+            car.query().await;
+            car.statistics(HONDA).await;
+            car.maneuver(SHOW, 125).await;
+        })
+        .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn queued_cancellation_wins_at_the_deadline() {
+    for cancel in [RouteEnded(A), TurnHidden(A)] {
+        Arc::<Host>::default()
+            .connect(|mut car| async move {
+                car.waiting().await;
+                advance(Duration::from_millis(1499)).await;
+                car.input(TurnChanged(A, turn(UPDATE, 200)));
+                let ended = matches!(cancel, RouteEnded(_));
+                car.input(cancel);
+                advance(Duration::from_millis(1)).await;
+                if ended {
+                    car.module(NAVI_IDLE).await;
+                }
+                car.hide().await;
+            })
+            .await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn resubscribe_after_route_end_replays_hide() {
+    Arc::<Host>::default()
+        .connect(|mut car| async move {
+            car.waiting().await;
+            car.send(HU_DATA_SUBSCRIBE_START, TBT).await;
+            car.maneuver(SHOW, 350).await;
+            car.input(RouteEnded(A));
+            car.module(NAVI_IDLE).await;
+            car.hide().await;
+            car.send(HU_DATA_SUBSCRIBE_START, TBT).await;
+            car.hide().await;
+        })
+        .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn late_match_does_not_repeat_an_applied_show() {
+    Arc::<Host>::default()
+        .connect(|mut car| async move {
+            car.introduce().await;
+            car.input(RouteStarted(A));
+            car.module(NAVI_RUNNING).await;
+            car.send(HU_DATA_SUBSCRIBE_START, TBT).await;
+            car.query().await;
+            car.input(TurnChanged(A, turn(SHOW, 125)));
+            car.maneuver(SHOW, 125).await;
+            car.statistics(HONDA).await;
+            car.query().await;
+            car.input(TurnChanged(A, turn(UPDATE, 90)));
+            car.maneuver(UPDATE, 90).await;
+        })
+        .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn late_match_restores_a_new_maneuver_on_the_same_route() {
+    Arc::<Host>::default()
+        .connect(|mut car| async move {
+            car.introduce().await;
+            car.input(RouteStarted(A));
+            car.module(NAVI_RUNNING).await;
+            car.send(HU_DATA_SUBSCRIBE_START, TBT).await;
+            car.query().await;
+            car.input(TurnChanged(A, turn(SHOW, 125)));
+            car.maneuver(SHOW, 125).await;
+            car.send(HU_DATA_SUBSCRIBE_STOP, TBT).await;
+            car.query().await;
+            car.input(TurnChanged(A, turn(SHOW, 90)));
+            car.query().await;
+            car.send(HU_DATA_SUBSCRIBE_START, TBT).await;
+            car.query().await;
+            car.statistics(HONDA).await;
+            car.maneuver(SHOW, 90).await;
         })
         .await;
 }

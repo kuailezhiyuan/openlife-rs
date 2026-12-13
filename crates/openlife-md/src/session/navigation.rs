@@ -67,6 +67,13 @@ pub struct NavigationControl {
     state: watch::Receiver<State>,
 }
 
+/// One queue slot. Dropping it unused releases capacity without submitting a command.
+#[derive(Debug)]
+pub struct NavigationPermit<'a> {
+    control: &'a NavigationControl,
+    slot: mpsc::Permit<'a, Request>,
+}
+
 /// A closed receipt means the session ended before acknowledging the request.
 pub type NavigationReceipt = oneshot::Receiver<io::Result<NavigationResult>>;
 
@@ -74,6 +81,29 @@ pub(super) struct Request {
     command: NavigationCommand,
     state: State,
     reply: oneshot::Sender<io::Result<NavigationResult>>,
+}
+
+impl NavigationPermit<'_> {
+    /// Submit without waiting, using readiness and subscription state at this call.
+    /// A disconnected session returns `BrokenPipe`. Before initialization the
+    /// receipt immediately reports [NavigationResult::NotReady].
+    /// Dropping the receipt cannot retract a submitted command.
+    pub fn send(self, command: NavigationCommand) -> io::Result<NavigationReceipt> {
+        let state = *self.control.state.borrow();
+        if self.control.tx.is_closed() {
+            return Err(disconnected());
+        }
+        if !state.ready {
+            return Ok(not_ready());
+        }
+        let (reply, receipt) = oneshot::channel();
+        self.slot.send(Request {
+            command,
+            state,
+            reply,
+        });
+        Ok(receipt)
+    }
 }
 
 impl NavigationControl {
@@ -91,6 +121,18 @@ impl NavigationControl {
         sub
     }
 
+    /// Wait for capacity only. Choose the command after the wait. FIFO order
+    /// is determined by submission, not reservation. Cancelling this wait
+    /// submits nothing. Disconnect returns `BrokenPipe`.
+    /// Never wait for capacity or a receipt in a synchronous delegate callback.
+    pub async fn reserve(&self) -> io::Result<NavigationPermit<'_>> {
+        let slot = self.tx.reserve().await.map_err(|_| disconnected())?;
+        Ok(NavigationPermit {
+            control: self,
+            slot,
+        })
+    }
+
     /// Submit without blocking. Full and Closed return the original command.
     /// Dropping the receipt does not cancel an enqueued command.
     pub fn try_submit(
@@ -101,23 +143,20 @@ impl NavigationControl {
         if self.tx.is_closed() {
             return Err(TrySendError::Closed(command));
         }
-        let (reply, receipt) = oneshot::channel();
         if !state.ready {
-            reply
-                .send(Ok(NavigationResult::NotReady))
-                .expect("receipt still local");
-        } else {
-            self.tx
-                .try_send(Request {
-                    command,
-                    state,
-                    reply,
-                })
-                .map_err(|err| match err {
-                    TrySendError::Closed(r) => TrySendError::Closed(r.command),
-                    TrySendError::Full(r) => TrySendError::Full(r.command),
-                })?;
+            return Ok(not_ready());
         }
+        let (reply, receipt) = oneshot::channel();
+        self.tx
+            .try_send(Request {
+                command,
+                state,
+                reply,
+            })
+            .map_err(|err| match err {
+                TrySendError::Closed(r) => TrySendError::Closed(r.command),
+                TrySendError::Full(r) => TrySendError::Full(r.command),
+            })?;
         Ok(receipt)
     }
 
@@ -143,6 +182,14 @@ impl NavigationControl {
             .map_err(|_| disconnected())?;
         receipt.await.map_err(|_| disconnected())?
     }
+}
+
+fn not_ready() -> NavigationReceipt {
+    let (reply, receipt) = oneshot::channel();
+    reply
+        .send(Ok(NavigationResult::NotReady))
+        .expect("receipt still local");
+    receipt
 }
 
 fn disconnected() -> io::Error {

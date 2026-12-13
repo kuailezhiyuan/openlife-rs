@@ -49,9 +49,10 @@ let task = tokio::spawn(driver.run());
   `nav.send(NavigationInput::TurnChanged(id, turn))`. Use one navigation
   producer instead of mixing the driver with the legacy outlet.
 - The mailbox is unbounded so synchronous callbacks never wait for space.
-  Feed navigation events only. MD queue pressure is handled by awaiting
-  one `execute` future while continuing to process events. The driver never
-  needs an extra queue-ready signal.
+  Feed navigation events only. The driver waits for `NavigationControl::reserve()`
+  while coalescing updates. It processes up to 16 queued inputs per batch
+  before advancing the timer or submitting the latest command through the
+  permit. Only one command can be awaiting a receipt at a time.
 - The timer starts when the driver processes the successful Running receipt.
   It uses the same Tokio clock for events and deadlines. The receipt carries
   a subscription sequence, so delayed consumption does not change which START
@@ -74,7 +75,10 @@ See [the duplex host](tests/navigation_session.rs) for complete callback wiring.
   at acceptance but carries no timestamp. Delaying feedback without recording
   that time can delay the timeout.
 - After `QueueFull` or `NotReady`, send `Ready` when submission can resume.
-  Schedule `Tick` at the absolute `next_deadline()` and reschedule after each event.
+  Only `Tick` releases an expired wait. Schedule it at the absolute `next_deadline()` and reschedule after each event.
+- With the Honda profile, a new TBT START after route end replays HIDE.
+  Starting another route discards that replay. A phone change requires a
+  separate clear that takes priority over ordinary maneuver updates.
 - On phone replacement send `SourceChanged` and retain the HU subscription.
   On disconnect discard the controller or send `Disconnected` and discard all
   old connection events and receipts. No timers or transport tasks run here.

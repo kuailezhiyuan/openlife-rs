@@ -50,9 +50,14 @@ impl Event {
 }
 
 /// Keep just enough context to reconcile a receipt with newer input.
+#[derive(Clone, Copy)]
 enum Pending {
     Module(NavigationStatus, Option<RouteId>),
-    Turn { route: RouteId, show: bool },
+    Turn {
+        route: RouteId,
+        show: bool,
+        clear_on_commit: bool,
+    },
     Hide(Clear, Option<RouteId>),
 }
 
@@ -70,7 +75,10 @@ struct Hud {
     needs_show: bool,
     dirty: bool,
     hide_pending: Option<Clear>,
+    // A previous maneuver can still be visible after the snapshot changes.
     visible: bool,
+    latest_displayed: bool,
+    replay_end: bool,
 }
 
 impl Hud {
@@ -122,6 +130,14 @@ impl NavigationPolicy {
     /// handshake or losing the connection's current subscription.
     pub(crate) fn configure(&mut self, config: Option<NavigationConfig>) {
         if self.config != config {
+            if self.config.is_none()
+                && self.route.is_some()
+                && self.hud.latest_turn.is_some()
+                && self.subscription.active
+                && !self.hud.latest_displayed
+            {
+                self.hud.needs_show = true;
+            }
             self.config = config;
             self.deadline = None;
             if config.is_none() {
@@ -147,6 +163,13 @@ impl NavigationPolicy {
     /// # Panics
     /// Result and QueueFull require an outstanding action.
     pub fn handle(&mut self, now: Duration, event: Event) -> Vec<Action> {
+        self.update(now, event);
+        self.dispatch().into_iter().collect()
+    }
+
+    // The async driver may consume multiple inputs while awaiting capacity.
+    // No action becomes pending until dispatch has a slot for it.
+    pub(crate) fn update(&mut self, now: Duration, event: Event) {
         match event {
             Event::RouteStarted(id) if self.route != Some(id) => {
                 self.route = Some(id);
@@ -169,14 +192,27 @@ impl NavigationPolicy {
                     }
                     self.hud.needs_show |= turn.action == SHOW
                         || (self.config.is_some() && self.hud.latest_turn.is_none());
+                    self.hud.latest_displayed = false;
                     self.hud.latest_turn = Some(turn);
                     self.hud.dirty = true;
                 }
             }
             Event::TurnHidden(id) if self.route == Some(id) => self.hud.hide(),
-            Event::RouteEnded(id) if self.route == Some(id) => self.end_route(),
+            Event::RouteEnded(id) if self.route == Some(id) => {
+                self.end_route();
+                self.hud.replay_end = true;
+            }
             Event::SourceChanged => {
                 self.end_route();
+                self.hud.replay_end = false;
+                // An earlier route may have lost its snapshot while its command
+                // was still in flight. Clear it only if the writer accepts it.
+                if let Some(Pending::Turn {
+                    clear_on_commit, ..
+                }) = &mut self.pending
+                {
+                    *clear_on_commit = true;
+                }
                 if self.hud.hide_pending.is_some() {
                     self.hud.hide_pending = Some(Clear::Source);
                 }
@@ -194,25 +230,24 @@ impl NavigationPolicy {
             Event::Result(result) => self.complete(now, result),
             Event::QueueFull => self.retry(),
             Event::Ready => self.ready = true,
-            Event::Tick => {}
+            Event::Tick => {
+                if self.deadline.is_some_and(|at| now >= at) {
+                    self.deadline = None;
+                    self.hud.needs_show = true;
+                }
+            }
             // Duplicate route start or a late event for a retired route.
             Event::RouteStarted(_)
             | Event::TurnChanged(..)
             | Event::TurnHidden(_)
-            | Event::RouteEnded(_) => return vec![],
+            | Event::RouteEnded(_) => return,
         }
-        if self.deadline.is_some_and(|at| now >= at) {
-            self.deadline = None;
-            self.hud.needs_show = true;
+        if !self.subscription.active && self.config.is_none() && self.pending.is_none() {
+            // Direct mode retains the snapshot for a late profile match only.
+            self.hud.dirty = false;
+            self.hud.needs_show = false;
+            self.hud.hide_pending = None;
         }
-        let action = self.next_action();
-        if action.is_some() {
-            // Consume readiness on issue, not on rejection. A Ready event
-            // can arrive before the host delivers the NotReady receipt.
-            self.ready = false;
-            self.issued_sequence = self.subscription.sequence;
-        }
-        action.into_iter().collect()
     }
 
     fn end_route(&mut self) {
@@ -226,24 +261,28 @@ impl NavigationPolicy {
             self.subscription = s;
             self.deadline = None;
             if s.active && self.config.is_some() {
-                self.hud.needs_show = true;
+                if self.hud.replay_end {
+                    self.hud.hide_pending.get_or_insert(Clear::Maneuver);
+                } else {
+                    self.hud.needs_show = true;
+                }
             }
         }
     }
 
     fn retry(&mut self) {
         match self.pending.take().expect("feedback requires an action") {
-            Pending::Turn { route, show }
+            Pending::Turn { route, show, .. }
                 if self.route == Some(route) && self.hud.latest_turn.is_some() =>
             {
                 self.hud.needs_show |= show;
                 self.hud.dirty = true;
             }
-            Pending::Hide(clear, route)
-                if clear == Clear::Source
-                    || (route == self.route && self.hud.latest_turn.is_none()) =>
+            Pending::Hide(Clear::Source, _) => self.hud.hide_pending = Some(Clear::Source),
+            Pending::Hide(Clear::Maneuver, route)
+                if route == self.route && self.hud.latest_turn.is_none() =>
             {
-                self.hud.hide_pending.get_or_insert(clear);
+                self.hud.hide_pending.get_or_insert(Clear::Maneuver);
             }
             _ => {} // Recompute module intent from the current route.
         }
@@ -269,16 +308,22 @@ impl NavigationPolicy {
         self.observe(commit.subscription);
         self.ready = true;
         match pending {
-            Pending::Turn { route, show } => {
+            Pending::Turn {
+                route,
+                show,
+                clear_on_commit,
+            } => {
                 self.hud.visible = true;
-                if self.route.is_none() {
+                self.hud.latest_displayed = self.route == Some(route) && !self.hud.dirty;
+                if clear_on_commit {
+                    self.hud.hide_pending = Some(Clear::Source);
+                } else if self.route.is_none() {
                     self.hud.hide_pending.get_or_insert(Clear::Maneuver);
                 }
                 // This SHOW already covers any START observed at submission.
                 // Keep a replay requested by a newer START or changed snapshot.
                 if show
-                    && self.route == Some(route)
-                    && !self.hud.dirty
+                    && self.hud.latest_displayed
                     && self.subscription.sequence == commit.subscription.sequence
                 {
                     self.hud.needs_show = false;
@@ -286,7 +331,13 @@ impl NavigationPolicy {
             }
             Pending::Hide(..) => {
                 self.hud.visible = false;
-                self.hud.hide_pending = None;
+                self.hud.latest_displayed = false;
+                // A START after this HIDE was committed still needs its replay.
+                if !self.hud.replay_end
+                    || self.subscription.sequence == commit.subscription.sequence
+                {
+                    self.hud.hide_pending = None;
+                }
             }
             Pending::Module(status, route) => {
                 self.module = status;
@@ -305,7 +356,11 @@ impl NavigationPolicy {
         }
     }
 
-    fn next_action(&mut self) -> Option<Action> {
+    pub(crate) fn wants_slot(&self) -> bool {
+        self.intent().is_some()
+    }
+
+    fn intent(&self) -> Option<Pending> {
         if !self.ready || self.pending.is_some() {
             return None;
         }
@@ -317,44 +372,53 @@ impl NavigationPolicy {
             } else {
                 Running
             };
-            self.pending = Some(Pending::Module(status, self.route));
-            return Some(Action::SetModule(status));
+            return Some(Pending::Module(status, self.route));
         }
         if !self.subscription.active {
-            if self.config.is_none() {
-                // Direct mode never replays on START. Keep only the snapshot
-                // in case statistics identify a replaying profile later.
+            return None;
+        }
+        if let Some(clear) = self.hud.hide_pending {
+            return Some(Pending::Hide(clear, self.route));
+        }
+        if self.deadline.is_some() || !(self.hud.dirty || self.hud.needs_show) {
+            return None;
+        }
+        self.hud.latest_turn.as_ref()?;
+        Some(Pending::Turn {
+            route: self.route.expect("turn belongs to a route"),
+            show: self.hud.needs_show,
+            clear_on_commit: false,
+        })
+    }
+
+    pub(crate) fn dispatch(&mut self) -> Option<Action> {
+        let pending = self.intent()?;
+        self.pending = Some(pending);
+        // A Ready event can arrive before a delayed NotReady receipt.
+        self.ready = false;
+        self.issued_sequence = self.subscription.sequence;
+        Some(match pending {
+            Pending::Module(status, _) => Action::SetModule(status),
+            Pending::Hide(..) => {
+                self.hud.hide_pending = None;
+                Action::SendTurn(NextTurn {
+                    action: HIDE,
+                    next_turn: 0x18,
+                    road_name: String::new(),
+                    total_distance: 0,
+                    remaining_distance: 0,
+                    detail: TurnDetail::TimeSeconds(0),
+                })
+            }
+            Pending::Turn { show, .. } => {
+                let mut turn = self.hud.latest_turn.clone().expect("pending maneuver");
+                if show {
+                    turn.action = SHOW;
+                }
                 self.hud.dirty = false;
                 self.hud.needs_show = false;
-                self.hud.hide_pending = None;
+                Action::SendTurn(turn)
             }
-            return None;
-        }
-        if let Some(clear) = self.hud.hide_pending.take() {
-            self.pending = Some(Pending::Hide(clear, self.route));
-            return Some(Action::SendTurn(NextTurn {
-                action: HIDE,
-                next_turn: 0x18,
-                road_name: String::new(),
-                total_distance: 0,
-                remaining_distance: 0,
-                detail: TurnDetail::TimeSeconds(0),
-            }));
-        }
-        let show = self.hud.needs_show;
-        if self.deadline.is_some() || !(self.hud.dirty || show) {
-            return None;
-        }
-        let mut turn = self.hud.latest_turn.clone()?;
-        if show {
-            turn.action = SHOW;
-        }
-        self.hud.dirty = false;
-        self.hud.needs_show = false;
-        self.pending = Some(Pending::Turn {
-            route: self.route.expect("turn belongs to a route"),
-            show,
-        });
-        Some(Action::SendTurn(turn))
+        })
     }
 }

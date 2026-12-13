@@ -3,7 +3,7 @@ use crate::{
     policies::navigation::{Event, NavigationPolicy, RouteId},
     Matcher,
 };
-use openlife_md::{link, NavigationControl, NavigationStatus, NextTurn};
+use openlife_md::{link, NavigationControl, NavigationReceipt, NavigationStatus, NextTurn};
 use std::io;
 use tokio::{
     sync::mpsc,
@@ -120,8 +120,15 @@ impl NavigationDriver {
         let config = matcher.matched(None).and_then(|p| p.navigation);
         let mut policy = NavigationPolicy::for_profile(config);
         let origin = Instant::now();
-        let mut in_flight = None;
-        loop {
+        let mut reservation = None;
+        let mut receipt: Option<NavigationReceipt> = None;
+        'driver: loop {
+            // Retain our place in the FIFO while the desired command changes.
+            if policy.wants_slot() {
+                reservation.get_or_insert_with(|| Box::pin(control.reserve()));
+            } else {
+                reservation = None;
+            }
             let deadline = policy
                 .next_deadline()
                 .map(|offset| {
@@ -133,36 +140,69 @@ impl NavigationDriver {
                     })
                 })
                 .transpose()?;
-            let event = tokio::select! {
+            let mut permit = None;
+            let mut first = None;
+            tokio::select! {
+                biased;
                 _ = control.closed() => break,
-                result = async { in_flight.as_mut().unwrap().await }, if in_flight.is_some() => {
-                    in_flight = None;
-                    let result: io::Result<_> = result;
+                result = async { receipt.as_mut().unwrap().await }, if receipt.is_some() => {
+                    receipt = None;
                     match result {
-                        Ok(result) => Event::Result(result),
-                        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => break,
-                        Err(e) => return Err(e),
+                        Ok(Ok(result)) => policy.update(origin.elapsed(), Event::Result(result)),
+                        Err(_) => break, // Writer dropped the receipt on disconnect.
+                        Ok(Err(error)) => return Err(error),
                     }
                 }
-                message = inbox.recv() => match message {
-                    Some(Message::Event(event)) => event,
-                    Some(Message::Channel(channel)) => {
-                        let config = matcher.matched(channel.as_deref()).and_then(|p| p.navigation);
-                        policy.configure(config);
-                        Event::Tick
+                slot = async { reservation.as_mut().unwrap().await }, if reservation.is_some() => {
+                    reservation = None;
+                    match slot {
+                        Ok(slot) => permit = Some(slot),
+                        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => break,
+                        Err(error) => return Err(error),
                     }
+                }
+                _ = async { sleep_until(deadline.unwrap()).await }, if deadline.is_some() => {}
+                message = inbox.recv() => match message {
+                    Some(message) => first = Some(message),
                     None => break,
                 },
-                _ = async { sleep_until(deadline.unwrap()).await }, if deadline.is_some() => Event::Tick,
-            };
-            if let Some(action) = policy.handle(origin.elapsed(), event).pop() {
-                // Keep this same future across select rounds, including while
-                // execute waits for queue capacity. Never resubmit on a wakeup.
-                debug_assert!(in_flight.is_none());
-                in_flight = Some(Box::pin(control.execute(action)));
+            }
+
+            // Include already queued cancellations before firing the timer or
+            // using a slot. Bound each batch so a busy host cannot starve either.
+            const INPUT_QUOTA: usize = 16;
+            for _ in 0..INPUT_QUOTA {
+                let message = match first.take().map_or_else(|| inbox.try_recv(), Ok) {
+                    Ok(message) => message,
+                    Err(mpsc::error::TryRecvError::Empty) => break,
+                    Err(mpsc::error::TryRecvError::Disconnected) => break 'driver,
+                };
+                match message {
+                    Message::Event(event) => policy.update(origin.elapsed(), event),
+                    Message::Channel(channel) => {
+                        policy.configure(
+                            matcher
+                                .matched(channel.as_deref())
+                                .and_then(|p| p.navigation),
+                        );
+                    }
+                }
+            }
+            let now = origin.elapsed();
+            if policy.next_deadline().is_some_and(|at| now >= at) {
+                policy.update(now, Event::Tick);
+            }
+            if let Some(slot) = permit {
+                if let Some(action) = policy.dispatch() {
+                    receipt = match slot.send(action) {
+                        Ok(rx) => Some(rx),
+                        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => break,
+                        Err(error) => return Err(error),
+                    };
+                }
             }
         }
-        policy.handle(origin.elapsed(), Event::Disconnected);
+        policy.update(origin.elapsed(), Event::Disconnected);
         Ok(())
     }
 }
