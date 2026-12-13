@@ -15,6 +15,9 @@ pub struct ProfileBehavior {
     held: Option<(Point, Instant)>,
     hud: HudState,
     speech: Speech,
+    last_vr_report: Option<Instant>,
+    last_voice_key: Option<Instant>,
+    bluetooth_music: bool,
 }
 
 // P2L speech phases. The session finishes one phase's writes before the next intent.
@@ -166,11 +169,31 @@ impl ProfileBehavior {
             held: None,
             hud: HudState::default(),
             speech: Speech::Waiting,
+            last_vr_report: None,
+            last_voice_key: None,
+            bluetooth_music: false,
         }
+    }
+
+    /// The host routes music over Bluetooth for this connection.
+    pub fn with_bluetooth_music(mut self) -> Self {
+        self.bluetooth_music = true;
+        self
     }
 
     pub fn profile(&self) -> Profile {
         self.profile
+    }
+
+    fn accept_voice_key(&mut self, now: Instant) -> bool {
+        if self
+            .last_voice_key
+            .is_some_and(|at| now < at + Duration::from_millis(500))
+        {
+            return false;
+        }
+        self.last_voice_key = Some(now);
+        true
     }
 }
 
@@ -179,8 +202,38 @@ impl SessionBehavior for ProfileBehavior {
         self.subscriptions
     }
 
+    fn fixed_video_size(&self) -> Option<openlife_md::machine::Size> {
+        self.profile.video.fixed_size
+    }
+
+    fn video_pause_keepalive(&self) -> Option<Duration> {
+        self.profile.video.pause_keepalive
+    }
+
+    fn recover_video_on_foreground(&self) -> bool {
+        self.profile.video.recover_on_foreground
+    }
+
     fn max_video_frame_bytes(&self) -> Option<usize> {
         self.profile.video.max_frame_bytes
+    }
+
+    fn video_queue_limits(&self) -> Option<crate::VideoQueueLimits> {
+        self.profile.video.queue
+    }
+
+    fn feature_configs(&mut self, configs: &[(String, i32)]) {
+        self.bluetooth_music |= configs
+            .iter()
+            .any(|(key, value)| key == "AUDIO_TRANSMISSION_MODE" && *value == 1);
+    }
+
+    fn carlife_music(&self) -> bool {
+        !(self.profile.channel == Some(honda::CHANNEL_20772104) && self.bluetooth_music)
+    }
+
+    fn vr_running_reported(&mut self, now: Instant) {
+        self.last_vr_report = Some(now);
     }
 
     fn module_command(&self, control: ModuleControl) -> Option<Command> {
@@ -188,6 +241,15 @@ impl SessionBehavior for ProfileBehavior {
             && control.module == proto::VR_MODULE
             && control.state == proto::VR_RUNNING)
             .then_some(Command::Siri)
+    }
+
+    fn accept_module_command(&mut self, now: Instant, command: Command) -> bool {
+        if !self.profile.siri_half_duplex || command != Command::Siri {
+            return true;
+        }
+        self.last_vr_report
+            .is_none_or(|at| now >= at + Duration::from_millis(1500))
+            && self.accept_voice_key(now)
     }
 
     fn assistant(&mut self, command: AssistantCommand) -> Vec<AudioCommand> {
@@ -245,6 +307,9 @@ impl SessionBehavior for ProfileBehavior {
     }
 
     fn accept_input(&mut self, now: Instant, event: &InputEvent) -> bool {
+        if self.profile.siri_half_duplex && event.voice_key() == Some(true) {
+            return self.accept_voice_key(now);
+        }
         let Some(window) = self.profile.duplicate_down_window else {
             return true;
         };
@@ -294,6 +359,7 @@ impl SessionBehavior for ProfileBehavior {
             let profile = resolve(channel.as_deref());
             if profile != self.profile {
                 self.held = None;
+                self.last_voice_key = None;
                 self.hud.clear_turn();
                 self.profile = profile;
                 self.standard.set_video_recovery(profile.video.recovery);

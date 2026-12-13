@@ -69,6 +69,15 @@ pub(super) enum AfterWrite {
 }
 
 impl<W: Sender> Session<'_, W> {
+    pub(super) fn vr_reported(&mut self, state: i32) {
+        // A later snapshot joins the same ordered command lane.
+        self.vr_module = state;
+        if state == proto::VR_RUNNING {
+            self.behavior
+                .vr_running_reported(super::Instant::now().into_std());
+        }
+    }
+
     pub(super) async fn audio_command(&mut self, command: AudioCommand) -> Result<()> {
         use AudioCommand::*;
         let write = match command {
@@ -92,10 +101,11 @@ impl<W: Sender> Session<'_, W> {
                     self.start_write(VR_MODULE_STATUS, 0, &body, AfterWrite::ReportVr(status))
                         .await?
                 } else {
-                    // A later snapshot joins the same ordered command lane.
-                    self.vr_module = state;
-                    self.start_write(MODULE_STATUS, 0, &body, AfterWrite::Done)
-                        .await?
+                    let write = self
+                        .start_write(MODULE_STATUS, 0, &body, AfterWrite::Done)
+                        .await?;
+                    self.vr_reported(state);
+                    write
                 }
             }
             VrInit { rate, channels } => {

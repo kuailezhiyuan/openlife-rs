@@ -23,6 +23,7 @@ pub const HU_AUTHEN_REQUEST: u32 = 0x0001_8048;
 pub const HU_AUTHEN_RESULT: u32 = 0x0001_804A;
 pub const HU_FEATURE_CONFIG_RESPONSE: u32 = 0x0001_8052;
 pub const HU_ERROR_CODE: u32 = 0x0001_8055;
+pub const HU_VEHICLE_FOREGROUND: u32 = 0x0001_8097;
 
 // What we send.
 pub const GO_TO_DESKTOP: u32 = 0x0001_0021;

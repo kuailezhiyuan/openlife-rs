@@ -290,6 +290,38 @@ async fn transport_backpressure_requests_a_keyframe_and_the_next_picture_passes(
 }
 
 #[tokio::test(start_paused = true)]
+async fn bounded_video_waits_for_a_new_idr_after_transport_loss() {
+    struct Bounded;
+    impl SessionBehavior for Bounded {
+        fn video_queue_limits(&self) -> Option<crate::VideoQueueLimits> {
+            Some(crate::VideoQueueLimits {
+                max_bytes: 1024,
+                max_age: Duration::from_secs(1),
+            })
+        }
+    }
+    let watched = Watched {
+        behavior: Some(Box::new(|| Box::new(Bounded))),
+        ..Default::default()
+    };
+    let (ports, _) = setup(&watched);
+    let sink = ports.outlet.sink();
+    connect(&ports, Busy, async |mut car| {
+        car.handshake(asked()).await;
+        car.start_the_encoder().await;
+        // Busy rejects the first picture. Its dependent must never reach the car.
+        sink.video(vec![1], true);
+        sink.video(vec![2], false);
+        sink.video(vec![3], true);
+        sink.video(vec![4], false);
+        for n in [3, 4] {
+            assert_eq!(car.expect(VIDEO_DATA).await.body, [n]);
+        }
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn disconnect_before_the_handshake_wakes_closed_and_isolates_the_next_queue() {
     let host = Host::default();
     let (ports, _presses) = setup(&host);

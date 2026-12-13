@@ -17,7 +17,7 @@ pub mod session;
 pub use functionfs::Md;
 pub use link::Subscriptions;
 pub use openlife_proto::*;
-pub use outlet::{VideoAdmission, VideoQueueSnapshot};
+pub use outlet::{VideoAdmission, VideoQueueLimits, VideoQueueSnapshot};
 pub use ports::Ports;
 pub use session::audio::{AssistantCommand, AudioCommand, VrStatus};
 pub use session::behavior::{

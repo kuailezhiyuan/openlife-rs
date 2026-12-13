@@ -1,4 +1,5 @@
-use crate::{Hud, Profile, VideoRecovery};
+use crate::{Hud, Profile, VideoQueueLimits, VideoRecovery};
+use openlife_md::machine::Size;
 use std::time::Duration;
 
 pub(crate) const CHANNEL_20772104: &str = "20772104";
@@ -19,8 +20,20 @@ pub const fn hu_20772104() -> Profile {
         rearm_after: Duration::from_secs(10),
         resubscribe_timeout: Duration::from_millis(1500),
     });
-    // Confirmed on this unit. See P2L and Headswap ADRs 0005 and 0069.
+    // P2L returns 720p to this unit's 1024x768 INIT and keeps paused v2 video alive.
+    profile.video.fixed_size = Some(Size {
+        width: 1280,
+        height: 720,
+    });
+    profile.video.pause_keepalive = Some(Duration::from_secs(2));
+    profile.video.recover_on_foreground = true;
+    // P2L limits the entire access unit, including SPS/PPS, on this unit.
     profile.video.max_frame_bytes = Some(580_000);
+    // Carlife_on_box d9397d90 VideoQueue, counting payload bytes as in P2L.
+    profile.video.queue = Some(VideoQueueLimits {
+        max_bytes: 256 * 1024,
+        max_age: Duration::from_millis(250),
+    });
     profile.video.recovery = Some(VideoRecovery {
         refresh_after: Duration::from_secs(2),
         retry_interval: Duration::from_millis(1500),

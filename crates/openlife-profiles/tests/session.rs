@@ -1,7 +1,7 @@
 use openlife_md::{
     channels::ChannelEntry,
     frame,
-    link::{Delegate, Input, Location, Voice},
+    link::{Delegate, Event, Input, Location, Voice},
     machine::{Machine, ScreenOverride},
     proto,
     service::*,
@@ -9,8 +9,14 @@ use openlife_md::{
     SessionHandle, Subscriptions,
 };
 use openlife_profiles::ProfileBehavior;
-use std::{future::Future, io, pin::Pin, sync::Arc, time::Duration};
-use tokio::io::DuplexStream;
+use std::{
+    future::Future,
+    io,
+    pin::Pin,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio::{io::DuplexStream, sync::mpsc};
 
 struct Host;
 
@@ -112,6 +118,123 @@ async fn navigation_subscribed_before_statistics_survives_repeated_channel_repor
     .expect("session replay timed out");
     result.unwrap();
 }
+
+struct AudioHost {
+    connected: mpsc::UnboundedSender<SessionHandle>,
+    outlet: Arc<openlife_md::outlet::Outlet>,
+    bluetooth: bool,
+    events: Mutex<Vec<Event>>,
+    report: Arc<openlife_md::report::Report>,
+    presses: Mutex<Vec<Command>>,
+    mic: Mutex<Vec<u8>>,
+}
+
+impl Delegate for AudioHost {
+    fn behavior(&self) -> Box<dyn SessionBehavior> {
+        if self.bluetooth {
+            Box::new(ProfileBehavior::new(Default::default()).with_bluetooth_music())
+        } else {
+            Host.behavior()
+        }
+    }
+    fn connected(&self, session: SessionHandle) {
+        self.connected.send(session).unwrap();
+    }
+    fn event(&self, event: Event) {
+        self.events.lock().unwrap().push(event);
+    }
+    fn session(&self, _: bool) {}
+    fn screen_named(&self, _: u32, _: u32, _: u32) {}
+    fn channel_id(&self, _: Option<&str>) {}
+    fn screen_chosen(&self) -> ScreenOverride {
+        ScreenOverride::default()
+    }
+    fn channel_entry(&self, _: Option<&str>) -> ChannelEntry {
+        ChannelEntry::default()
+    }
+}
+
+impl Input for AudioHost {
+    fn press(&self, command: Command) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + '_>> {
+        self.presses.lock().unwrap().push(command);
+        Box::pin(async { Ok(()) })
+    }
+}
+
+impl Voice for AudioHost {
+    fn mic(&self, pcm: &[u8]) {
+        self.mic.lock().unwrap().extend(pcm);
+    }
+}
+
+async fn replay<F: Future<Output = ()>>(
+    channel: &str,
+    drive: impl FnOnce(DuplexStream, SessionHandle, Arc<AudioHost>) -> F,
+) {
+    replay_audio(false, |mut hu, session, host| async move {
+        identify(&mut hu, channel).await;
+        expect(&mut hu, MODULE_STATUS).await;
+        drive(hu, session, host).await;
+    })
+    .await;
+}
+
+async fn identify(hu: &mut DuplexStream, channel: &str) {
+    let mut stats = Vec::new();
+    proto::put_str(&mut stats, 4, channel);
+    send(hu, HU_STATISTIC_INFO, &stats).await;
+    for service in [MD_AUTHEN_RESULT, FEATURE_CONFIG_REQUEST, CAR_DATA_SUBSCRIBE] {
+        expect(hu, service).await;
+    }
+}
+
+async fn sync_input(hu: &mut DuplexStream) {
+    send(hu, HU_GO_TO_FOREGROUND, &[]).await;
+    expect(hu, GO_TO_FOREGROUND_RESPONSE).await;
+}
+
+async fn replay_audio<F: Future<Output = ()>>(
+    bluetooth: bool,
+    drive: impl FnOnce(DuplexStream, SessionHandle, Arc<AudioHost>) -> F,
+) {
+    let (connected, mut handles) = mpsc::unbounded_channel();
+    let host = Arc::new(AudioHost {
+        connected,
+        outlet: Default::default(),
+        bluetooth,
+        events: Mutex::default(),
+        report: Default::default(),
+        presses: Mutex::default(),
+        mic: Mutex::default(),
+    });
+    let ports = Ports {
+        delegate: &*host,
+        input: host.clone(),
+        location: Arc::new(Host),
+        voice: host.clone(),
+        home: Default::default(),
+        outlet: host.outlet.clone(),
+        report: host.report.clone(),
+    };
+    let (device, mut hu) = tokio::io::duplex(4096);
+    let peer = async {
+        send(&mut hu, HU_PROTOCOL_VERSION, &[8, 2, 16, 0]).await;
+        for service in [MATCH_STATUS, FOREGROUND, SCREEN_ON, MD_INFO] {
+            expect(&mut hu, service).await;
+        }
+        drive(hu, handles.recv().await.unwrap(), host.clone()).await;
+    };
+    let machine = Machine::default();
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::join!(session::run(device, &machine, None, &ports), peer)
+    })
+    .await
+    .expect("audio replay timed out");
+    result.unwrap();
+}
+
+#[path = "session/music.rs"]
+mod music;
 
 #[path = "session/siri.rs"]
 mod siri;

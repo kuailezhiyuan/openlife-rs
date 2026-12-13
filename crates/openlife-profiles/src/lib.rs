@@ -3,12 +3,17 @@ mod behavior;
 pub mod honda;
 
 pub use behavior::ProfileBehavior;
-pub use openlife_md::VideoRecovery;
+use openlife_md::machine::Size;
+pub use openlife_md::{VideoQueueLimits, VideoRecovery};
 use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VideoProfile {
+    pub fixed_size: Option<Size>,
+    pub pause_keepalive: Option<Duration>,
+    pub recover_on_foreground: bool,
     pub max_frame_bytes: Option<usize>,
+    pub queue: Option<VideoQueueLimits>,
     pub recovery: Option<VideoRecovery>,
 }
 
@@ -37,7 +42,11 @@ impl Profile {
             hud: None,
             siri_half_duplex: false,
             video: VideoProfile {
+                fixed_size: None,
+                pause_keepalive: None,
+                recover_on_foreground: false,
                 max_frame_bytes: None,
+                queue: None,
                 recovery: None,
             },
         }

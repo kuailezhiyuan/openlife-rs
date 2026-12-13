@@ -188,7 +188,8 @@ pub(crate) async fn serve(
         init_format: None,
         current_fps: FALLBACK.2,
         channel_entry: ChannelEntry::default(),
-        started_at: None,
+        encoder: Encoder::Stopped,
+        session_start: Instant::now(),
         awaiting_idr: false,
         media_format: None,
         navi_format: None,
@@ -225,6 +226,7 @@ pub(crate) async fn serve(
         status: ports.report.clone(),
     };
 
+    session.configure_video_queue();
     ports.delegate.connected(handle);
     session.observe_stream().await?;
 
@@ -260,8 +262,8 @@ pub(crate) async fn serve(
     }
 
     loop {
+        let deadline = session.video_deadline();
         let feeds = session.feeds.as_mut().expect("live session owns its feeds");
-        let deadline = session.next_tick;
         let prompt_idle = match session.prompt {
             Prompt::Playing { deadline } => Some(deadline),
             _ => None,
@@ -460,7 +462,7 @@ pub(crate) async fn serve(
             },
             // Only a tick moves the schedule forward, so a busy stream of
             // messages cannot starve the video channel.
-            _ = tokio::time::sleep_until(deadline) => {
+            _ = wait_until(deadline) => {
                 session.tick().await?;
                 session.next_tick = Instant::now() + HEARTBEAT;
             }
@@ -691,6 +693,12 @@ enum Prompt {
     Playing { deadline: Instant },
 }
 
+enum Encoder {
+    Stopped,
+    Playing(Instant),
+    Paused(Instant),
+}
+
 struct Session<'a, W: Sender> {
     behavior: Box<dyn SessionBehavior>,
     host_rx: mpsc::Receiver<HostCommand>,
@@ -715,9 +723,9 @@ struct Session<'a, W: Sender> {
     /// table preconfigures one. Nothing has been said yet, so nothing is assumed
     /// but the default.
     channel_entry: ChannelEntry,
-    /// When the encoder started, which is what the video channel's timestamps
-    /// are measured from.
-    started_at: Option<Instant>,
+    encoder: Encoder,
+    /// Paused VIDEO_DATA uses the session clock, independent of each START.
+    session_start: Instant,
     awaiting_idr: bool,
     /// The format the car has been told the media channel's samples are in, once
     /// it has been told. A stream that opens with the same one is not worth a
@@ -964,6 +972,7 @@ impl<W: Sender> Session<'_, W> {
                     .await?;
                 self.dispatch(SessionEvent::ChannelId(self.car_channel.clone()))
                     .await?;
+                self.configure_video_queue();
             }
             HU_FEATURE_CONFIG_RESPONSE => {
                 let configs = proto::decode_feature_configs(&message.body);
@@ -979,6 +988,7 @@ impl<W: Sender> Session<'_, W> {
                     let _ = write!(said, " {key}={value}");
                 }
                 tracing::info!("{said}");
+                self.behavior.feature_configs(&configs);
                 self.status.with(|s| s.carlife.features = configs);
             }
             // The car's answer to the question asked as the session opened: the
@@ -1140,9 +1150,6 @@ impl<W: Sender> Session<'_, W> {
                         _ => fallback_fps,
                     },
                 };
-                // And what the channel carries, which is `INIT_DONE`'s answer:
-                // the file's numbers where the page picked some, the table's
-                // where it preconfigures this number, and the car's otherwise.
                 let (in_force, size_source, rate_source) = self.screen_in_place_of(named);
                 tracing::info!(
                     "carlife.msg.recv service_type={} width={} height={} frameRate={} \
@@ -1204,27 +1211,7 @@ impl<W: Sender> Session<'_, W> {
                     "carlife.msg.recv service_type={}",
                     names::ServiceType(HU_VIDEO_ENCODER_START)
                 );
-                let now = Instant::now();
-                self.reset_video_timeline();
-                self.started_at = Some(now);
-                self.status.with(|s| s.carlife.encoding = true);
-                // From here the car is reading pictures, so a picture the queue
-                // had no room for is one it wanted and did not get: the queue is
-                // allowed to say so. Before this it is not — see `Video`.
-                self.ports.outlet.encoding(true);
-                self.dispatch(SessionEvent::VideoEncoder(VideoEncoderState::Started))
-                    .await?;
-                // The start itself is what the car hears next, so the first
-                // heartbeat is only owed if no picture arrives within a period.
-                self.channel_touched = Some(now);
-                self.next_tick = now;
-                // The car starts the encoder again when it comes back to the
-                // interface, and whatever decodes from here is a new decoder
-                // with no picture behind it. A keyframe is asked for so the
-                // first thing it draws is a whole one. A session's first start
-                // is not that case and costs nothing here: the phone has no
-                // stream open yet, which the built-in handler checks.
-                self.request_keyframe(KeyframeReason::EncoderStart).await?;
+                self.start_video().await?;
             }
             HU_VIDEO_ENCODER_PAUSE | HU_VIDEO_ENCODER_RESET => {
                 tracing::info!(
@@ -1234,11 +1221,19 @@ impl<W: Sender> Session<'_, W> {
                 self.reset_video_timeline();
                 let reset = message.service_type == HU_VIDEO_ENCODER_RESET;
                 self.awaiting_idr = reset
-                    && self.started_at.is_some()
+                    && matches!(self.encoder, Encoder::Playing(_))
                     && self.init_format.is_some()
                     && self.car_version.is_some_and(|(major, _)| major >= 2);
                 if !self.awaiting_idr {
-                    self.started_at = None;
+                    // A PAUSE before the initial START cannot authorize a resume.
+                    self.encoder = if !reset
+                        && self.init_format.is_some()
+                        && !matches!(self.encoder, Encoder::Stopped)
+                    {
+                        Encoder::Paused(Instant::now())
+                    } else {
+                        Encoder::Stopped
+                    };
                     self.status.with(|s| s.carlife.encoding = false);
                     self.ports.outlet.encoding(false);
                 }
@@ -1281,15 +1276,23 @@ impl<W: Sender> Session<'_, W> {
                 // rather than anything the phone produces, so the CarPlay side is
                 // not told: it would cost a session for a number it ignores.
             }
-            HU_GO_TO_FOREGROUND => {
-                // There is no window here to bring forward, so the honest reply
-                // is sent at once rather than after the five seconds the guide
-                // gives a device that is actually switching.
+            HU_GO_TO_FOREGROUND | HU_VEHICLE_FOREGROUND => {
                 tracing::debug!(
                     "carlife.msg.recv service_type={}",
-                    names::ServiceType(HU_GO_TO_FOREGROUND)
+                    names::ServiceType(message.service_type)
                 );
-                self.send(GO_TO_FOREGROUND_RESPONSE, &[]).await?;
+                if message.service_type == HU_GO_TO_FOREGROUND {
+                    self.send(GO_TO_FOREGROUND_RESPONSE, &[]).await?;
+                }
+                if self.init_format.is_some() && self.behavior.recover_video_on_foreground() {
+                    match self.encoder {
+                        Encoder::Stopped => {}
+                        Encoder::Paused(_) => self.start_video().await?,
+                        Encoder::Playing(_) => {
+                            self.request_keyframe(KeyframeReason::EncoderStart).await?
+                        }
+                    }
+                }
             }
             HU_DATA_SUBSCRIBE | HU_DATA_SUBSCRIBE_START | HU_DATA_SUBSCRIBE_STOP => {
                 self.subscription(message.service_type, &message.body)
@@ -1301,8 +1304,18 @@ impl<W: Sender> Session<'_, W> {
                     return Ok(());
                 };
                 self.ports.delegate.event(Event::ModuleControl(control));
-                let command =
-                    command_for_control(control).or_else(|| self.behavior.module_command(control));
+                let standard = command_for_control(control);
+                let music_idle = control.module == proto::MUSIC_MODULE
+                    && standard.is_some()
+                    && !self.behavior.carlife_music();
+                let command = standard
+                    .or_else(|| self.behavior.module_command(control))
+                    .filter(|&cmd| {
+                        !music_idle
+                            && self
+                                .behavior
+                                .accept_module_command(Instant::now().into_std(), cmd)
+                    });
                 tracing::info!(
                     "carlife.msg.recv service_type={} moduleID={}({}) statusID={}({}) action={}",
                     names::ServiceType(HU_MODULE_CONTROL),
@@ -1312,6 +1325,9 @@ impl<W: Sender> Session<'_, W> {
                     names::module_state(control.module, control.state),
                     action_name(command),
                 );
+                if music_idle {
+                    return self.report_music(proto::MUSIC_IDLE).await;
+                }
                 if let Some(command) = command {
                     if let Err(e) = self.ports.input.press(command).await {
                         tracing::warn!("carlife.input_send_failed err={e}");
@@ -1494,19 +1510,23 @@ impl<W: Sender> Session<'_, W> {
         Command::Touch([TouchContact { down: true, x, y }, TouchContact::default()])
     }
 
-    /// What the video channel carries, and where each number came from: the
-    /// settings file first, then the channel table, then the car. The two are
-    /// taken one at a time, because the file may name one and not the other.
+    /// A fixed profile size takes precedence over settings, the channel table
+    /// and the car. Frame rate is negotiated independently.
     fn screen_in_place_of(
         &self,
         named: proto::VideoEncoderInfo,
     ) -> (proto::VideoEncoderInfo, &'static str, &'static str) {
         let table = self.channel_entry.preset;
         let resolution = self
-            .settings
-            .screen
-            .size
-            .map(|r| (r.width as i32, r.height as i32, "config"))
+            .behavior
+            .fixed_video_size()
+            .map(|r| (r.width as i32, r.height as i32, "profile"))
+            .or_else(|| {
+                self.settings
+                    .screen
+                    .size
+                    .map(|r| (r.width as i32, r.height as i32, "config"))
+            })
             .or_else(|| table.map(|p| (p.width as i32, p.height as i32, "channel_map")))
             .unwrap_or((named.width, named.height, "car"));
         let fps = self
@@ -1543,17 +1563,40 @@ impl<W: Sender> Session<'_, W> {
         clamped(x, y, self.canvas())
     }
 
-    /// Sends the video heartbeat, if the channel has been quiet long enough to
-    /// owe one.
-    ///
-    /// Pictures arrive on the video queue and are written as they come, so there
-    /// is nothing here to send while they do. A heartbeat goes out once they
-    /// stop, which is what tells the car the channel is still ours.
+    async fn start_video(&mut self) -> Result<()> {
+        let now = Instant::now();
+        // Pictures produced during PAUSE never reached the decoder.
+        if matches!(self.encoder, Encoder::Paused(_)) && self.behavior.recover_video_on_foreground()
+        {
+            self.awaiting_idr = true;
+        }
+        self.reset_video_timeline();
+        self.encoder = Encoder::Playing(now);
+        self.status.with(|s| s.carlife.encoding = true);
+        self.ports.outlet.encoding(true);
+        self.dispatch(SessionEvent::VideoEncoder(VideoEncoderState::Started))
+            .await?;
+        self.channel_touched = Some(now);
+        self.next_tick = now;
+        self.request_keyframe(KeyframeReason::EncoderStart).await
+    }
+
+    fn video_deadline(&self) -> Option<Instant> {
+        match self.encoder {
+            Encoder::Playing(_) => Some(self.next_tick),
+            Encoder::Paused(last) if self.car_version.is_some_and(|(major, _)| major >= 2) => self
+                .behavior
+                .video_pause_keepalive()
+                .map(|interval| last + interval),
+            _ => None,
+        }
+    }
+
     async fn tick(&mut self) -> Result<()> {
-        if self.started_at.is_none() {
-            // Nothing has asked for a picture, so nothing is sent. The tick is
-            // still alive, because it is what notices when that changes.
-            return Ok(());
+        if let Encoder::Paused(last) = &mut self.encoder {
+            *last = Instant::now();
+            let timestamp = self.session_start.elapsed().as_millis() as u32;
+            return self.send_frame(VIDEO_DATA, timestamp, &[]).await;
         }
         let idle = self
             .channel_touched
@@ -1588,6 +1631,19 @@ impl<W: Sender> Session<'_, W> {
         Ok(())
     }
 
+    fn video_frame_limit(&self) -> usize {
+        let protocol_limit = frame::max_body(frame::VIDEO) as usize;
+        self.behavior
+            .max_video_frame_bytes()
+            .map_or(protocol_limit, |limit| limit.min(protocol_limit))
+    }
+
+    fn configure_video_queue(&self) {
+        if let Some(video) = &self.feeds.as_ref().expect("live session").video {
+            video.set_limits(self.behavior.video_queue_limits(), self.video_frame_limit());
+        }
+    }
+
     fn reset_video_timeline(&mut self) {
         // Advancing the queue generation also retires unconfirmed writes.
         if let Some(video) = &self.feeds.as_ref().expect("live session").video {
@@ -1602,14 +1658,11 @@ impl<W: Sender> Session<'_, W> {
     /// pictures then, and one held back would arrive attached to a timestamp
     /// measured from a start that has since been reset.
     async fn send_video(&mut self, frame: Frame) -> Result<Option<WriteCompletion>> {
-        let Some(started_at) = self.started_at else {
+        let Encoder::Playing(started_at) = self.encoder else {
             return Ok(None);
         };
-        let protocol_limit = frame::max_body(frame::VIDEO) as usize;
-        let cap = self
-            .behavior
-            .max_video_frame_bytes()
-            .map_or(protocol_limit, |limit| limit.min(protocol_limit));
+        // Includes pictures queued before the head unit identified itself.
+        let cap = self.video_frame_limit();
         if frame.data.len() > cap {
             tracing::warn!(
                 bytes = frame.data.len(),
@@ -1636,6 +1689,9 @@ impl<W: Sender> Session<'_, W> {
         match write {
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                 tracing::warn!(%error, "carlife.video.queue_full");
+                if self.behavior.video_queue_limits().is_some() && !frame.data.is_empty() {
+                    self.awaiting_idr = true;
+                }
                 self.request_keyframe(KeyframeReason::TransportBackpressure)
                     .await?;
                 Ok(None)
@@ -1654,7 +1710,9 @@ impl<W: Sender> Session<'_, W> {
     }
 
     async fn request_keyframe(&mut self, reason: KeyframeReason) -> Result<()> {
-        if self.started_at.is_none() || self.feeds.as_ref().expect("live session").video.is_none() {
+        if !matches!(self.encoder, Encoder::Playing(_))
+            || self.feeds.as_ref().expect("live session").video.is_none()
+        {
             return Ok(());
         }
         // START and a stream change can be ready in the same select round.
@@ -1691,6 +1749,11 @@ impl<W: Sender> Session<'_, W> {
     /// a silence — which is every start, since the silence put the format down —
     /// is the case this is here for.
     async fn send_media(&mut self, item: Media) -> Result<()> {
+        if !self.behavior.carlife_music() {
+            self.media_format = None;
+            self.media_streaming = false;
+            return Ok(());
+        }
         match item {
             Media::Format { rate, channels } => {
                 if self.media_format == Some((rate, channels)) {
@@ -1881,7 +1944,7 @@ impl<W: Sender> Session<'_, W> {
         );
         self.send_frame(VR_MODULE_STATUS, 0, &body).await?;
         self.send(MODULE_STATUS, &body).await?;
-        self.vr_module = state;
+        self.vr_reported(state);
         Ok(())
     }
 
@@ -1958,7 +2021,8 @@ impl<W: Sender> Session<'_, W> {
                     if playing == was_moving {
                         return Ok(());
                     }
-                    if playing && had_reading {
+                    let music = self.behavior.carlife_music();
+                    if music && playing && had_reading {
                         self.send(MEDIA_RESUME_PLAY, &[]).await?;
                         // And then a start again, everything a start gets: a
                         // player the car put down for the pause is one it is
@@ -1968,7 +2032,7 @@ impl<W: Sender> Session<'_, W> {
                         if let Some(format) = self.media_format {
                             self.start_song(format).await?;
                         }
-                    } else if !playing {
+                    } else if music && !playing {
                         self.send(MEDIA_PAUSE, &[]).await?;
                     }
                     self.status.with(|s| s.now_playing.playing = Some(playing));
@@ -2137,7 +2201,8 @@ impl<W: Sender> Session<'_, W> {
         };
         match self.writer.send(chunk).await {
             Err(error)
-                if service == VIDEO_HEARTBEAT && error.kind() == std::io::ErrorKind::WouldBlock =>
+                if matches!(service, VIDEO_HEARTBEAT | VIDEO_DATA)
+                    && error.kind() == std::io::ErrorKind::WouldBlock =>
             {
                 tracing::warn!(%error, "carlife.video.heartbeat_queue_full");
                 Ok(())

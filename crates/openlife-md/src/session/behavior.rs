@@ -4,7 +4,7 @@ use super::audio::{AssistantCommand, AudioCommand};
 use super::handshake::{HandshakeEvent, HandshakeStep};
 use super::video::{Keyframes, VideoRecovery};
 use crate::{link::Subscriptions, NextTurn, Track, TurnDetail};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -108,13 +108,49 @@ pub trait SessionBehavior: Send {
         None
     }
 
+    /// Filter mapped module commands independently from physical input.
+    fn accept_module_command(&mut self, _now: Instant, _command: crate::Command) -> bool {
+        true
+    }
+
+    /// A standalone VR_RUNNING report was submitted on the command channel.
+    fn vr_running_reported(&mut self, _now: Instant) {}
+
+    /// HU feature lists may arrive before the channel ID and may be repeated.
+    fn feature_configs(&mut self, _configs: &[(String, i32)]) {}
+
+    /// When disabled, keep MUSIC idle and Ch3 silent. Metadata is independent.
+    fn carlife_music(&self) -> bool {
+        true
+    }
+
     /// Expand one assistant intent into ordered, individually confirmed writes.
     fn assistant(&mut self, _command: AssistantCommand) -> Vec<AudioCommand> {
         Vec::new()
     }
 
+    /// Override the first INIT size independently of the frame rate.
+    fn fixed_video_size(&self) -> Option<crate::machine::Size> {
+        None
+    }
+
+    /// Interval between empty VIDEO_DATA messages while paused on v2 or later.
+    fn video_pause_keepalive(&self) -> Option<Duration> {
+        None
+    }
+
+    fn recover_video_on_foreground(&self) -> bool {
+        false
+    }
+
     /// Maximum VIDEO_DATA access unit size, excluding protocol headers.
     fn max_video_frame_bytes(&self) -> Option<usize> {
+        None
+    }
+
+    /// Limit the unsent video chain and wait for an IDR after loss.
+    /// Sampled at connection and after each channel identification.
+    fn video_queue_limits(&self) -> Option<crate::VideoQueueLimits> {
         None
     }
 

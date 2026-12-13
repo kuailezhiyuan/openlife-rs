@@ -1,130 +1,147 @@
 use super::*;
-use openlife_md::link::Event;
 use openlife_md::{
     AssistantCommand::*,
     AudioCommand,
     HostCommand::{Assistant, Audio},
+    InputEvent, VrStatus,
 };
-use std::sync::Mutex;
-use tokio::sync::mpsc;
-
-struct SpeechHost {
-    connected: mpsc::UnboundedSender<SessionHandle>,
-    outlet: Arc<openlife_md::outlet::Outlet>,
-    controls: Mutex<Vec<proto::ModuleControl>>,
-    presses: Mutex<Vec<Command>>,
-    mic: Mutex<Vec<u8>>,
-}
-
-impl Delegate for SpeechHost {
-    fn behavior(&self) -> Box<dyn SessionBehavior> {
-        Host.behavior()
-    }
-    fn connected(&self, session: SessionHandle) {
-        self.connected.send(session).unwrap();
-    }
-    fn event(&self, event: Event) {
-        if let Event::ModuleControl(control) = event {
-            self.controls.lock().unwrap().push(control);
-        }
-    }
-    fn session(&self, _: bool) {}
-    fn screen_named(&self, _: u32, _: u32, _: u32) {}
-    fn channel_id(&self, _: Option<&str>) {}
-    fn screen_chosen(&self) -> ScreenOverride {
-        ScreenOverride::default()
-    }
-    fn channel_entry(&self, _: Option<&str>) -> ChannelEntry {
-        ChannelEntry::default()
-    }
-}
-
-impl Input for SpeechHost {
-    fn press(&self, command: Command) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + '_>> {
-        self.presses.lock().unwrap().push(command);
-        Box::pin(async { Ok(()) })
-    }
-}
-
-impl Voice for SpeechHost {
-    fn mic(&self, pcm: &[u8]) {
-        self.mic.lock().unwrap().extend(pcm);
-    }
-}
-
-async fn replay<F: Future<Output = ()>>(
-    channel: &str,
-    drive: impl FnOnce(DuplexStream, SessionHandle, Arc<SpeechHost>) -> F,
-) {
-    let (connected, mut handles) = mpsc::unbounded_channel();
-    let host = Arc::new(SpeechHost {
-        connected,
-        outlet: Default::default(),
-        controls: Mutex::default(),
-        presses: Mutex::default(),
-        mic: Mutex::default(),
-    });
-    let ports = Ports {
-        delegate: &*host,
-        input: host.clone(),
-        location: Arc::new(Host),
-        voice: host.clone(),
-        home: Default::default(),
-        outlet: host.outlet.clone(),
-        report: Default::default(),
-    };
-    let (device, mut hu) = tokio::io::duplex(4096);
-    let peer = async {
-        send(&mut hu, HU_PROTOCOL_VERSION, &[8, 2, 16, 0]).await;
-        for service in [MATCH_STATUS, FOREGROUND, SCREEN_ON, MD_INFO] {
-            expect(&mut hu, service).await;
-        }
-        let mut stats = Vec::new();
-        proto::put_str(&mut stats, 4, channel);
-        send(&mut hu, HU_STATISTIC_INFO, &stats).await;
-        for service in [
-            MD_AUTHEN_RESULT,
-            FEATURE_CONFIG_REQUEST,
-            CAR_DATA_SUBSCRIBE,
-            MODULE_STATUS,
-        ] {
-            expect(&mut hu, service).await;
-        }
-        drive(hu, handles.recv().await.unwrap(), host.clone()).await;
-    };
-    let machine = Machine::default();
-    let (result, ()) = tokio::time::timeout(Duration::from_secs(3), async {
-        tokio::join!(session::run(device, &machine, None, &ports), peer)
-    })
-    .await
-    .expect("Siri replay timed out");
-    result.unwrap();
-}
+use tokio::time::advance;
 
 async fn mic_block(hu: &mut DuplexStream, bytes: &[u8]) {
     send(hu, VR_MIC_DATA, bytes).await;
-    send(hu, HU_GO_TO_FOREGROUND, &[]).await;
-    expect(hu, GO_TO_FOREGROUND_RESPONSE).await;
+    sync_input(hu).await;
 }
 
 #[tokio::test(start_paused = true)]
 async fn only_honda_maps_vr_start_to_the_voice_key_and_neither_opens_capture() {
-    for (channel, count) in [("20772104", 2), ("20772105", 1)] {
+    for (channel, mapped) in [("20772104", 1), ("20772105", 0)] {
         replay(channel, |mut hu, _session, host| async move {
             for state in [1, 0] {
                 send(&mut hu, HU_MODULE_CONTROL, &[8, 4, 16, state]).await;
             }
+            sync_input(&mut hu).await;
+            assert_eq!(host.presses.lock().unwrap().len(), mapped);
+            advance(Duration::from_millis(500)).await;
+            send(&mut hu, TOUCH_HARD_KEY, &[8, 0x21]).await;
             send(&mut hu, TOUCH_HARD_KEY, &[8, 0x21]).await;
             mic_block(&mut hu, &[1, 2]).await;
             assert_eq!(
-                *host.controls.lock().unwrap(),
-                [1, 0].map(|state| proto::ModuleControl { module: 4, state })
+                *host.events.lock().unwrap(),
+                [
+                    Event::ModuleControl(proto::ModuleControl {
+                        module: 4,
+                        state: 1
+                    }),
+                    Event::ModuleControl(proto::ModuleControl {
+                        module: 4,
+                        state: 0
+                    }),
+                    Event::Input(InputEvent::Key(0x21)),
+                    Event::Input(InputEvent::Key(0x21)),
+                ]
             );
-            assert_eq!(*host.presses.lock().unwrap(), vec![Command::Siri; count]);
+            assert_eq!(*host.presses.lock().unwrap(), [Command::Siri; 2]);
             assert!(host.mic.lock().unwrap().is_empty());
         })
         .await;
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn voice_sources_share_the_last_accepted_press_and_preserve_raw_events() {
+    replay("20772104", |mut hu, _, host| async move {
+        let vr = Event::ModuleControl(proto::ModuleControl {
+            module: 4,
+            state: 1,
+        });
+        let key = Event::Input(InputEvent::Key(0x21));
+        let mut raw = Vec::new();
+        for (elapsed, event, count) in [
+            (0, vr.clone(), 1),
+            (499, key.clone(), 1),
+            (1, key, 2),
+            (499, vr.clone(), 2),
+            (1, vr, 3),
+        ] {
+            advance(Duration::from_millis(elapsed)).await;
+            match &event {
+                Event::ModuleControl(control) => {
+                    send(&mut hu, HU_MODULE_CONTROL, &control.encode()).await
+                }
+                Event::Input(input) => send(&mut hu, TOUCH_HARD_KEY, &input.encode()).await,
+                _ => unreachable!(),
+            }
+            sync_input(&mut hu).await;
+            raw.push(event);
+            assert_eq!(*host.events.lock().unwrap(), raw);
+            assert_eq!(*host.presses.lock().unwrap(), vec![Command::Siri; count]);
+        }
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn local_vr_echo_expires_at_1500ms_even_after_idle_and_leaves_the_key_live() {
+    for command in [
+        Assistant(Listen),
+        Audio(AudioCommand::SetVrModule(VrStatus::Running)),
+    ] {
+        replay("20772104", |mut hu, session, host| async move {
+            let assistant = matches!(command, Assistant(_));
+            session.try_send(command).unwrap();
+            if assistant {
+                start(&mut hu).await;
+                advance(Duration::from_millis(100)).await;
+                session.try_send(Assistant(End)).unwrap();
+                expect(&mut hu, MIC_RECORD_END).await;
+            } else {
+                expect(&mut hu, VR_MODULE_STATUS).await;
+                status(&mut hu, 1).await;
+                advance(Duration::from_millis(100)).await;
+                session
+                    .try_send(Audio(AudioCommand::ReportVrModule(VrStatus::Idle)))
+                    .unwrap();
+            }
+            status(&mut hu, 0).await;
+            send(&mut hu, HU_MODULE_CONTROL, &[8, 4, 16, 1]).await;
+            sync_input(&mut hu).await;
+            assert!(host.presses.lock().unwrap().is_empty());
+            send(&mut hu, TOUCH_HARD_KEY, &[8, 0x21]).await;
+            sync_input(&mut hu).await;
+            assert_eq!(*host.presses.lock().unwrap(), [Command::Siri]);
+            for (elapsed, count) in [(1399, 1), (1, 2)] {
+                advance(Duration::from_millis(elapsed)).await;
+                send(&mut hu, HU_MODULE_CONTROL, &[8, 4, 16, 1]).await;
+                sync_input(&mut hu).await;
+                assert_eq!(*host.presses.lock().unwrap(), vec![Command::Siri; count]);
+            }
+            assert_eq!(host.events.lock().unwrap().len(), 4);
+        })
+        .await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn ordinary_voice_starts_the_echo_window_and_the_snapshot_does_not_extend_it() {
+    replay_audio(false, |mut hu, _, host| async move {
+        identify(&mut hu, "20772104").await;
+        host.outlet.sink().voice(openlife_md::Voice::Format {
+            rate: 16000,
+            channels: 1,
+        });
+        for service in [MIC_RECOG_START, VR_MODULE_STATUS, MODULE_STATUS, VR_INIT] {
+            expect(&mut hu, service).await;
+        }
+        let sent = tokio::time::Instant::now();
+        expect(&mut hu, MODULE_STATUS).await;
+        for (elapsed, count) in [(1499, 0), (1500, 1)] {
+            advance(Duration::from_millis(elapsed) - sent.elapsed()).await;
+            send(&mut hu, HU_MODULE_CONTROL, &[8, 4, 16, 1]).await;
+            sync_input(&mut hu).await;
+            assert_eq!(host.presses.lock().unwrap().len(), count);
+        }
+    })
+    .await;
 }
 
 async fn status(hu: &mut DuplexStream, state: i32) {

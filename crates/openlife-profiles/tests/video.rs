@@ -31,10 +31,14 @@ fn honda_video(now: Instant) -> ProfileBehavior {
 fn only_the_selected_unit_enables_a_cap_and_recovery() {
     let base = Profile::generic().video;
     assert_eq!(base.max_frame_bytes, None);
+    assert_eq!(base.queue, None);
     assert_eq!(base.recovery, None);
     assert_eq!(honda::base().video, base);
     let video = honda::hu_20772104().video;
     assert_eq!(video.max_frame_bytes, Some(580_000));
+    let limits = video.queue.unwrap();
+    assert_eq!(limits.max_bytes, 256 * 1024);
+    assert_eq!(limits.max_age, Duration::from_millis(250));
     let recovery = video.recovery.unwrap();
     assert_eq!(recovery.refresh_after, Duration::from_secs(2));
     assert_eq!(recovery.retry_interval, Duration::from_millis(1500));
