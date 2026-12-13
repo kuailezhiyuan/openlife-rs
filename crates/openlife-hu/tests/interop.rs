@@ -36,6 +36,7 @@ const FRAME: &[u8] = include_bytes!("fixtures/green.h264");
 struct Phone {
     keys: mpsc::UnboundedSender<Press>,
     sessions: Mutex<Vec<bool>>,
+    startup: Option<Arc<openlife_md::outlet::Sink>>,
 }
 
 impl Phone {
@@ -45,6 +46,7 @@ impl Phone {
             Arc::new(Self {
                 keys,
                 sessions: Mutex::default(),
+                startup: None,
             }),
             pressed,
         )
@@ -78,6 +80,19 @@ impl Location for Phone {
 impl Delegate for Phone {
     fn session(&self, up: bool) {
         self.sessions.lock().unwrap().push(up);
+        if let (true, Some(sink)) = (up, &self.startup) {
+            sink.media(Media::Format {
+                rate: 44100,
+                channels: 2,
+            });
+            // One format and seven PCM blocks fill the MD media backlog.
+            for n in 0..7 {
+                sink.media(Media::Pcm {
+                    timestamp_ms: n,
+                    data: vec![n as u8; 4],
+                });
+            }
+        }
     }
     fn screen_named(&self, width: u32, height: u32, fps: u32) {
         assert_eq!((width, height, fps), (1280, 720, 30));
@@ -221,18 +236,7 @@ async fn memory_video_audio_input_and_reconnect() {
 #[tokio::test]
 async fn tcp_video_audio_and_input() {
     timeout(LIMIT, async {
-        let listeners = openlife_tcp::Listeners::bind(openlife_tcp::addresses(
-            Ipv4Addr::LOCALHOST.into(),
-            [0; 7],
-        ))
-        .await
-        .unwrap();
-        let addresses = listeners.local_addresses().unwrap();
-        let (md, hu) = tokio::try_join!(
-            listeners.accept(LIMIT),
-            openlife_tcp::connect(addresses, LIMIT)
-        )
-        .unwrap();
+        let (md, hu) = tcp_pair().await;
         exercise(md, hu, (3, 0), Arc::new(Outlet::new())).await;
     })
     .await
@@ -307,4 +311,57 @@ async fn headswap_honda_against_openlife_md() {
     let video = std::fs::read(output.join("carlife_video.h264")).unwrap();
     assert!(!video.is_empty() && video.chunks(FRAME.len()).all(|frame| frame == FRAME));
     println!("HeadSwap capture: {}", output.display());
+}
+
+async fn tcp_pair() -> (impl Transport, impl Transport) {
+    let listeners =
+        openlife_tcp::Listeners::bind(openlife_tcp::addresses(Ipv4Addr::LOCALHOST.into(), [0; 7]))
+            .await
+            .unwrap();
+    let addresses = listeners.local_addresses().unwrap();
+    tokio::try_join!(
+        listeners.accept(LIMIT),
+        openlife_tcp::connect(addresses, LIMIT)
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn startup_audio_does_not_block_handshake() {
+    timeout(LIMIT, async {
+        let (md, hu) = tokio::io::duplex(8);
+        startup_audio(Multiplexed(md), Multiplexed(hu)).await;
+        let (md, hu) = tcp_pair().await;
+        startup_audio(md, hu).await;
+    })
+    .await
+    .unwrap();
+}
+
+async fn startup_audio(md: impl Transport, hu: impl Transport) {
+    let (mut phone, _pressed) = Phone::new();
+    let outlet = Arc::new(Outlet::new());
+    Arc::get_mut(&mut phone).unwrap().startup = Some(outlet.sink());
+    let ports = phone.ports(outlet);
+    let machine = Machine::default();
+    let (commands, rx) = mpsc::channel(1);
+    let mut commands = Some(commands);
+    let mut audio = vec![];
+    let mut ready = false;
+    let hu = openlife_hu::run(hu, Config::default(), rx, |event| {
+        match event {
+            Event::Ready { .. } => ready = true,
+            Event::Audio(msg) => audio.push(msg.service_type),
+            Event::Video { .. } => panic!("unexpected video"),
+        }
+        if ready && audio.len() == 10 {
+            commands.take();
+        }
+    });
+    let (a, b) = tokio::join!(run_transport(md, &machine, None, &ports), hu);
+    a.unwrap();
+    b.unwrap();
+    assert!(ready);
+    assert_eq!(&audio[..3], &[MEDIA_INIT, MEDIA_STOP, MEDIA_INIT]);
+    assert_eq!(&audio[3..], &[MEDIA_DATA; 7]);
 }

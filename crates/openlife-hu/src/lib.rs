@@ -79,18 +79,42 @@ pub async fn run<T: Transport>(
 ) -> Result<()> {
     check_video(config.video)?;
     let (mut rx, tx) = transport.split();
-    // Drain the MD handshake burst even while a HU write fills a shared stream.
+    // Both futures run on this task. Audio must keep flowing even when a
+    // control write is waiting for the phone to read a shared stream.
+    let emit = std::sync::Mutex::new(emit);
+    let deliver = |event| emit.lock().unwrap()(event);
     let (frames, incoming) = mpsc::channel(8);
     let reader = async move {
         while let Some(frame) = rx.recv().await.transpose() {
-            let failed = frame.is_err();
-            frames.send(frame).await.expect("session owns the receiver");
+            let message = frame.and_then(|chunk| {
+                frame::validate_inner(chunk.channel, &chunk.body)?;
+                frame::decode(chunk.channel, &chunk.body).ok_or_else(|| {
+                    std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid MD frame")
+                })
+            });
+            if let Ok(
+                msg @ Message {
+                    service_type:
+                        MEDIA_INIT | MEDIA_DATA | MEDIA_STOP | MEDIA_PAUSE | MEDIA_RESUME_PLAY
+                        | NAVI_TTS_INIT | NAVI_TTS_DATA | NAVI_TTS_END | VR_INIT | VR_DATA | VR_STOP,
+                    ..
+                },
+            ) = message
+            {
+                deliver(Event::Audio(msg));
+                continue;
+            }
+            let failed = message.is_err();
+            frames
+                .send(message)
+                .await
+                .expect("session owns the receiver");
             if failed {
                 return;
             }
         }
     };
-    let session = session(tx, incoming, config, commands, emit);
+    let session = session(tx, incoming, config, commands, deliver);
     tokio::pin!(session);
     tokio::select! {
         result = &mut session => result,
@@ -100,7 +124,7 @@ pub async fn run<T: Transport>(
 
 async fn session(
     tx: impl Sender,
-    mut incoming: mpsc::Receiver<std::io::Result<Chunk>>,
+    mut incoming: mpsc::Receiver<std::io::Result<Message>>,
     config: Config<'_>,
     mut commands: mpsc::Receiver<Command>,
     mut emit: impl FnMut(Event),
@@ -118,7 +142,7 @@ async fn session(
     let mut heartbeat = time::interval(Duration::from_secs(1));
     heartbeat.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
     loop {
-        let chunk = loop {
+        let message = loop {
             tokio::select! {
                 _ = time::sleep_until(deadline), if !matches!(phase, Phase::Paused) => anyhow::bail!("HU session timed out during {}", phase.name()),
                 chunk = incoming.recv() => break chunk.transpose().context("receive MD frame")?,
@@ -139,12 +163,10 @@ async fn session(
                 }
             }
         };
-        let Some(chunk) = chunk else {
+        let Some(msg) = message else {
             ensure!(phase.ready(), "MD disconnected during handshake");
             return Ok(());
         };
-        frame::validate_inner(chunk.channel, &chunk.body)?;
-        let msg = frame::decode(chunk.channel, &chunk.body).context("invalid MD frame")?;
         let body = &msg.body;
         match msg.service_type {
             MATCH_STATUS => {
@@ -243,10 +265,6 @@ async fn session(
                         data: msg.body,
                     });
                 }
-            }
-            MEDIA_INIT | MEDIA_DATA | MEDIA_STOP | MEDIA_PAUSE | MEDIA_RESUME_PLAY
-            | NAVI_TTS_INIT | NAVI_TTS_DATA | NAVI_TTS_END | VR_INIT | VR_DATA | VR_STOP => {
-                emit(Event::Audio(msg))
             }
             _ => {}
         }
