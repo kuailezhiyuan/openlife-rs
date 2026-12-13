@@ -93,6 +93,15 @@ async fn connect<F: std::future::Future<Output = ()>>(
 }
 
 impl Panel {
+    async fn expect_music_start(&mut self, rate: u32) {
+        let format = proto::media_init(rate, 2);
+        assert_eq!(self.car.expect(MEDIA_INIT).await.body, format);
+        self.car.expect(MEDIA_STOP).await;
+        assert_eq!(self.car.expect(MEDIA_INIT).await.body, format);
+        self.car.expect(MODULE_STATUS).await;
+        self.car.expect(MODULE_STATUS).await;
+    }
+
     async fn report_channel(&mut self, channel: &str) {
         self.car.send(HU_STATISTIC_INFO, &statistics(channel)).await;
         assert_eq!(self.car.expect_statistics_reply().await.body, [8, 1]);
@@ -123,6 +132,46 @@ impl Panel {
             reported.as_ref().map(|art| art.bytes.as_slice()),
             (!cover.is_empty()).then_some(cover)
         );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn media_backlog_preserves_stop_and_the_next_format_in_order() {
+    let host = Watched::default();
+    let ports = media_ports(&host);
+    for (packets, next_rate) in [(7, 48_000), (32, 44_100)] {
+        connect(&ports, |mut panel| async move {
+            panel.car.introduce(OTHER).await;
+            // Format plus seven packets (14,336 i16 samples) fills the normal backlog.
+            panel.sink.media(Media::Format {
+                rate: 48_000,
+                channels: 2,
+            });
+            for n in 0..packets {
+                panel.sink.media(Media::Pcm {
+                    timestamp_ms: n,
+                    data: vec![n as u8; 4096],
+                });
+            }
+            panel.sink.media(Media::Ended);
+            panel.sink.media(Media::Format {
+                rate: next_rate,
+                channels: 2,
+            });
+
+            panel.expect_music_start(48_000).await;
+            for n in 0..7 {
+                assert_eq!(panel.car.expect(MEDIA_DATA).await.body, vec![n; 4096]);
+            }
+            panel.car.expect(MEDIA_STOP).await;
+            panel.expect_music_start(next_rate).await;
+            panel.sink.media(Media::Pcm {
+                timestamp_ms: 0,
+                data: vec![9; 4],
+            });
+            assert_eq!(panel.car.expect(MEDIA_DATA).await.body, [9; 4]);
+        })
+        .await;
     }
 }
 
