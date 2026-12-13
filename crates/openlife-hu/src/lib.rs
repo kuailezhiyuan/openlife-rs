@@ -63,7 +63,7 @@ pub enum Event {
         data: Vec<u8>,
     },
     /// Native MEDIA, TTS and VR messages including format and playback controls.
-    /// Audio can arrive after MD_INFO and before Ready.
+    /// Independent audio lanes can deliver frames before the handshake.
     Audio(Message),
 }
 
@@ -245,9 +245,7 @@ async fn session(
                 }
             }
             MEDIA_INIT | MEDIA_DATA | MEDIA_STOP | MEDIA_PAUSE | MEDIA_RESUME_PLAY
-            | NAVI_TTS_INIT | NAVI_TTS_DATA | NAVI_TTS_END | VR_INIT | VR_DATA | VR_STOP
-                if !matches!(phase, Phase::Version | Phase::Identity) =>
-            {
+            | NAVI_TTS_INIT | NAVI_TTS_DATA | NAVI_TTS_END | VR_INIT | VR_DATA | VR_STOP => {
                 emit(Event::Audio(msg))
             }
             _ => {}

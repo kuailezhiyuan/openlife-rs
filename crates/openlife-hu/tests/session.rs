@@ -267,7 +267,7 @@ async fn timeout_waiting_for_handshake_or_video() {
 #[tokio::test(start_paused = true)]
 async fn preserves_audio_before_ready() {
     let mut peer = Peer::start().await;
-    peer.challenge().await;
+    // Independent TCP audio can overtake even MATCH_STATUS.
     for (service, body) in [
         (MEDIA_INIT, proto::media_init(44100, 2)),
         (MEDIA_DATA, vec![1, 2, 3, 4]),
