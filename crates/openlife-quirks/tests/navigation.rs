@@ -497,3 +497,46 @@ fn custom_config_can_skip_the_idle_edge_and_change_the_deadline() {
     p.deadline(Some(24));
     p.step(24, Tick, [show(80)]);
 }
+
+#[test]
+fn a_rejected_end_hide_cannot_leak_into_a_new_route() {
+    for delayed in [false, true] {
+        let mut p = Driver::waiting();
+        p.step(1, start(2), [show(800)]);
+        p.step(2, applied(2, true), []);
+        p.step(3, RouteEnded(A), [SetModule(Idle)]);
+        p.hide(4, applied(2, true));
+        p.step(5, Subscription(snapshot(3, false)), []);
+        if delayed {
+            p.step(6, RouteStarted(B), []);
+            p.step(7, Event::Result(NotSubscribed), [SetModule(Running)]);
+        } else {
+            p.step(6, Event::Result(NotSubscribed), []);
+            p.step(7, RouteStarted(B), [SetModule(Running)]);
+        }
+        p.step(8, applied(3, false), []);
+        p.step(9, start(4), []);
+        p.step(10, TurnChanged(B, turn(UPDATE, 90)), [show(90)]);
+    }
+}
+
+#[test]
+fn resubscription_without_a_replacement_turn_still_clears_the_hud() {
+    let mut p = Driver::waiting();
+    p.step(1, RouteEnded(A), [SetModule(Idle)]);
+    p.step(2, Subscription(snapshot(2, false)), []);
+    p.step(3, applied(2, false), []);
+    p.step(
+        4,
+        start(3),
+        [SendTurn(NextTurn {
+            action: HIDE,
+            next_turn: 0x18,
+            road_name: String::new(),
+            total_distance: 0,
+            remaining_distance: 0,
+            detail: TurnDetail::TimeSeconds(0),
+        })],
+    );
+    p.step(5, applied(3, true), []);
+}

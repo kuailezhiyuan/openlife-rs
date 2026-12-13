@@ -53,7 +53,15 @@ impl Event {
 enum Pending {
     Module(NavigationStatus, Option<RouteId>),
     Turn { route: RouteId, show: bool },
-    Hide,
+    Hide(Clear, Option<RouteId>),
+}
+
+// A new maneuver supersedes an ordinary HIDE. A phone replacement
+// requires a separate clear even if the new phone is already navigating.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Clear {
+    Maneuver,
+    Source,
 }
 
 #[derive(Default)]
@@ -61,22 +69,24 @@ struct Hud {
     latest_turn: Option<NextTurn>,
     needs_show: bool,
     dirty: bool,
-    hide_pending: bool,
+    hide_pending: Option<Clear>,
     visible: bool,
 }
 
 impl Hud {
     fn hide(&mut self) {
-        self.hide_pending |= self.latest_turn.take().is_some() || self.visible;
+        if self.latest_turn.take().is_some() || self.visible {
+            self.hide_pending.get_or_insert(Clear::Maneuver);
+        }
         self.dirty = false;
-        self.needs_show = true;
+        self.needs_show = false;
     }
 }
 
 /// Per-connection state. The current route and the last route announced to
 /// the HU can differ until the corresponding module command is accepted.
 pub struct NavigationPolicy {
-    config: NavigationConfig,
+    config: Option<NavigationConfig>,
     route: Option<RouteId>,
     announced: Option<RouteId>,
     module: NavigationStatus,
@@ -90,6 +100,10 @@ pub struct NavigationPolicy {
 
 impl NavigationPolicy {
     pub fn new(config: NavigationConfig) -> Self {
+        Self::for_profile(Some(config))
+    }
+
+    pub(crate) fn for_profile(config: Option<NavigationConfig>) -> Self {
         Self {
             config,
             route: None,
@@ -101,6 +115,23 @@ impl NavigationPolicy {
             pending: None,
             issued_sequence: 0,
             ready: true,
+        }
+    }
+
+    /// A late channel match changes future decisions without replaying the
+    /// handshake or losing the connection's current subscription.
+    pub(crate) fn configure(&mut self, config: Option<NavigationConfig>) {
+        if self.config != config {
+            self.config = config;
+            self.deadline = None;
+            if config.is_none() {
+                self.hud.needs_show = self.hud.dirty
+                    && self
+                        .hud
+                        .latest_turn
+                        .as_ref()
+                        .is_some_and(|t| t.action == SHOW);
+            }
         }
     }
 
@@ -123,9 +154,9 @@ impl NavigationPolicy {
                 // A replacement phone can start its route before the old
                 // module's Idle receipt. Its first SHOW must follow the clear.
                 self.hud = Hud {
-                    hide_pending: self.hud.hide_pending,
+                    hide_pending: self.hud.hide_pending.filter(|c| *c == Clear::Source),
                     visible: self.hud.visible,
-                    needs_show: true,
+                    needs_show: self.config.is_some(),
                     ..Hud::default()
                 };
             }
@@ -133,21 +164,30 @@ impl NavigationPolicy {
                 if turn.action == HIDE {
                     self.hud.hide();
                 } else {
-                    self.hud.needs_show |= turn.action == SHOW;
+                    if self.hud.hide_pending == Some(Clear::Maneuver) {
+                        self.hud.hide_pending = None;
+                    }
+                    self.hud.needs_show |= turn.action == SHOW
+                        || (self.config.is_some() && self.hud.latest_turn.is_none());
                     self.hud.latest_turn = Some(turn);
                     self.hud.dirty = true;
                 }
             }
             Event::TurnHidden(id) if self.route == Some(id) => self.hud.hide(),
             Event::RouteEnded(id) if self.route == Some(id) => self.end_route(),
-            Event::SourceChanged => self.end_route(),
-            Event::Disconnected => *self = Self::new(self.config),
+            Event::SourceChanged => {
+                self.end_route();
+                if self.hud.hide_pending.is_some() {
+                    self.hud.hide_pending = Some(Clear::Source);
+                }
+            }
+            Event::Disconnected => *self = Self::for_profile(self.config),
             Event::ModuleChanged(status) => {
                 self.module = status;
                 if status == Idle {
                     self.announced = None;
                     self.deadline = None;
-                    self.hud.needs_show = true;
+                    self.hud.needs_show |= self.config.is_some();
                 }
             }
             Event::Subscription(s) => self.observe(s),
@@ -185,7 +225,7 @@ impl NavigationPolicy {
         if s.sequence > self.subscription.sequence {
             self.subscription = s;
             self.deadline = None;
-            if s.active {
+            if s.active && self.config.is_some() {
                 self.hud.needs_show = true;
             }
         }
@@ -199,7 +239,12 @@ impl NavigationPolicy {
                 self.hud.needs_show |= show;
                 self.hud.dirty = true;
             }
-            Pending::Hide => self.hud.hide_pending = true,
+            Pending::Hide(clear, route)
+                if clear == Clear::Source
+                    || (route == self.route && self.hud.latest_turn.is_none()) =>
+            {
+                self.hud.hide_pending.get_or_insert(clear);
+            }
             _ => {} // Recompute module intent from the current route.
         }
     }
@@ -226,7 +271,9 @@ impl NavigationPolicy {
         match pending {
             Pending::Turn { route, show } => {
                 self.hud.visible = true;
-                self.hud.hide_pending |= self.route.is_none();
+                if self.route.is_none() {
+                    self.hud.hide_pending.get_or_insert(Clear::Maneuver);
+                }
                 // This SHOW already covers any START observed at submission.
                 // Keep a replay requested by a newer START or changed snapshot.
                 if show
@@ -237,20 +284,21 @@ impl NavigationPolicy {
                     self.hud.needs_show = false;
                 }
             }
-            Pending::Hide => {
+            Pending::Hide(..) => {
                 self.hud.visible = false;
-                self.hud.hide_pending = false;
+                self.hud.hide_pending = None;
             }
             Pending::Module(status, route) => {
                 self.module = status;
                 self.announced = if status == Running { route } else { None };
+                let Some(config) = self.config else { return };
                 if status == Running
                     && self.route == route
                     && commit.subscription.active
                     && self.subscription.sequence == commit.subscription.sequence
                 {
                     self.deadline = Some(now.saturating_add(Duration::from_millis(
-                        self.config.stale_subscription_timeout_ms,
+                        config.stale_subscription_timeout_ms,
                     )));
                 }
             }
@@ -263,7 +311,7 @@ impl NavigationPolicy {
         }
         if self.route != self.announced {
             let status = if self.route.is_none()
-                || (self.module == Running && self.config.retrigger_on_new_route)
+                || (self.module == Running && self.config.is_some_and(|c| c.retrigger_on_new_route))
             {
                 Idle
             } else {
@@ -273,11 +321,17 @@ impl NavigationPolicy {
             return Some(Action::SetModule(status));
         }
         if !self.subscription.active {
+            if self.config.is_none() {
+                // Direct mode never replays on START. Keep only the snapshot
+                // in case statistics identify a replaying profile later.
+                self.hud.dirty = false;
+                self.hud.needs_show = false;
+                self.hud.hide_pending = None;
+            }
             return None;
         }
-        if self.hud.hide_pending {
-            self.hud.hide_pending = false;
-            self.pending = Some(Pending::Hide);
+        if let Some(clear) = self.hud.hide_pending.take() {
+            self.pending = Some(Pending::Hide(clear, self.route));
             return Some(Action::SendTurn(NextTurn {
                 action: HIDE,
                 next_turn: 0x18,
@@ -287,11 +341,11 @@ impl NavigationPolicy {
                 detail: TurnDetail::TimeSeconds(0),
             }));
         }
-        if self.deadline.is_some() || !(self.hud.dirty || self.hud.needs_show) {
+        let show = self.hud.needs_show;
+        if self.deadline.is_some() || !(self.hud.dirty || show) {
             return None;
         }
         let mut turn = self.hud.latest_turn.clone()?;
-        let show = self.hud.needs_show;
         if show {
             turn.action = SHOW;
         }

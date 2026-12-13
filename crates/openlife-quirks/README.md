@@ -25,7 +25,41 @@ let policy = matcher.matched(Some("20772104"))
 
 Only `honda-20772104` enables navigation retriggering and a 1,500 ms wait
 for a fresh START while the old subscription remains active. For Mazda and
-unmatched channels, keep using the host's normal navigation path.
+unmatched channels the driver forwards ordinary route and turn commands
+without retriggering, delaying, or synthesizing a SHOW for a standalone UPDATE.
+
+## Tokio driver
+
+Enable `Subscriptions.navigation` before the handshake. In each
+`Delegate::navigation(control)` callback, replace the previous handle and
+start a separate task using a snapshot of the matcher.
+
+```rust
+let (nav, driver) = NavigationDriver::new(control, matcher.clone());
+let task = tokio::spawn(driver.run());
+```
+
+- Forward `Delegate::event` to `nav.on_event(&event)` and `Delegate::channel_id`
+  to `nav.channel_id(channel)`. Handle send errors in the callback and observe
+  the task result outside the MD loop. Never wait for the task in a callback.
+- Use `matcher.set_manual(Some("honda-20772104"))` before creating the driver
+  to pin a profile. Otherwise the connection starts in direct mode and later
+  channel reports update the policy in place. Actions already sent are final.
+- Send host events with `nav.send(NavigationInput::RouteStarted(id))` and
+  `nav.send(NavigationInput::TurnChanged(id, turn))`. Use one navigation
+  producer instead of mixing the driver with the legacy outlet.
+- The mailbox is unbounded so synchronous callbacks never wait for space.
+  Feed navigation events only. MD queue pressure is handled by awaiting
+  one `execute` future while continuing to process events. The driver never
+  needs an extra queue-ready signal.
+- The timer starts when the driver processes the successful Running receipt.
+  It uses the same Tokio clock for events and deadlines. The receipt carries
+  a subscription sequence, so delayed consumption does not change which START
+  qualifies. Scheduling latency can extend the wire-to-wire interval.
+- MD disconnect or dropping all handle clones stops the driver. Commands
+  already accepted into the MD queue cannot be recalled.
+
+See [the duplex host](tests/navigation_session.rs) for complete callback wiring.
 
 ## Driving the state machine
 
