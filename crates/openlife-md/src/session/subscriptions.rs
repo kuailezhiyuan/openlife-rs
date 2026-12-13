@@ -1,13 +1,11 @@
 //! HU subscriptions to phone data. Vehicle data has the opposite direction
 //! and a separate command family.
-use super::{listed, Event, Result, Sender, Session};
+use super::{listed, Event, Result, Sender, Session, SessionEvent};
 use crate::{
     link::Subscriptions,
     service::*,
     subscription::{self, MEDIA, TURN_BY_TURN},
-    NextTurn,
 };
-use tokio::sync::broadcast;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Status {
@@ -37,7 +35,6 @@ impl Status {
 pub(super) struct State {
     navigation: Status,
     media: Status,
-    turn: Option<broadcast::Receiver<NextTurn>>,
 }
 
 impl State {
@@ -45,23 +42,11 @@ impl State {
         Self {
             navigation: Status::new(opts.navigation),
             media: Status::new(opts.media),
-            turn: None,
         }
     }
 
-    pub(super) async fn next_turn(&mut self) -> Result<NextTurn> {
-        let Some(rx) = &mut self.turn else {
-            return std::future::pending().await;
-        };
-        loop {
-            match rx.recv().await {
-                Ok(turn) => return Ok(turn),
-                Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                    tracing::warn!(skipped, "navigation receiver lagged")
-                }
-                Err(e) => return Err(e.into()),
-            }
-        }
+    pub(super) fn tbt_active(&self) -> bool {
+        self.navigation == Status::Active
     }
 
     pub(super) fn media_enabled(&self) -> bool {
@@ -81,7 +66,6 @@ impl<W: Sender> Session<'_, W> {
             crate::ServiceType(service),
             listed(&modules)
         );
-        let was_navigation = self.subscriptions.navigation;
         let mut answer = Vec::new();
         for module in modules {
             let status = match module {
@@ -97,22 +81,14 @@ impl<W: Sender> Session<'_, W> {
                 answer.push((module, supported));
             }
         }
-        if self.subscriptions.navigation != was_navigation {
-            self.subscriptions.turn = (self.subscriptions.navigation == Status::Active)
-                .then(|| self.ports.outlet.turn.subscribe());
-        }
         if self.subscriptions.navigation != Status::Unavailable
             && matches!(service, HU_DATA_SUBSCRIBE_START | HU_DATA_SUBSCRIBE_STOP)
             && entries.iter().any(|entry| entry.module == TURN_BY_TURN)
         {
-            let snapshot = self
-                .navigation
-                .update(self.subscriptions.navigation == Status::Active);
-            if self.navigation.enabled() {
-                self.ports
-                    .delegate
-                    .event(Event::NavigationSubscription(snapshot));
-            }
+            self.dispatch(SessionEvent::TbtSubscription(
+                self.subscriptions.tbt_active(),
+            ))
+            .await?;
         }
         self.ports
             .delegate

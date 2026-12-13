@@ -5,7 +5,6 @@ pub mod channels;
 pub mod link;
 pub mod machine;
 pub mod outlet;
-pub mod policy;
 pub mod report;
 
 #[cfg(all(target_os = "linux", feature = "functionfs"))]
@@ -16,15 +15,13 @@ pub mod session;
 
 #[cfg(all(target_os = "linux", feature = "functionfs"))]
 pub use functionfs::Md;
+pub use link::Subscriptions;
 pub use openlife_proto::*;
 pub use outlet::{VideoAdmission, VideoQueueSnapshot};
-pub use policy::{Override, Policy, PolicyPatch};
 pub use ports::Ports;
-pub use session::audio::{AudioCommand, AudioControl, AudioMode, AudioReceipt, VrStatus};
-pub use session::navigation::{
-    NavigationCommand, NavigationCommit, NavigationControl, NavigationModuleReceipt,
-    NavigationPermit, NavigationReceipt, NavigationResult, NavigationStatus,
-    NavigationSubscription,
+pub use session::audio::{AudioCommand, VrStatus};
+pub use session::behavior::{
+    HostCommand, HostNavigation, KeyframeReason, NavigationStatus, RouteId, SessionAction,
+    SessionBehavior, SessionEvent, SessionHandle, StandardBehavior, VideoEncoderState,
 };
-pub use session::tts::{TtsEvent, TtsMode};
-pub use session::video::{KeyframeHandling, KeyframeReason, VideoControl, VideoEvent, VideoState};
+pub use session::handshake::{HandshakeEvent, HandshakeStep};

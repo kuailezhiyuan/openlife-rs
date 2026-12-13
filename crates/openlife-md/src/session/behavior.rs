@@ -1,0 +1,193 @@
+//! Per-connection control. The session owns the behavior and executes its
+//! actions in order on the same writer that received the event.
+use super::audio::AudioCommand;
+use super::handshake::{HandshakeEvent, HandshakeStep};
+use crate::{link::Subscriptions, NextTurn, Track, TurnDetail};
+use std::time::{Duration, Instant};
+use tokio::sync::mpsc;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct RouteId(pub u64);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostNavigation {
+    RouteStarted(RouteId),
+    TurnChanged(RouteId, NextTurn),
+    TurnHidden(RouteId),
+    RouteEnded(RouteId),
+    SourceChanged,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NavigationStatus {
+    Idle,
+    Running,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VideoEncoderState {
+    Started,
+    Paused,
+    Reset,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyframeReason {
+    EncoderStart,
+    QueueDrop,
+    TransportBackpressure,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionEvent {
+    ChannelId(Option<String>),
+    /// The initial module list has been sent. Host navigation starts here.
+    Ready,
+    /// Each accepted turn-by-turn START or STOP, including repeats.
+    TbtSubscription(bool),
+    VideoEncoder(VideoEncoderState),
+    /// Initial screen state followed by updates from the outlet.
+    VideoStream(bool),
+    /// The local keyframe write completed. This is not a decoder ACK.
+    VideoIdrSent,
+    VideoKeyframeDemand(KeyframeReason),
+    /// The first Ch4 PCM frame is held until EmitTtsInit.
+    TtsStarting,
+    /// The local write of NAVI_TTS_END completed.
+    TtsEnded,
+    Host(HostNavigation),
+    Tick {
+        video_queue_empty: bool,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionAction {
+    /// Wait for the local Ch1 write before executing the next action.
+    SetNaviModule(NavigationStatus),
+    /// Sent only while turn-by-turn data is subscribed.
+    SendNextTurn(NextTurn),
+    RequestKeyframe,
+    EmitTtsInit,
+    ResendNowPlaying,
+}
+
+/// All callbacks run synchronously in the writer loop. Do not block or wait
+/// for a command. Use the supplied monotonic clock for absolute deadlines.
+/// The default event hook emits no actions. Forward unhandled events to a
+/// per-connection [StandardBehavior] to retain standard navigation, video
+/// and prompt handling. A behavior delaying Ch4 must eventually return
+/// [SessionAction::EmitTtsInit] or the prompt feed will remain paused.
+pub trait SessionBehavior: Send {
+    /// Choose the opening sequence before a channel ID is necessarily available.
+    /// Authentication challenges always use the session's advertised identity.
+    fn handshake(&mut self, event: HandshakeEvent<'_>) -> Vec<HandshakeStep> {
+        event.standard()
+    }
+
+    fn subscriptions(&self) -> Subscriptions {
+        Subscriptions::default()
+    }
+
+    /// Only the outgoing copy is mutable. The original is retained for replay.
+    fn filter_media(&mut self, _track: &mut Track, _art: &mut Option<Vec<u8>>) {}
+
+    fn on_event(&mut self, _now: Instant, _event: SessionEvent) -> Vec<SessionAction> {
+        Vec::new()
+    }
+
+    /// Return a new deadline or None after consuming a Tick.
+    fn next_deadline(&self) -> Option<Instant> {
+        None
+    }
+}
+
+#[derive(Default)]
+pub struct StandardBehavior {
+    stream_open: bool,
+    last_request: Option<Instant>,
+    tbt_active: bool,
+}
+
+impl SessionBehavior for StandardBehavior {
+    fn on_event(&mut self, now: Instant, event: SessionEvent) -> Vec<SessionAction> {
+        use HostNavigation::*;
+        use SessionAction::*;
+        match event {
+            SessionEvent::TtsStarting => return vec![EmitTtsInit],
+            SessionEvent::VideoStream(open) => self.stream_open = open,
+            SessionEvent::VideoKeyframeDemand(_) if self.stream_open => {
+                // Count attempts, including failed ones. Suppressed requests never retry.
+                if self
+                    .last_request
+                    .is_none_or(|last| now.duration_since(last) >= Duration::from_secs(2))
+                {
+                    self.last_request = Some(now);
+                    return vec![RequestKeyframe];
+                }
+            }
+            SessionEvent::TbtSubscription(active) => self.tbt_active = active,
+            SessionEvent::Host(command) => match command {
+                RouteStarted(_) => return vec![SetNaviModule(NavigationStatus::Running)],
+                RouteEnded(_) | SourceChanged => {
+                    return vec![SetNaviModule(NavigationStatus::Idle)]
+                }
+                TurnChanged(_, turn) if self.tbt_active => return vec![SendNextTurn(turn)],
+                TurnHidden(_) if self.tbt_active => {
+                    return vec![SendNextTurn(NextTurn {
+                        action: 3,
+                        next_turn: 0x18,
+                        road_name: String::new(),
+                        total_distance: 0,
+                        remaining_distance: 0,
+                        detail: TurnDetail::TimeSeconds(0),
+                    })]
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+        Vec::new()
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum HostCommand {
+    Navigation(HostNavigation),
+    /// The first audio command takes over voice for this connection. Do not
+    /// mix it with the outlet voice feed. Music and Ch4 remain independent.
+    Audio(AudioCommand),
+}
+
+/// One bounded FIFO per connection. Success means queued, not written.
+/// Commands wait for MD_INFO, and a navigation command at the head waits
+/// for the initial module list before it or any later command can run.
+#[derive(Debug, Clone)]
+pub struct SessionHandle(mpsc::Sender<HostCommand>);
+
+impl SessionHandle {
+    pub(super) fn channel() -> (Self, mpsc::Receiver<HostCommand>) {
+        let (tx, rx) = mpsc::channel(8);
+        (Self(tx), rx)
+    }
+
+    pub async fn send(
+        &self,
+        command: HostCommand,
+    ) -> Result<(), mpsc::error::SendError<HostCommand>> {
+        self.0.send(command).await
+    }
+
+    pub fn try_send(
+        &self,
+        command: HostCommand,
+    ) -> Result<(), mpsc::error::TrySendError<HostCommand>> {
+        self.0.try_send(command)
+    }
+
+    /// All outlet feeds owned by this session have been returned, including
+    /// on cancellation or EOF before the handshake. A new connection may start.
+    pub async fn closed(&self) {
+        self.0.closed().await;
+    }
+}

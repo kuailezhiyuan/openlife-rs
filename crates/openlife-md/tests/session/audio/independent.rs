@@ -1,7 +1,6 @@
 use super::*;
-use openlife_proto::transport::WriteCompletion;
 use std::io;
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
 
 // The pipe observes admission order. Each confirmed frame has a separate
 // gate representing its last byte reaching the local socket.
@@ -25,63 +24,79 @@ impl<T: Sender> Sender for Gated<T> {
     }
 
     async fn send_confirmed(&mut self, chunk: frame::Chunk) -> io::Result<()> {
-        self.start_confirmed(chunk).await?.await
-    }
-
-    async fn start_confirmed(&mut self, chunk: frame::Chunk) -> io::Result<WriteCompletion> {
         let (gate, done) = oneshot::channel();
         self.send(chunk).await?;
         self.1.try_send(gate).unwrap();
-        Ok(Box::pin(async move { done.await.unwrap() }))
+        done.await.unwrap()
     }
 }
 
+async fn gated_info(car: &mut Car, gates: &mut mpsc::Receiver<Gate>) -> Gate {
+    car.version(1).await;
+    car.request_info().await;
+    gates.recv().await.unwrap()
+}
+
+async fn confirm_info(car: &mut Car, gate: Gate) {
+    gate.send(Ok(())).unwrap();
+    assert!(car.expect(SCREEN_ON).await.body.is_empty());
+    car.expect_configuration(1).await;
+}
+
 #[tokio::test(start_paused = true)]
-async fn init_waits_for_md_info_and_stalled_vr_leaves_other_channels_live() {
-    let host = &Host {
+async fn hu_info_without_a_version_or_retained_handle_needs_no_confirmed_write() {
+    let mobile = super::super::handshake::Mobile::default();
+    let ports = ports(
+        quiet(),
+        &mobile,
+        home(),
+        Arc::new(Report::new()),
+        no_location(),
+    );
+    let machine = Machine::default();
+    let (device, pipe) = tokio::io::duplex(65536);
+    let (tx, gates) = mpsc::channel(1);
+    let peer = async {
+        let mut car = Car { pipe };
+        car.request_info().await;
+        assert!(gates.is_empty());
+        car.expect(SCREEN_ON).await;
+        car.expect(FEATURE_CONFIG_REQUEST).await;
+        assert_eq!(
+            car.expect(MODULE_STATUS).await.body,
+            proto::modules_at_rest()
+        );
+        assert!(ports.report.session_up());
+    };
+    let (result, ()) = tokio::join!(
+        run_transport(Gated(device, tx), &machine, None, &ports),
+        peer
+    );
+    result.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn init_from_connected_waits_for_md_info_and_capture_follows_playback_in_fifo_order() {
+    let host = Host {
         pre_submit: true,
         ..Host::default()
     };
     let (tx, mut gates) = mpsc::channel(1);
-    let sink = host.outlet.sink();
     host.connect_with(
         65536,
         |pipe| Gated(pipe, tx),
-        |mut car, audio, mic| async move {
-            let mut init = host.init.lock().unwrap().take().unwrap();
-            car.greet(1).await;
-            let info = gates.recv().await.unwrap();
-            car.expect_silence(Duration::from_millis(600)).await;
-            assert_eq!(init.try_recv().unwrap_err(), TryRecvError::Empty);
-            info.send(Ok(())).unwrap();
-
-            car.expect(VR_INIT).await;
+        |mut car, session, mic| async move {
+            car.expect_silence(Duration::from_millis(100)).await;
+            let info = gated_info(&mut car, &mut gates).await;
+            car.expect_silence(Duration::from_millis(50)).await;
+            confirm_info(&mut car, info).await;
+            assert_eq!(car.expect(VR_INIT).await.body, proto::media_init(16000, 1));
             let vr = gates.recv().await.unwrap();
-            let mut start = audio.try_submit(MicStart).unwrap();
-            car.start_the_encoder().await;
-            sink.navi(Navi::Pcm {
-                timestamp_ms: 0,
-                data: vec![1, 2],
-            });
-            car.expect(NAVI_TTS_INIT).await;
-            car.expect(NAVI_TTS_DATA).await;
-            let last = Instant::now();
-            car.expect(MODULE_STATUS).await;
-            assert_eq!(last.elapsed(), Duration::from_millis(500));
-            car.expect(NAVI_TTS_END).await;
-            assert_eq!(last.elapsed(), Duration::from_millis(700));
-            car.expect(VIDEO_HEARTBEAT).await;
-            assert_eq!(init.try_recv().unwrap_err(), TryRecvError::Empty);
-            assert_eq!(start.try_recv().unwrap_err(), TryRecvError::Empty);
+            session.try_send(Audio(MicStart)).unwrap();
+            car.expect_silence(Duration::from_millis(50)).await;
             vr.send(Ok(())).unwrap();
-            init.await.unwrap().unwrap();
-
             car.expect(MIC_RECOG_START).await;
-            let capture = gates.recv().await.unwrap();
-            mic_block(&mut car, &[1, 2]).await;
-            assert!(mic.heard.lock().unwrap().is_empty());
-            capture.send(Ok(())).unwrap();
-            start.await.unwrap().unwrap();
+            gates.recv().await.unwrap().send(Ok(())).unwrap();
             mic_block(&mut car, &[3, 4]).await;
             assert_eq!(mic.next_block().await, [3, 4]);
         },
@@ -91,32 +106,61 @@ async fn init_waits_for_md_info_and_stalled_vr_leaves_other_channels_live() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn snapshot_follows_the_queued_module_status_while_its_receipt_waits() {
+async fn both_vr_module_writes_finish_in_order_before_the_next_command() {
     let (tx, mut gates) = mpsc::channel(1);
     Host::default()
         .connect_with(
             65536,
             |pipe| Gated(pipe, tx),
-            |mut car, audio, _| async move {
-                car.greet(1).await;
-                gates.recv().await.unwrap().send(Ok(())).unwrap();
-                let mut running = audio.try_submit(SetVrModule(VrStatus::Running)).unwrap();
+            |mut car, session, _| async move {
+                let info = gated_info(&mut car, &mut gates).await;
+                confirm_info(&mut car, info).await;
+                session
+                    .try_send(Audio(SetVrModule(VrStatus::Running)))
+                    .unwrap();
+                session.try_send(Audio(VrStop)).unwrap();
                 let body = proto::module_status(proto::VR_MODULE, proto::VR_RUNNING);
                 assert_eq!(car.expect(VR_MODULE_STATUS).await.body, body);
                 let vr = gates.recv().await.unwrap();
                 car.expect_silence(Duration::from_millis(400)).await;
-                // Make the completion available at the snapshot deadline.
                 vr.send(Ok(())).unwrap();
-                tokio::time::advance(Duration::from_millis(100)).await;
                 assert_eq!(car.expect(MODULE_STATUS).await.body, body);
                 let cmd = gates.recv().await.unwrap();
+                car.expect_silence(Duration::from_millis(150)).await;
+                cmd.send(Ok(())).unwrap();
+                car.expect(VR_STOP).await;
+                gates.recv().await.unwrap().send(Ok(())).unwrap();
+            },
+        )
+        .await
+        .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn navigation_module_write_must_complete_before_a_queued_audio_command() {
+    let (tx, mut gates) = mpsc::channel(1);
+    Host::default()
+        .connect_with(
+            65536,
+            |pipe| Gated(pipe, tx),
+            |mut car, session, _| async move {
+                let info = gated_info(&mut car, &mut gates).await;
+                confirm_info(&mut car, info).await;
+                session
+                    .try_send(HostCommand::Navigation(HostNavigation::RouteStarted(
+                        RouteId(1),
+                    )))
+                    .unwrap();
+                session.try_send(Audio(MicStart)).unwrap();
                 assert_eq!(
                     car.expect(MODULE_STATUS).await.body,
-                    proto::module_statuses(&[(1, 0), (2, 0), (3, 0), (4, 1), (6, 0)])
+                    proto::module_status(proto::NAVI_MODULE, proto::NAVI_RUNNING)
                 );
-                assert_eq!(running.try_recv().unwrap_err(), TryRecvError::Empty);
-                cmd.send(Ok(())).unwrap();
-                running.await.unwrap().unwrap();
+                let module = gates.recv().await.unwrap();
+                car.expect_silence(Duration::from_millis(50)).await;
+                module.send(Ok(())).unwrap();
+                car.expect(MIC_RECOG_START).await;
+                gates.recv().await.unwrap().send(Ok(())).unwrap();
             },
         )
         .await
@@ -135,13 +179,14 @@ async fn failure_of_md_info_or_either_module_frame_retires_the_queue() {
             .connect_with(
                 65536,
                 |pipe| Gated(pipe, tx),
-                |mut car, audio, _| async move {
-                    car.greet(1).await;
-                    let running = audio.try_submit(SetVrModule(VrStatus::Running)).unwrap();
-                    let queued = audio.try_submit(VrStop).unwrap();
-                    let mut gate = gates.recv().await.unwrap();
+                |mut car, session, _| async move {
+                    let mut gate = gated_info(&mut car, &mut gates).await;
+                    session
+                        .try_send(Audio(SetVrModule(VrStatus::Running)))
+                        .unwrap();
+                    session.try_send(Audio(VrStop)).unwrap();
                     if failed != MD_INFO {
-                        gate.send(Ok(())).unwrap();
+                        confirm_info(&mut car, gate).await;
                         car.expect(VR_MODULE_STATUS).await;
                         gate = gates.recv().await.unwrap();
                         if failed == MODULE_STATUS {
@@ -152,15 +197,7 @@ async fn failure_of_md_info_or_either_module_frame_retires_the_queue() {
                     }
                     gate.send(Err(io::Error::new(ErrorKind::BrokenPipe, "socket failed")))
                         .unwrap();
-                    if failed == MD_INFO {
-                        assert!(running.await.is_err());
-                    } else {
-                        let error = running.await.unwrap().unwrap_err();
-                        assert_eq!(error.kind(), ErrorKind::BrokenPipe);
-                        assert!(error.to_string().contains(&format!("{failed:#010x}")));
-                    }
-                    assert!(queued.await.is_err());
-                    audio.closed().await;
+                    session.closed().await;
                     assert!(frame::read_chunk(&mut car.pipe).await.unwrap().is_none());
                 },
             )
@@ -169,9 +206,5 @@ async fn failure_of_md_info_or_either_module_frame_retires_the_queue() {
             result.unwrap_err().root_cause().to_string(),
             "socket failed"
         );
-        if failed == MD_INFO {
-            let init = host.init.lock().unwrap().take().unwrap();
-            assert!(init.await.is_err());
-        }
     }
 }

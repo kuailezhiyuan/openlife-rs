@@ -1,6 +1,5 @@
 use super::*;
 use crate::machine::{ScreenOverride, Size};
-use tokio::time::advance;
 
 fn challenge(value: &str) -> Vec<u8> {
     let mut body = Vec::new();
@@ -9,7 +8,7 @@ fn challenge(value: &str) -> Vec<u8> {
 }
 
 #[derive(Default)]
-struct Mobile {
+pub(super) struct Mobile {
     sessions: Mutex<Vec<bool>>,
 }
 
@@ -29,11 +28,8 @@ impl Delegate for Mobile {
             carlife_type: 1,
         }
     }
-    fn subscriptions(&self) -> crate::link::Subscriptions {
-        crate::link::Subscriptions {
-            navigation: true,
-            media: false,
-        }
+    fn behavior(&self) -> Box<dyn SessionBehavior> {
+        Box::new(navigation::Subscribed::default())
     }
     fn session(&self, up: bool) {
         self.sessions.lock().unwrap().push(up);
@@ -49,7 +45,45 @@ impl Delegate for Mobile {
 }
 
 #[tokio::test(start_paused = true)]
-async fn honda_opening_and_video_progress_before_the_module_deadline() {
+async fn each_version_is_matched_and_early_statistics_wait_for_hu_info() {
+    let watched = Watched::default();
+    let report = Arc::new(Report::new());
+    let ports = ports(quiet(), &watched, home(), report.clone(), no_location());
+    let machine = Machine::default();
+    let (device, pipe) = tokio::io::duplex(65536);
+    let peer = async {
+        let mut car = Car { pipe };
+        car.version(2).await;
+        car.send(HU_STATISTIC_INFO, &statistics("20062100")).await;
+        car.version(2).await;
+        car.expect_silence(Duration::from_millis(10)).await;
+        assert!(!report.session_up());
+        assert!(watched.sessions.lock().unwrap().is_empty());
+        assert!(report.json(serde_json::Value::Null)["channel_legal"].is_null());
+
+        let start = Instant::now();
+        let info = car.request_info().await;
+        let identity = watched.mobile_identity(&machine);
+        assert_eq!(identity.sdk, "29");
+        assert_eq!(info.body, identity.encode());
+        assert!(car.expect(SCREEN_ON).await.body.is_empty());
+        assert_eq!(car.expect(MD_AUTHEN_RESULT).await.body, [8, 1]);
+        car.expect_configuration(2).await;
+        assert_eq!(start.elapsed(), Duration::ZERO);
+        assert!(report.session_up());
+
+        car.version(3).await;
+        assert_eq!(report.json(serde_json::Value::Null)["protocol"]["major"], 3);
+        assert_eq!(car.request_info_with_statistics(3).await.body, [8, 1]);
+        assert_eq!(*watched.sessions.lock().unwrap(), [true]);
+    };
+    let (result, ()) = tokio::join!(run(device, &machine, None, &ports), peer);
+    result.unwrap();
+    assert_eq!(*watched.sessions.lock().unwrap(), [true, false]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn late_statistics_only_trigger_a_verdict_and_video_can_start_immediately() {
     let mobile = Mobile::default();
     let report = Arc::new(Report::new());
     let ports = ports(quiet(), &mobile, home(), report.clone(), no_location());
@@ -67,27 +101,20 @@ async fn honda_opening_and_video_progress_before_the_module_deadline() {
     let peer = async {
         let mut car = Car { pipe };
         let start = Instant::now();
-        // Honda frames 1–5. The HU waits for our complete greeting.
         let info = car.greet(2).await;
-        assert_eq!(start.elapsed(), Duration::ZERO);
         assert_eq!(info.body, b"\x0a\x07Android\x22\x09lycarplay\x6a\x09lycarplay\x72\x0bCatPlay P2L\xa2\x01\x0229\xa8\x01\x1d\xc2\x01\x032.0\xc8\x01\x01");
         assert!(report.session_up());
         assert_eq!(*mobile.sessions.lock().unwrap(), [true]);
 
-        // Frames 6–12, omitting vehicle identifiers. Use HeadSwap's empty
-        // feature request even though the captured box advertised multi-touch.
-        advance(Duration::from_millis(239)).await;
         car.send(HU_DATA_SUBSCRIBE, &[8, 1, 18, 2, 8, 0]).await;
-        car.send(HU_INFO, &[]).await;
         car.send(HU_STATISTIC_INFO, &statistics("20772104")).await;
         assert_eq!(
             car.expect(DATA_SUBSCRIBE_DONE).await.body,
             [8, 1, 18, 4, 8, 0, 16, 1]
         );
-        assert_eq!(car.expect_statistics_reply().await.body, [8, 1]);
+        assert_eq!(car.expect(MD_AUTHEN_RESULT).await.body, [8, 1]);
         assert!(report.json(serde_json::Value::Null)["accepted"].is_null());
 
-        advance(Duration::from_millis(172)).await;
         car.send(HU_VIDEO_ENCODER_INIT, &[8, 128, 8, 16, 128, 6, 24, 30])
             .await;
         assert_eq!(
@@ -95,24 +122,10 @@ async fn honda_opening_and_video_progress_before_the_module_deadline() {
             [8, 128, 10, 16, 208, 5, 24, 30]
         );
         car.expect(FOREGROUND).await;
-        advance(Duration::from_millis(88)).await;
-        car.send(HU_PROTOCOL_VERSION, &[8, 2, 16, 0]).await;
-        car.send(HU_PROTOCOL_VERSION, &[8, 3, 16, 0]).await;
-        car.send(HU_INFO, &[]).await;
-        car.ask(&[0]).await;
-        assert_eq!(start.elapsed(), Duration::from_millis(499));
-        let modules = car.expect(MODULE_STATUS).await;
-        assert_eq!(start.elapsed(), Duration::from_millis(500));
-        assert_eq!(
-            modules.body,
-            proto::module_statuses(&[(1, 0), (2, 0), (3, 0), (4, 0), (6, 0), (8, 0), (9, 0)])
-        );
-        assert_eq!(report.json(serde_json::Value::Null)["protocol"]["major"], 2);
         car.send(HU_DATA_SUBSCRIBE_STOP, &module_list(&[0])).await;
-        advance(Duration::from_millis(108)).await;
         car.start_the_encoder().await;
         assert_eq!(report.json(serde_json::Value::Null)["encoding"], true);
-        car.expect_silence(Duration::from_millis(501)).await;
+        assert_eq!(start.elapsed(), Duration::ZERO);
     };
     let (result, ()) = tokio::join!(run(device, &machine, None, &ports), peer);
     result.unwrap();
@@ -129,6 +142,7 @@ async fn authentication_uses_the_announced_identity_without_blocking_init_or_sta
     let peer = async {
         let mut car = Car { pipe };
         car.send(HU_PROTOCOL_VERSION, &[8, 2]).await;
+        assert_eq!(car.expect(MATCH_STATUS).await.body, [8, 1]);
         car.greet(2).await;
         // Synthetic challenge using the P2L identity. Honda sent no challenge.
         car.send(HU_AUTHEN_REQUEST, &challenge("2.0;abc;ignored"))
@@ -205,7 +219,7 @@ async fn only_v2_with_a_nonce_uses_md5_when_a_signer_is_installed() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn the_initial_snapshot_preserves_early_music_and_microphone_activity() {
+async fn hu_info_always_reports_four_idle_modules_even_with_active_music_and_voice() {
     let watched = Watched::default();
     let ports = ports(
         Arc::new(Outlet::new()),
@@ -219,7 +233,7 @@ async fn the_initial_snapshot_preserves_early_music_and_microphone_activity() {
     let (device, pipe) = tokio::io::duplex(65536);
     let peer = async move {
         let mut car = Car { pipe };
-        car.greet(1).await;
+        car.version(1).await;
         sink.media(Media::Format {
             rate: 44100,
             channels: 2,
@@ -240,10 +254,9 @@ async fn the_initial_snapshot_preserves_early_music_and_microphone_activity() {
         for id in [MIC_RECOG_START, VR_MODULE_STATUS, MODULE_STATUS, VR_INIT] {
             car.expect(id).await;
         }
-        assert_eq!(
-            car.expect(MODULE_STATUS).await.body,
-            proto::module_statuses(&[(1, 0), (2, 0), (3, 1), (4, 1), (6, 0)])
-        );
+        car.request_info().await;
+        car.expect(SCREEN_ON).await;
+        car.expect_configuration(1).await;
     };
     let (result, ()) = tokio::join!(run(device, &machine, None, &ports), peer);
     result.unwrap();
@@ -255,18 +268,21 @@ async fn partial_writes_do_not_commit_session_up_or_challenge_answered() {
     let report = Arc::new(Report::new());
     let ports = ports(quiet(), &watched, home(), report.clone(), no_location());
     let machine = Machine::default();
-    for fail_auth in [false, true] {
+    for failed in [MD_INFO, MODULE_STATUS, MD_AUTHEN_RESPONSE] {
         let (device, pipe) = tokio::io::duplex(frame::OUTER_HEAD);
         let peer = async move {
             let mut car = Car { pipe };
-            if fail_auth {
-                car.greet(2).await;
+            car.version(2).await;
+            car.send(HU_INFO, &[]).await;
+            car.expect(FOREGROUND).await;
+            if failed != MD_INFO {
+                car.expect(MD_INFO).await;
+                car.expect(SCREEN_ON).await;
+                car.expect(FEATURE_CONFIG_REQUEST).await;
+            }
+            if failed == MD_AUTHEN_RESPONSE {
+                car.expect(MODULE_STATUS).await;
                 car.send(HU_AUTHEN_REQUEST, &challenge("2.0;abc")).await;
-            } else {
-                car.send(HU_PROTOCOL_VERSION, &[8, 2, 16, 0]).await;
-                for id in [MATCH_STATUS, FOREGROUND, SCREEN_ON] {
-                    car.expect(id).await;
-                }
             }
             use tokio::io::AsyncReadExt;
             car.pipe
@@ -284,7 +300,7 @@ async fn partial_writes_do_not_commit_session_up_or_challenge_answered() {
                 .kind(),
             std::io::ErrorKind::BrokenPipe
         );
-        if fail_auth {
+        if failed == MD_AUTHEN_RESPONSE {
             assert_eq!(
                 report.json(serde_json::Value::Null)["challenge_answered"],
                 false

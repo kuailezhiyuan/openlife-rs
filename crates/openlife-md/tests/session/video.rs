@@ -1,13 +1,12 @@
 use super::*;
 use crate::{
-    KeyframeHandling,
     KeyframeReason::{EncoderStart, QueueDrop, TransportBackpressure},
-    VideoControl, VideoEvent,
-    VideoEvent::{KeyframeRequested, Paused, Reset, Started},
-    VideoState,
+    SessionEvent::{VideoEncoder, VideoIdrSent, VideoKeyframeDemand, VideoStream},
+    VideoEncoderState::{Paused, Reset, Started},
 };
 use futures_util::FutureExt;
 use std::io;
+use tokio::sync::mpsc;
 use tokio::time::{advance, timeout};
 
 #[derive(Default)]
@@ -33,36 +32,47 @@ fn setup(delegate: &dyn Delegate) -> (Ports<'_>, Arc<Presses>) {
     (ports, presses)
 }
 
-type Scheduler = (VideoControl, mpsc::UnboundedReceiver<VideoEvent>);
+struct Observe(mpsc::UnboundedSender<SessionEvent>);
 
-type DisconnectHook<'a> = Box<dyn Fn(&VideoControl) + Send + Sync + 'a>;
+impl SessionBehavior for Observe {
+    fn on_event(&mut self, _: std::time::Instant, event: SessionEvent) -> Vec<SessionAction> {
+        if matches!(
+            event,
+            VideoEncoder(_) | VideoStream(_) | VideoIdrSent | VideoKeyframeDemand(_)
+        ) {
+            self.0.send(event).unwrap();
+        }
+        Vec::new()
+    }
+}
+
+type DisconnectHook<'a> = Box<dyn Fn(&SessionHandle) + Send + Sync + 'a>;
 
 #[derive(Default)]
 struct Host<'a> {
-    scheduler: Mutex<Option<Scheduler>>,
+    events: Mutex<Option<mpsc::UnboundedReceiver<SessionEvent>>>,
+    handle: Mutex<Option<SessionHandle>>,
     on_disconnect: Option<DisconnectHook<'a>>,
 }
 
 impl Host<'_> {
-    fn take(&self) -> Scheduler {
-        self.scheduler
-            .lock()
-            .unwrap()
-            .take()
-            .expect("video queue acquired")
+    fn take(&self) -> (SessionHandle, mpsc::UnboundedReceiver<SessionEvent>) {
+        (
+            self.handle.lock().unwrap().take().unwrap(),
+            self.events.lock().unwrap().take().unwrap(),
+        )
     }
 }
 
 impl Delegate for Host<'_> {
-    fn video(&self, control: VideoControl) -> KeyframeHandling {
+    fn behavior(&self) -> Box<dyn SessionBehavior> {
         let (tx, rx) = mpsc::unbounded_channel();
-        assert!(self
-            .scheduler
-            .lock()
-            .unwrap()
-            .replace((control, rx))
-            .is_none());
-        KeyframeHandling::External(tx)
+        *self.events.lock().unwrap() = Some(rx);
+        Box::new(Observe(tx))
+    }
+
+    fn connected(&self, session: SessionHandle) {
+        *self.handle.lock().unwrap() = Some(session);
     }
 
     fn session(&self, up: bool) {
@@ -132,65 +142,62 @@ async fn builtin_skips_a_closed_stream_and_throttles_from_the_first_press() {
     .await;
 }
 
-async fn expect_start(events: &mut mpsc::UnboundedReceiver<VideoEvent>) {
-    assert_eq!(events.recv().await, Some(Started));
-    assert_eq!(events.recv().await, Some(KeyframeRequested(EncoderStart)));
+async fn expect_start(events: &mut mpsc::UnboundedReceiver<SessionEvent>) {
+    assert_eq!(events.recv().await, Some(VideoEncoder(Started)));
+    assert_eq!(events.recv().await, Some(VideoKeyframeDemand(EncoderStart)));
 }
 
-fn assert_closed(video: &VideoControl) {
-    assert!(video.closed().now_or_never().is_some());
-    assert_eq!(video.state(), VideoState::default());
-    assert_eq!(video.queue_snapshot(), None);
+fn assert_closed(session: &SessionHandle) {
+    assert!(session.closed().now_or_never().is_some());
+    assert!(matches!(
+        session.try_send(HostCommand::Navigation(HostNavigation::SourceChanged)),
+        Err(mpsc::error::TrySendError::Closed(_))
+    ));
 }
 
 #[tokio::test(start_paused = true)]
-async fn external_gets_every_start_and_tracks_pause_reset_and_stream_independently() {
+async fn behavior_observes_every_start_pause_reset_and_stream_change_independently() {
     let host = Host::default();
     let (ports, presses) = setup(&host);
     let sink = ports.outlet.sink();
-    let video = connect(&ports, Multiplexed, async |mut car| {
-        let (video, mut events) = host.take();
-        assert_eq!(video.state(), VideoState::default());
+    let handle = connect(&ports, Multiplexed, async |mut car| {
+        let (handle, mut events) = host.take();
+        assert_eq!(events.recv().await, Some(VideoStream(false)));
         car.handshake(asked()).await;
         car.start_the_encoder().await;
         expect_start(&mut events).await;
-        assert!(video.state().encoding);
-        assert!(!video.state().stream_open);
-
         sink.stream(true);
-        for (service, event) in [
+        assert_eq!(events.recv().await, Some(VideoStream(true)));
+        for (service, state) in [
             (HU_VIDEO_ENCODER_PAUSE, Paused),
             (HU_VIDEO_ENCODER_RESET, Reset),
         ] {
             car.start_the_encoder().await;
             expect_start(&mut events).await;
-            assert!(video.state().encoding);
-            assert!(video.state().stream_open);
             car.send(service, &[]).await;
-            assert_eq!(events.recv().await, Some(event));
-            assert!(!video.state().encoding);
-            assert!(video.state().stream_open);
+            assert_eq!(events.recv().await, Some(VideoEncoder(state)));
         }
         sink.stream(false);
-        assert_eq!(video.state(), VideoState::default());
+        assert_eq!(events.recv().await, Some(VideoStream(false)));
         drop(car);
-        video.closed().await;
+        handle.closed().await;
         assert_eq!(events.recv().await, None);
-        video
+        handle
     })
     .await;
-    assert_closed(&video);
+    assert_closed(&handle);
     assert!(presses.0.lock().unwrap().is_empty());
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_queue_drop_reaches_only_the_external_scheduler() {
+async fn a_queue_drop_reaches_the_behavior_without_an_implicit_keyframe_press() {
     let host = Host::default();
     let (ports, presses) = setup(&host);
     let sink = ports.outlet.sink();
     sink.stream(true);
     connect(&ports, Multiplexed, async |mut car| {
-        let (video, mut events) = host.take();
+        let (_, mut events) = host.take();
+        assert_eq!(events.recv().await, Some(VideoStream(true)));
         car.handshake(asked()).await;
         car.start_the_encoder().await;
         expect_start(&mut events).await;
@@ -199,12 +206,10 @@ async fn a_queue_drop_reaches_only_the_external_scheduler() {
         for n in 0..=8 {
             sink.video(vec![n], false);
         }
-        assert_eq!(video.queue_snapshot().unwrap().queued_frames, 8);
-        assert_eq!(events.recv().await, Some(KeyframeRequested(QueueDrop)));
+        assert_eq!(events.recv().await, Some(VideoKeyframeDemand(QueueDrop)));
         for n in 1..=8 {
             assert_eq!(car.expect(VIDEO_DATA).await.body, [n]);
         }
-        assert_eq!(video.queue_snapshot().unwrap().queued_frames, 0);
         assert!(events.is_empty());
     })
     .await;
@@ -247,6 +252,10 @@ impl Sender for VideoWriter {
         }
         self.inner.send(chunk).await
     }
+
+    async fn send_confirmed(&mut self, chunk: frame::Chunk) -> io::Result<()> {
+        self.send(chunk).await
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -256,43 +265,26 @@ async fn transport_backpressure_requests_a_keyframe_and_the_next_picture_passes(
     let sink = ports.outlet.sink();
     sink.stream(true);
     connect(&ports, Busy, async |mut car| {
-        let (_video, mut events) = host.take();
+        let (_, mut events) = host.take();
+        assert_eq!(events.recv().await, Some(VideoStream(true)));
         car.handshake(asked()).await;
         car.start_the_encoder().await;
         expect_start(&mut events).await;
-        sink.video(vec![1], false);
+        sink.video(vec![1], true);
         assert_eq!(
             events.recv().await,
-            Some(KeyframeRequested(TransportBackpressure))
+            Some(VideoKeyframeDemand(TransportBackpressure))
         );
-        sink.video(vec![2], true);
+        sink.video(vec![2], false);
         assert_eq!(car.expect(VIDEO_DATA).await.body, [2]);
+        assert!(events.is_empty());
+        sink.video(vec![3], true);
+        assert_eq!(car.expect(VIDEO_DATA).await.body, [3]);
+        assert_eq!(events.recv().await, Some(VideoIdrSent));
         assert!(events.is_empty());
     })
     .await;
     assert!(presses.0.lock().unwrap().is_empty());
-}
-
-#[tokio::test(start_paused = true)]
-async fn losing_the_external_receiver_uses_builtin_for_that_same_start() {
-    let host = Host::default();
-    let (ports, presses) = setup(&host);
-    ports.outlet.sink().stream(true);
-    connect(&ports, Multiplexed, async |mut car| {
-        let (video, mut events) = host.take();
-        car.handshake(asked()).await;
-        car.start_the_encoder().await;
-        expect_start(&mut events).await;
-        assert!(presses.0.lock().unwrap().is_empty());
-
-        drop(events);
-        car.start_the_encoder().await;
-        assert_eq!(*presses.0.lock().unwrap(), [Command::KeyFrame]);
-        assert!(video.state().encoding);
-        car.start_the_encoder().await;
-        assert_eq!(*presses.0.lock().unwrap(), [Command::KeyFrame]);
-    })
-    .await;
 }
 
 #[tokio::test(start_paused = true)]
@@ -303,7 +295,6 @@ async fn disconnect_before_the_handshake_wakes_closed_and_isolates_the_next_queu
     let old = connect(&ports, Multiplexed, async |car| {
         let (video, _events) = host.take();
         assert!(video.closed().now_or_never().is_none());
-        assert_eq!(video.queue_snapshot().unwrap().queued_frames, 0);
         drop(car);
         video.closed().await;
         video
@@ -313,16 +304,16 @@ async fn disconnect_before_the_handshake_wakes_closed_and_isolates_the_next_queu
 
     let current = connect(&ports, Multiplexed, async |mut car| {
         let (video, mut events) = host.take();
-        assert_eq!(video.queue_snapshot().unwrap().queued_frames, 0);
+        assert_eq!(events.recv().await, Some(VideoStream(false)));
         car.handshake(asked()).await;
         sink.stream(true);
+        assert_eq!(events.recv().await, Some(VideoStream(true)));
         car.start_the_encoder().await;
         expect_start(&mut events).await;
         sink.video(vec![3], true);
-        assert_eq!(video.queue_snapshot().unwrap().queued_frames, 1);
-        assert!(video.state().encoding && video.state().stream_open);
         assert_closed(&old);
         assert_eq!(car.expect(VIDEO_DATA).await.body, [3]);
+        assert_eq!(events.recv().await, Some(VideoIdrSent));
         video
     })
     .await;
@@ -350,7 +341,7 @@ async fn cancelling_before_the_handshake_closes_clones_and_releases_the_queue() 
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_session_without_the_video_queue_never_offers_a_control() {
+async fn a_session_without_the_video_queue_keeps_heartbeats_but_skips_demands() {
     let host = Host::default();
     let (mut ports, presses) = setup(&host);
     ports.outlet = quiet();
@@ -361,7 +352,11 @@ async fn a_session_without_the_video_queue_never_offers_a_control() {
         car.expect(VIDEO_HEARTBEAT).await;
     })
     .await;
-    assert!(host.scheduler.lock().unwrap().is_none());
+    let (handle, mut events) = host.take();
+    assert_closed(&handle);
+    assert_eq!(events.recv().await, Some(VideoStream(true)));
+    assert_eq!(events.recv().await, Some(VideoEncoder(Started)));
+    assert_eq!(events.recv().await, None);
     assert!(presses.0.lock().unwrap().is_empty());
 }
 
@@ -417,6 +412,7 @@ async fn immediate_reconnect_owns_every_feed_before_old_drop_returns() {
         .await;
     }
     let (control, mut events) = next.take();
+    assert_eq!(events.recv().await, Some(VideoStream(false)));
     assert!(outlet.take_video().is_none());
     assert!(outlet.take_media().is_none());
     assert!(outlet.take_navi().is_none());
@@ -432,6 +428,7 @@ async fn immediate_reconnect_owns_every_feed_before_old_drop_returns() {
             crate::VideoAdmission::Queued
         );
         assert_eq!(car.expect(VIDEO_DATA).await.body, [2]);
+        assert_eq!(events.recv().await, Some(VideoIdrSent));
     };
     let (result, ()) = timeout(Duration::from_secs(5), async {
         tokio::join!(reconnect.into_inner().unwrap(), peer)
@@ -442,17 +439,101 @@ async fn immediate_reconnect_owns_every_feed_before_old_drop_returns() {
     assert_closed(&control);
 }
 
-#[tokio::test]
-async fn closed_wakes_after_all_feeds_are_reusable_even_on_cancellation() {
-    let host = Host::default();
-    let (ports, _) = setup(&host);
-    let settings = Machine::default();
-    let (device, _peer) = tokio::io::duplex(65536);
-    let mut session = Box::pin(run(device, &settings, None, &ports));
-    assert!(futures_util::poll!(&mut session).is_pending());
-    let (control, _events) = host.take();
-    let assert_returned =
-        close::watch_feeds(ports.outlet.clone(), async move { control.closed().await });
-    drop(session);
-    assert_returned();
+struct DelayedIdr<T>(T, Option<tokio::sync::oneshot::Receiver<()>>);
+
+impl Transport for DelayedIdr<DuplexStream> {
+    type Rx = Multiplexed<tokio::io::ReadHalf<DuplexStream>>;
+    type Tx = DelayedIdr<Multiplexed<tokio::io::WriteHalf<DuplexStream>>>;
+
+    fn split(self) -> (Self::Rx, Self::Tx) {
+        let (rx, tx) = Multiplexed(self.0).split();
+        (rx, DelayedIdr(tx, self.1))
+    }
+}
+
+impl<T: Sender> Sender for DelayedIdr<T> {
+    async fn send(&mut self, chunk: frame::Chunk) -> io::Result<()> {
+        self.0.send(chunk).await
+    }
+
+    async fn send_confirmed(&mut self, chunk: frame::Chunk) -> io::Result<()> {
+        self.0.send_confirmed(chunk).await
+    }
+
+    async fn start_confirmed(
+        &mut self,
+        chunk: frame::Chunk,
+    ) -> io::Result<openlife_proto::transport::WriteCompletion> {
+        assert_eq!(chunk.channel, frame::VIDEO);
+        self.send(chunk).await?;
+        let gate = self.1.take().unwrap();
+        Ok(Box::pin(async move {
+            gate.await.unwrap();
+            Ok(())
+        }))
+    }
+}
+
+struct SampleQueue {
+    deadline: Option<std::time::Instant>,
+    events: mpsc::UnboundedSender<SessionEvent>,
+}
+
+impl SessionBehavior for SampleQueue {
+    fn on_event(&mut self, now: std::time::Instant, event: SessionEvent) -> Vec<SessionAction> {
+        match event {
+            VideoEncoder(Started) => self.deadline = Some(now + Duration::from_millis(100)),
+            SessionEvent::Tick { .. } => {
+                self.deadline = None;
+                self.events.send(event).unwrap();
+            }
+            VideoIdrSent => self.events.send(event).unwrap(),
+            _ => {}
+        }
+        Vec::new()
+    }
+
+    fn next_deadline(&self) -> Option<std::time::Instant> {
+        self.deadline
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn pending_idr_keeps_commands_live_and_tick_samples_pictures_waiting_behind_it() {
+    let (tx, mut events) = mpsc::unbounded_channel();
+    let watched = Watched {
+        behavior: Some(Box::new(move || {
+            Box::new(SampleQueue {
+                deadline: None,
+                events: tx.clone(),
+            })
+        })),
+        ..Default::default()
+    };
+    let (ports, _) = setup(&watched);
+    let sink = ports.outlet.sink();
+    let (release, blocked) = tokio::sync::oneshot::channel();
+    connect(
+        &ports,
+        |pipe| DelayedIdr(pipe, Some(blocked)),
+        async |mut car| {
+            car.handshake(asked()).await;
+            car.start_the_encoder().await;
+            sink.video(vec![1], true);
+            assert_eq!(car.expect(VIDEO_DATA).await.body, [1]);
+            sink.video(vec![2], false);
+            car.ask(&[0]).await;
+            assert_eq!(
+                events.recv().await,
+                Some(SessionEvent::Tick {
+                    video_queue_empty: false
+                })
+            );
+            assert!(events.is_empty());
+            release.send(()).unwrap();
+            assert_eq!(events.recv().await, Some(VideoIdrSent));
+            assert_eq!(car.expect(VIDEO_DATA).await.body, [2]);
+        },
+    )
+    .await;
 }

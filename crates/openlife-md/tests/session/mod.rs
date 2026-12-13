@@ -2,13 +2,18 @@ use super::*;
 mod audio;
 mod close;
 mod handshake;
+mod media;
 mod navigation;
-mod policy;
 mod protocol;
+mod tts;
 mod video;
 
 use crate::link::{Delegate, Input, Location};
 use crate::outlet::Outlet;
+use crate::{
+    HostCommand, HostNavigation, RouteId, SessionAction, SessionBehavior, SessionEvent,
+    SessionHandle, StandardBehavior,
+};
 use tokio::sync::Notify;
 
 /// Where the car's position goes, as a test reads it back: the blocks the
@@ -35,14 +40,23 @@ fn no_location() -> Arc<dyn Location> {
     Arc::new(WatchedLocation::default())
 }
 
+type BehaviorFactory = Box<dyn Fn() -> Box<dyn SessionBehavior> + Send + Sync>;
+
 /// What a session tells the host, for a test to read back.
 #[derive(Default)]
 struct Watched {
     events: Mutex<Vec<Event>>,
-    offers: crate::link::Subscriptions,
+    behavior: Option<BehaviorFactory>,
+    handle: Mutex<Option<SessionHandle>>,
     sessions: Mutex<Vec<bool>>,
     screens: Mutex<Vec<(u32, u32, u32)>>,
     channels: Mutex<Vec<Option<String>>>,
+}
+
+impl Watched {
+    fn handle(&self) -> SessionHandle {
+        self.handle.lock().unwrap().clone().expect("connected")
+    }
 }
 
 impl Delegate for Watched {
@@ -50,8 +64,15 @@ impl Delegate for Watched {
         self.events.lock().unwrap().push(event);
     }
 
-    fn subscriptions(&self) -> crate::link::Subscriptions {
-        self.offers
+    fn connected(&self, session: SessionHandle) {
+        *self.handle.lock().unwrap() = Some(session);
+    }
+
+    fn behavior(&self) -> Box<dyn SessionBehavior> {
+        match &self.behavior {
+            Some(factory) => factory(),
+            None => Box::<StandardBehavior>::default(),
+        }
     }
 
     fn session(&self, up: bool) {
@@ -281,22 +302,39 @@ impl Car {
         message
     }
 
-    async fn greet(&mut self, major: i32) -> frame::Message {
+    async fn version(&mut self, major: i32) {
         let mut version = Vec::new();
         proto::put_int(&mut version, 1, major);
         proto::put_int(&mut version, 2, 0);
         self.send(HU_PROTOCOL_VERSION, &version).await;
         assert_eq!(self.expect(MATCH_STATUS).await.body, [8, 1]);
+    }
+
+    // A gated writer can hold MD_INFO here until the peer confirms the write.
+    async fn request_info(&mut self) -> frame::Message {
+        self.send(HU_INFO, &[]).await;
         assert!(self.expect(FOREGROUND).await.body.is_empty());
-        assert!(self.expect(SCREEN_ON).await.body.is_empty());
         self.expect(MD_INFO).await
     }
 
-    async fn expect_statistics_reply(&mut self) -> frame::Message {
-        let verdict = self.expect(MD_AUTHEN_RESULT).await;
+    async fn expect_configuration(&mut self, major: i32) {
         assert!(self.expect(FEATURE_CONFIG_REQUEST).await.body.is_empty());
-        assert!(self.expect(CAR_DATA_SUBSCRIBE).await.body.is_empty());
-        verdict
+        if major > 2 {
+            assert!(self.expect(CAR_DATA_SUBSCRIBE).await.body.is_empty());
+        }
+        assert_eq!(
+            self.expect(MODULE_STATUS).await.body,
+            proto::modules_at_rest()
+        );
+    }
+
+    /// Complete the exchange without sending statistics.
+    async fn greet(&mut self, major: i32) -> frame::Message {
+        self.version(major).await;
+        let info = self.request_info().await;
+        assert!(self.expect(SCREEN_ON).await.body.is_empty());
+        self.expect_configuration(major).await;
+        info
     }
 
     async fn introduce(&mut self, channel: &str) -> frame::Message {
@@ -304,11 +342,16 @@ impl Car {
     }
 
     async fn introduce_as(&mut self, channel: &str, major: i32) -> frame::Message {
-        self.greet(major).await;
+        self.version(major).await;
         self.send(HU_STATISTIC_INFO, &statistics(channel)).await;
-        let verdict = self.expect_statistics_reply().await;
-        self.send(HU_INFO, &[]).await;
-        self.expect(MODULE_STATUS).await;
+        self.request_info_with_statistics(major).await
+    }
+
+    async fn request_info_with_statistics(&mut self, major: i32) -> frame::Message {
+        self.request_info().await;
+        assert!(self.expect(SCREEN_ON).await.body.is_empty());
+        let verdict = self.expect(MD_AUTHEN_RESULT).await;
+        self.expect_configuration(major).await;
         verdict
     }
 
@@ -2020,7 +2063,7 @@ fn the_cars_stamp_is_read_as_utc_plus_eight() {
 }
 
 #[tokio::test]
-async fn protocol_two_subscribes_to_vehicle_data_and_accepts_reports() {
+async fn protocol_two_skips_vehicle_subscription_but_accepts_unsolicited_reports() {
     let cfg = Machine::default();
     let (device, pipe) = tokio::io::duplex(64 * 1024);
     let status = Arc::new(Report::new());

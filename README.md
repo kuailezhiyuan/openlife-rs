@@ -35,24 +35,20 @@ The library does not launch ADB or configure port forwarding.
 
 ## Handshake and authentication
 
-All transports follow the [HeadSwap phone handshake](https://github.com/YegorkaPomidorka/headswap/blob/c531d54507fc512badfcce82034ef62d53f6cf6b/android/app/src/main/java/com/yegorkapomidorka/headswap/Handshake.kt#L95-L135).
-On the first valid `HU_PROTOCOL_VERSION`, the MD sends `MATCH_STATUS`,
-`FOREGROUND`, `SCREEN_ON` and `MD_INFO` in order, without waiting for
-`HU_INFO` or a channel ID. Repeated version messages do not restart the session.
-The MD sends `FOREGROUND` again after the first `VIDEO_ENCODER_INIT_DONE`.
-
-The host receives `Delegate::session(true)` once the transport accepts
-`MD_INFO`. The MD schedules the initial `MODULE_STATUS` for 500 ms later.
-To send navigation commands, retain the controller from `Delegate::navigation`
-and wait for `Event::NavigationReady`. The session emits this event once the
-transport accepts the module list.
+The default sequence follows [cp2cl f73ed161](https://github.com/0x5e/cp2cl/blob/f73ed1614e980ba93d44fc96ad24471cd12e0734/crates/carlife-md/src/carlife/session.rs#L868-L997).
+The MD replies to `HU_PROTOCOL_VERSION` with `MATCH_STATUS` only. On `HU_INFO`
+it sends `FOREGROUND`, `MD_INFO` and `SCREEN_ON`, then reports the channel
+verdict if the HU has already sent statistics. Otherwise the verdict follows
+the statistics when they arrive. The MD requests features and, for protocol
+major versions above 2, vehicle data. It sends the four idle module states
+before calling `Delegate::session(true)` and delivering `SessionEvent::Ready`.
 
 Override `Delegate::mobile_identity` to supply a `proto::MobileIdentity`
 once per connection. The MD uses the same identity for `MD_INFO` and authentication.
 
 - For `2.0;<nonce>` with a nonempty nonce, the MD returns the lowercase hex
   digest of `MD5("CARLIFE" + brand + model + sdk + nonce)` using UTF-8.
-  The SDK comes from string field 20 of `MD_INFO`. Only the second segment
+  The [v2 challenge format](https://github.com/YegorkaPomidorka/headswap/tree/c531d54507fc512badfcce82034ef62d53f6cf6b) uses the SDK from string field 20 of `MD_INFO`. Only the second segment
   of the challenge supplies the nonce. No key is required.
 - Other nonempty challenges use the caller's RSA `Signer`. If none is
   supplied, the MD leaves those challenges unanswered and continues the session.
@@ -66,86 +62,45 @@ The existing primary touch and key mapping still calls `Input::press`.
 `PackedTouch` carries up to ten explicit pointer IDs with an Android action.
 The decoder does not infer contacts or synthesize gestures.
 
-Override `Delegate::subscriptions` to opt into navigation (module 0) or
+Override `SessionBehavior::subscriptions` to opt into navigation (module 0) or
 media metadata (module 2). A capability query reports the enabled sources.
 START and STOP apply independently, including a START without a prior query.
 The session exposes requested frequencies to the host. It does not schedule
 updates from them. By default, navigation is disabled and media metadata
 keeps its original unsolicited behavior. Audio streams are independent.
 
-Use `Sink::next_turn(turn)` to publish one instruction while navigation is
-subscribed. It returns the instruction as an error if there is no subscriber.
-START does not replay old instructions. The application can publish its
-current route in response to `Event::Subscription`. The bounded queue logs
-any messages lost to a slow receiver.
+Use `HostCommand::Navigation` for route changes and turns. The session sends
+turns only while the HU has an active turn-by-turn subscription.
 Select `TurnDetail::TimeSeconds` or `TurnDetail::Icon` for field 6. On
 receive, `NextTurn::decode_time` and `NextTurn::decode_icon` select only
 the requested wire type, including when both occur in one message.
 
-On `HU_STATISTIC_INFO`, the MD checks the HU's channel ID and sends
-`MD_AUTHEN_RESULT`, an empty `FEATURE_CONFIG_REQUEST` and `CAR_DATA_SUBSCRIBE`,
-including on protocol 2. Vehicle reports flow from HU to MD on channel 1 or 7.
+Vehicle reports flow from HU to MD on channel 1 or 7.
 `VehicleData` covers speed, GPS, gyroscope, acceleration and oil data.
 Gear reporting remains unresolved.
 
-## Optional media profiles
+## Session control
 
-The MD engine works on its own. To opt in, keep an `openlife_quirks::Matcher`
-in the application and implement this method on the session delegate.
+Each connection gets a fresh `SessionBehavior` from `Delegate::behavior`.
+The default `StandardBehavior` starts navigation prompts immediately and
+limits keyframe requests to one attempt every two seconds while the screen
+stream is open. Custom behaviors can filter a copy of the current track and
+artwork, return ordered actions from `on_event`, and schedule a monotonic
+deadline with `next_deadline`. Forward unhandled events to a per-connection
+`StandardBehavior` to retain its default actions.
 
-```rust
-fn policy_override(&self, channel: Option<&str>) -> openlife_md::PolicyPatch {
-    self.matcher.resolve_patch(channel, self.host_patch)
-}
-```
-
-`Matcher::default()` registers two exact matches. These settings affect
-outgoing media metadata only.
-
-| Profile ID | Channel | Artwork budget | Title and artist |
-| --- | --- | --- | --- |
-| `honda-20772104` | `20772104` | Empty field | 255 UTF-8 bytes each |
-| `mazda-20622111` | `20622111` | 12,000 bytes | Unrestricted by profile |
-
-The Honda profile follows the P2L media behavior for the observed channel.
-The Mazda budget follows [HeadSwap ADR 0009](https://github.com/YegorkaPomidorka/headswap/blob/c531d54507fc512badfcce82034ef62d53f6cf6b/docs/adr/0009-usb-write-chunking-16k.md).
-The host supplies images within the budget. Profiles do not resize images
-or split packets.
-
-Use `Matcher::empty()` for a custom registry. Register profiles with
-`register`. Duplicate IDs, conflicting exact channels or prefixes, and
-empty prefixes are errors. A manual selection with `set_manual(Some(id))`
-applies before the channel arrives. Use `set_manual(None)` to resume automatic
-selection by exact channel, then longest prefix. An unmatched channel keeps
-the host patch.
-
-The MD session applies defaults, the selected profile, the host patch and
-the latest `Delegate::policy_updates` snapshot in that order. For text limits,
-omit a JSON field to inherit, use `null` to remove a lower limit, or use a
-byte count to set one. Zero sends an empty string. For artwork, both missing
-and `null` inherit, and zero disables images. The artwork cap is 30 KiB.
-Only outgoing text is shortened. The host report retains the original text.
-
-### 0.1.0 API migration
-
-`Policy` and `PolicyPatch` are now `#[non_exhaustive]`. External callers
-must replace struct literals with `new()` or `default()` and setters, and
-use `..` in destructuring patterns.
-
-```rust
-use openlife_md::{Override, PolicyPatch};
-
-let host_patch = PolicyPatch::new()
-    .with_max_artwork_bytes(16 * 1024)
-    .with_max_title_bytes(Override::Disabled);
-```
+Keep the `SessionHandle` passed to `Delegate::connected`. Navigation and
+audio commands share one bounded FIFO. Use `try_send` in callbacks and
+`send().await` outside the session loop. Success means the command was
+queued. The first audio command takes over voice control for the connection.
+The outlet continues to carry music, navigation prompts, video and metadata.
+After `closed().await`, the outlet feeds are available for reconnection.
 
 ## Workspace
 
 - `openlife-proto` defines framing, authentication, shared types and the
   `Transport`, `Receiver` and `Sender` interfaces.
 - `openlife-md` runs the mobile-device protocol and re-exports the shared API.
-- `openlife-quirks` supplies optional static profiles without enabling FunctionFS.
 - `openlife-usb` provides Linux FunctionFS and accessory transports.
 - `openlife-tcp` provides the listener and connector for either peer.
 - `openlife-hu` is reserved for the head-unit protocol engine.

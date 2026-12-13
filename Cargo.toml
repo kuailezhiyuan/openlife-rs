@@ -8,7 +8,6 @@ edition = "2021"
 license = "GPL-3.0-or-later"
 
 [workspace.dependencies]
-openlife-md = { path = "crates/openlife-md", default-features = false }
 openlife-proto = { path = "crates/openlife-proto" }
 anyhow = "1"
 base64 = "0.22"
@@ -18,7 +17,6 @@ libc = "0.2"
 md-5 = "0.10"
 rand = "0.8"
 rsa = "0.9"
-serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["io-util"] }
 tracing = "0.1"

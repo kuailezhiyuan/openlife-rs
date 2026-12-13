@@ -2,91 +2,86 @@ use super::*;
 use crate::{
     link::Subscriptions,
     subscription::{MEDIA, TURN_BY_TURN},
-    NavigationCommand::{SendTurn, SetModule},
-    NavigationCommit, NavigationControl, NavigationResult,
-    NavigationResult::{Applied, NotReady, NotSubscribed},
-    NavigationStatus::{Idle, Running},
-    NavigationSubscription, NextTurn, TurnDetail,
+    AudioCommand,
+    HostCommand::Navigation,
+    HostNavigation::*,
+    NextTurn,
+    SessionEvent::{Host as FromHost, Ready, TbtSubscription},
+    TurnDetail,
 };
 use futures_util::FutureExt;
 use tokio::sync::mpsc::error::TrySendError;
 
+const ROUTE: RouteId = RouteId(7);
+
 #[derive(Default)]
-struct Host {
-    outlet: Arc<Outlet>,
-    control: Mutex<Option<NavigationControl>>,
-    events: Mutex<Vec<Event>>,
+pub(super) struct Subscribed {
+    standard: StandardBehavior,
+    media: bool,
+    events: Arc<Mutex<Vec<SessionEvent>>>,
 }
 
-impl Delegate for Host {
-    fn navigation(&self, control: NavigationControl) {
-        if let Some(previous) = self.control.lock().unwrap().replace(control) {
-            assert!(previous.closed().now_or_never().is_some());
-        }
-    }
-
-    fn subscriptions(&self) -> Subscriptions {
-        Subscriptions {
-            navigation: true,
+impl Subscribed {
+    pub(super) fn with_media() -> Self {
+        Self {
+            media: true,
             ..Default::default()
         }
     }
+}
 
-    fn event(&self, event: Event) {
+impl SessionBehavior for Subscribed {
+    fn subscriptions(&self) -> Subscriptions {
+        Subscriptions {
+            navigation: true,
+            media: self.media,
+        }
+    }
+
+    fn on_event(&mut self, now: std::time::Instant, event: SessionEvent) -> Vec<SessionAction> {
         if matches!(
             event,
-            Event::NavigationReady | Event::NavigationSubscription(_)
+            Ready | TbtSubscription(_) | FromHost(RouteStarted(_) | RouteEnded(_))
         ) {
-            self.events.lock().unwrap().push(event);
+            self.events.lock().unwrap().push(event.clone());
         }
+        self.standard.on_event(now, event)
     }
+}
 
-    fn session(&self, up: bool) {
-        if !up {
-            let old = self.control.lock().unwrap().take().unwrap();
-            assert!(!old.subscription().active);
-            assert_eq!(
-                old.try_submit(SetModule(Idle)).unwrap_err(),
-                TrySendError::Closed(SetModule(Idle))
-            );
-        }
-    }
-    fn screen_named(&self, _: u32, _: u32, _: u32) {}
-    fn channel_id(&self, _: Option<&str>) {}
-    fn screen_chosen(&self) -> crate::machine::ScreenOverride {
-        Default::default()
-    }
-    fn channel_entry(&self, _: Option<&str>) -> ChannelEntry {
-        Default::default()
-    }
+#[derive(Default)]
+struct Host {
+    outlet: Arc<Outlet>,
+    events: Arc<Mutex<Vec<SessionEvent>>>,
 }
 
 impl Host {
     async fn connect<F: std::future::Future>(
         &self,
         capacity: usize,
-        drive: impl FnOnce(Car, NavigationControl) -> F,
+        drive: impl FnOnce(Car, SessionHandle) -> F,
     ) -> F::Output {
+        let events = self.events.clone();
+        let watched = Watched {
+            behavior: Some(Box::new(move || {
+                Box::new(Subscribed {
+                    events: events.clone(),
+                    ..Default::default()
+                })
+            })),
+            ..Default::default()
+        };
         let (device, pipe) = tokio::io::duplex(capacity);
         let ports = ports(
             self.outlet.clone(),
-            self,
+            &watched,
             home(),
             Arc::new(Report::new()),
             no_location(),
         );
         let settings = Machine::default();
-        let peer = async {
-            let control = self
-                .control
-                .lock()
-                .unwrap()
-                .clone()
-                .expect("session supplied a handle");
-            drive(Car { pipe }, control).await
-        };
+        let peer = async { drive(Car { pipe }, watched.handle()).await };
         tokio::time::timeout(Duration::from_secs(3), async {
-            // Poll the session first so the delegate has run before the car speaks.
             let (result, output) = tokio::join!(biased; run(device, &settings, None, &ports), peer);
             result.expect("clean disconnect");
             output
@@ -94,16 +89,6 @@ impl Host {
         .await
         .expect("navigation session made progress")
     }
-}
-
-fn snapshot(sequence: u64, active: bool) -> NavigationSubscription {
-    NavigationSubscription { sequence, active }
-}
-
-fn applied(sequence: u64, active: bool) -> NavigationResult {
-    Applied(NavigationCommit {
-        subscription: snapshot(sequence, active),
-    })
 }
 
 fn turn(remaining_distance: i32) -> NextTurn {
@@ -117,58 +102,58 @@ fn turn(remaining_distance: i32) -> NextTurn {
     }
 }
 
+fn change(distance: i32) -> HostCommand {
+    Navigation(TurnChanged(ROUTE, turn(distance)))
+}
+
 async fn start(car: &mut Car) {
     car.send(HU_DATA_SUBSCRIBE_START, &module_list(&[TURN_BY_TURN]))
         .await;
     car.ask(&[TURN_BY_TURN]).await;
 }
 
-#[tokio::test(start_paused = true)]
-async fn ready_waits_for_the_whole_initial_module_report() {
-    let host = &Host::default();
-    // Only the outer header fits. The session cannot finish writing the
-    // module report until the car starts reading it.
-    host.connect(frame::OUTER_HEAD, |mut car, nav| async move {
-        assert_eq!(
-            nav.execute(SetModule(Running))
-                .now_or_never()
-                .unwrap()
-                .unwrap(),
-            NotReady
-        );
-        car.greet(2).await;
-        tokio::time::advance(Duration::from_millis(500)).await;
-        assert!(host.events.lock().unwrap().is_empty());
-        let mut early = nav.try_submit(SendTurn(turn(100))).unwrap();
-        assert_eq!(early.try_recv().unwrap().unwrap(), NotReady);
-        assert_eq!(
-            car.expect(MODULE_STATUS).await.body,
-            proto::module_statuses(&[(1, 0), (2, 0), (3, 0), (4, 0), (6, 0), (8, 0), (9, 0)])
-        );
-        assert_eq!(*host.events.lock().unwrap(), [Event::NavigationReady]);
+async fn module(car: &mut Car, state: i32) {
+    assert_eq!(
+        car.expect(MODULE_STATUS).await.body,
+        proto::module_status(proto::NAVI_MODULE, state)
+    );
+}
 
-        let running = nav.try_submit(SetModule(Running)).unwrap();
+#[tokio::test(start_paused = true)]
+async fn ready_waits_for_the_whole_initial_report_and_releases_queued_commands_in_order() {
+    let host = &Host::default();
+    host.connect(frame::OUTER_HEAD, |mut car, session| async move {
+        session.try_send(Navigation(RouteStarted(ROUTE))).unwrap();
+        session
+            .try_send(HostCommand::Audio(AudioCommand::MicStart))
+            .unwrap();
+        car.version(2).await;
+        car.request_info().await;
+        car.expect(SCREEN_ON).await;
+        car.expect(FEATURE_CONFIG_REQUEST).await;
+        // Only the outer header fits. The initial report is still blocked.
+        assert!(host.events.lock().unwrap().is_empty());
         assert_eq!(
             car.expect(MODULE_STATUS).await.body,
-            proto::module_status(proto::NAVI_MODULE, proto::NAVI_RUNNING)
+            proto::module_statuses(&[(1, 0), (2, 0), (3, 0), (4, 0)])
         );
-        assert_eq!(running.await.unwrap().unwrap(), applied(0, false));
+        module(&mut car, proto::NAVI_RUNNING).await;
+        car.expect(MIC_RECOG_START).await;
         assert_eq!(
-            nav.execute(SendTurn(turn(90))).await.unwrap(),
-            NotSubscribed
+            *host.events.lock().unwrap(),
+            [Ready, FromHost(RouteStarted(ROUTE))]
         );
-        car.ask(&[TURN_BY_TURN]).await;
     })
     .await;
 }
 
-#[tokio::test]
-async fn only_valid_turn_start_and_stop_advance_the_subscription_even_on_repeats() {
+#[tokio::test(start_paused = true)]
+async fn only_valid_turn_start_and_stop_notify_behavior_even_on_repeats() {
     let host = Host::default();
-    host.connect(65536, |mut car, nav| async move {
+    host.connect(65536, |mut car, session| async move {
         car.introduce("20062100").await;
         let mut malformed = module_list(&[TURN_BY_TURN]);
-        malformed[1] = 2; // Declares two entries but carries only one.
+        malformed[1] = 2;
         car.send(HU_DATA_SUBSCRIBE_START, &malformed).await;
         car.send(HU_DATA_SUBSCRIBE_START, &module_list(&[MEDIA]))
             .await;
@@ -176,92 +161,139 @@ async fn only_valid_turn_start_and_stop_advance_the_subscription_even_on_repeats
             car.ask(&[TURN_BY_TURN]).await.body,
             proto::data_subscribe_done(&[(TURN_BY_TURN, true)])
         );
-        assert_eq!(nav.subscription(), snapshot(0, false));
-
+        session.send(change(90)).await.unwrap();
+        car.expect_silence(Duration::from_millis(10)).await;
         start(&mut car).await;
         start(&mut car).await;
-        assert_eq!(nav.subscription(), snapshot(2, true));
-        assert_eq!(
-            nav.execute(SendTurn(turn(80))).await.unwrap(),
-            applied(2, true)
-        );
+        session.send(change(80)).await.unwrap();
         assert_eq!(car.expect(NEXT_TURN).await.body, turn(80).encode());
-        for sequence in [3, 4] {
+        for _ in 0..2 {
             car.send(HU_DATA_SUBSCRIBE_STOP, &module_list(&[TURN_BY_TURN]))
                 .await;
             car.ask(&[TURN_BY_TURN]).await;
-            assert_eq!(nav.subscription(), snapshot(sequence, false));
         }
-        assert_eq!(
-            nav.execute(SendTurn(turn(70))).await.unwrap(),
-            NotSubscribed
-        );
-        assert_eq!(
-            nav.execute(SetModule(Idle)).await.unwrap(),
-            applied(4, false)
-        );
-        assert_eq!(
-            car.expect(MODULE_STATUS).await.body,
-            proto::module_status(proto::NAVI_MODULE, proto::NAVI_IDLE)
-        );
+        session.send(change(70)).await.unwrap();
+        session.send(Navigation(RouteEnded(ROUTE))).await.unwrap();
+        module(&mut car, proto::NAVI_IDLE).await;
     })
     .await;
     assert_eq!(
         *host.events.lock().unwrap(),
         [
-            Event::NavigationReady,
-            Event::NavigationSubscription(snapshot(1, true)),
-            Event::NavigationSubscription(snapshot(2, true)),
-            Event::NavigationSubscription(snapshot(3, false)),
-            Event::NavigationSubscription(snapshot(4, false)),
+            Ready,
+            TbtSubscription(true),
+            TbtSubscription(true),
+            TbtSubscription(false),
+            TbtSubscription(false),
+            FromHost(RouteEnded(ROUTE)),
         ]
     );
 }
 
-#[tokio::test]
-async fn clones_share_one_bounded_fifo_for_module_changes_and_turns() {
+#[tokio::test(start_paused = true)]
+async fn clones_share_eight_ordered_slots_for_turns_module_changes_and_audio() {
     Host::default()
-        .connect(65536, |mut car, nav| async move {
+        .connect(65536, |mut car, session| async move {
             car.introduce("20062100").await;
             start(&mut car).await;
-            let other = nav.clone();
-            let mut receipts = vec![nav.try_submit(SetModule(Running)).unwrap()];
+            let other = session.clone();
+            session.try_send(Navigation(RouteStarted(ROUTE))).unwrap();
             for distance in (1..=7).rev() {
-                receipts.push(other.try_submit(SendTurn(turn(distance))).unwrap());
+                other.try_send(change(distance)).unwrap();
             }
-            assert_eq!(
-                nav.try_submit(SetModule(Idle)).unwrap_err(),
-                TrySendError::Full(SetModule(Idle))
-            );
-            let idle = nav.execute(SetModule(Idle));
-            tokio::pin!(idle);
-            assert!(futures_util::poll!(&mut idle).is_pending());
-            assert_eq!(idle.await.unwrap(), applied(1, true));
-            for receipt in receipts {
-                assert_eq!(receipt.await.unwrap().unwrap(), applied(1, true));
-            }
-            assert_eq!(
-                car.expect(MODULE_STATUS).await.body,
-                proto::module_status(proto::NAVI_MODULE, proto::NAVI_RUNNING)
-            );
+            let Err(TrySendError::Full(stop)) =
+                session.try_send(HostCommand::Audio(AudioCommand::VrStop))
+            else {
+                panic!("audio shares the full navigation queue");
+            };
+            assert!(matches!(stop, HostCommand::Audio(AudioCommand::VrStop)));
+            assert!(other.send(change(99)).now_or_never().is_none());
+            let retry = session.send(stop);
+            tokio::pin!(retry);
+            assert!(futures_util::poll!(&mut retry).is_pending());
+            retry.await.unwrap();
+            module(&mut car, proto::NAVI_RUNNING).await;
             for distance in (1..=7).rev() {
                 assert_eq!(car.expect(NEXT_TURN).await.body, turn(distance).encode());
             }
-            assert_eq!(
-                car.expect(MODULE_STATUS).await.body,
-                proto::module_status(proto::NAVI_MODULE, proto::NAVI_IDLE)
-            );
+            car.expect(VR_STOP).await;
+            other.send(Navigation(RouteEnded(ROUTE))).await.unwrap();
+            module(&mut car, proto::NAVI_IDLE).await;
         })
         .await;
 }
 
-#[tokio::test]
-async fn an_incoming_stop_precedes_a_queued_turn() {
-    Host::default()
-        .connect(65536, |mut car, nav| async move {
+#[tokio::test(start_paused = true)]
+async fn reconnect_replaces_the_handle_and_resets_readiness_and_subscription() {
+    let host = Host::default();
+    let old = host
+        .connect(65536, |mut car, session| async move {
             car.introduce("20062100").await;
             start(&mut car).await;
-            // The STOP is buffered behind other messages when the command arrives.
+            session
+        })
+        .await;
+    assert!(old.closed().now_or_never().is_some());
+    host.connect(65536, |mut car, session| async move {
+        assert!(matches!(
+            old.try_send(change(30)),
+            Err(TrySendError::Closed(_))
+        ));
+        assert!(old.send(change(20)).await.is_err());
+        session.send(Navigation(RouteStarted(ROUTE))).await.unwrap();
+        car.introduce("20062104").await;
+        module(&mut car, proto::NAVI_RUNNING).await;
+        session.send(change(40)).await.unwrap();
+        car.expect_silence(Duration::from_millis(10)).await;
+        start(&mut car).await;
+        session.send(change(10)).await.unwrap();
+        assert_eq!(car.expect(NEXT_TURN).await.body, turn(10).encode());
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn repeated_hu_info_replays_the_idle_report_without_repeating_ready() {
+    let host = Host::default();
+    host.connect(65536, |mut car, session| async move {
+        car.introduce("20062100").await;
+        session.send(Navigation(RouteStarted(ROUTE))).await.unwrap();
+        module(&mut car, proto::NAVI_RUNNING).await;
+        assert_eq!(car.request_info_with_statistics(3).await.body, [8, 1]);
+        car.version(3).await;
+        car.ask(&[TURN_BY_TURN]).await;
+    })
+    .await;
+    assert_eq!(
+        *host.events.lock().unwrap(),
+        [Ready, FromHost(RouteStarted(ROUTE))]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn oversized_turn_is_dropped_without_losing_the_session() {
+    Host::default()
+        .connect(65536, |mut car, session| async move {
+            car.introduce("20062100").await;
+            start(&mut car).await;
+            let mut large = turn(90);
+            large.road_name = "x".repeat(frame::max_body(frame::CMD) as usize);
+            session
+                .send(Navigation(TurnChanged(ROUTE, large)))
+                .await
+                .unwrap();
+            session.send(change(80)).await.unwrap();
+            assert_eq!(car.expect(NEXT_TURN).await.body, turn(80).encode());
+        })
+        .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_incoming_stop_precedes_a_queued_turn() {
+    Host::default()
+        .connect(65536, |mut car, session| async move {
+            car.introduce("20062100").await;
+            start(&mut car).await;
             for _ in 0..3 {
                 car.send(HU_DATA_SUBSCRIBE_START, &module_list(&[MEDIA]))
                     .now_or_never()
@@ -270,263 +302,52 @@ async fn an_incoming_stop_precedes_a_queued_turn() {
             car.send(HU_DATA_SUBSCRIBE_STOP, &module_list(&[TURN_BY_TURN]))
                 .now_or_never()
                 .unwrap();
-            assert!(nav.subscription().active);
-            let queued = nav.try_submit(SendTurn(turn(60))).unwrap();
-            assert_eq!(queued.await.unwrap().unwrap(), NotSubscribed);
-            assert!(!nav.subscription().active);
+            session.try_send(change(60)).unwrap();
+            session.try_send(Navigation(RouteEnded(ROUTE))).unwrap();
+            module(&mut car, proto::NAVI_IDLE).await;
             start(&mut car).await;
-            assert_eq!(
-                nav.execute(SendTurn(turn(50))).await.unwrap(),
-                applied(3, true)
-            );
+            session.send(change(50)).await.unwrap();
             assert_eq!(car.expect(NEXT_TURN).await.body, turn(50).encode());
         })
         .await;
 }
 
-#[tokio::test]
-async fn reconnect_replaces_the_handle_and_resets_readiness_and_subscription() {
+#[tokio::test(start_paused = true)]
+async fn sustained_input_yields_one_command_per_eight_frames() {
+    use tokio::io::AsyncWriteExt;
     let host = Host::default();
-    let old = host
-        .connect(65536, |mut car, nav| async move {
-            car.introduce("20062100").await;
-            start(&mut car).await;
-            assert!(nav.subscription().active);
-            nav
-        })
-        .await;
-    assert!(!old.subscription().active);
-    host.connect(65536, |mut car, nav| async move {
-        assert_eq!(nav.execute(SetModule(Running)).await.unwrap(), NotReady);
-        car.introduce("20062104").await;
-        assert_eq!(nav.subscription(), snapshot(0, false));
-        assert_eq!(
-            nav.execute(SendTurn(turn(40))).await.unwrap(),
-            NotSubscribed
-        );
-        start(&mut car).await;
-        assert_eq!(nav.subscription(), snapshot(1, true));
-        assert_eq!(
-            old.try_submit(SetModule(Running)).unwrap_err(),
-            TrySendError::Closed(SetModule(Running))
-        );
-        assert_eq!(
-            old.execute(SendTurn(turn(30))).await.unwrap_err().kind(),
-            std::io::ErrorKind::BrokenPipe
-        );
-        assert_eq!(
-            nav.execute(SendTurn(turn(20))).await.unwrap(),
-            applied(1, true)
-        );
-        assert_eq!(car.expect(NEXT_TURN).await.body, turn(20).encode());
-    })
-    .await;
-}
-
-#[tokio::test]
-async fn the_legacy_outlet_works_without_opting_into_navigation_events() {
-    let watched = Watched {
-        offers: Subscriptions {
-            navigation: true,
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-    let outlet = Arc::new(Outlet::new());
-    let sink = outlet.sink();
-    let ports = ports(
-        outlet,
-        &watched,
-        home(),
-        Arc::new(Report::new()),
-        no_location(),
-    );
-    let (device, pipe) = tokio::io::duplex(65536);
-    let settings = Machine::default();
-    let peer = async move {
-        let mut car = Car { pipe };
+    host.connect(65536, |mut car, session| async move {
         car.introduce("20062100").await;
-        start(&mut car).await;
-        sink.next_turn(turn(10)).unwrap();
-        assert_eq!(car.expect(NEXT_TURN).await.body, turn(10).encode());
-    };
-    let (result, ()) = tokio::join!(run(device, &settings, None, &ports), peer);
-    result.unwrap();
-    assert!(matches!(
-        watched.events.lock().unwrap().as_slice(),
-        [
-            Event::Subscription {
-                service: HU_DATA_SUBSCRIBE_START,
-                ..
-            },
-            Event::Subscription {
-                service: HU_DATA_SUBSCRIBE,
-                ..
-            }
+        let message = frame::encode(
+            frame::CMD,
+            HU_DATA_SUBSCRIBE_START,
+            0,
+            &module_list(&[TURN_BY_TURN]),
+        );
+        let burst = [
+            frame::outer_head(frame::CMD, message.len()).to_vec(),
+            message,
         ]
-    ));
-}
-
-#[tokio::test]
-async fn repeated_hu_info_does_not_reset_a_running_module() {
-    let host = &Host::default();
-    host.connect(65536, |mut car, nav| async move {
-        car.introduce("20062100").await;
-        assert_eq!(
-            nav.execute(SetModule(Running)).await.unwrap(),
-            applied(0, false)
-        );
-        assert_eq!(
-            car.expect(MODULE_STATUS).await.body,
-            proto::module_status(2, 1)
-        );
-        car.send(HU_INFO, &[]).await;
-        car.send(HU_PROTOCOL_VERSION, &[8, 3, 16, 0]).await;
-        assert_eq!(*host.events.lock().unwrap(), [Event::NavigationReady]);
+        .concat()
+        .repeat(1024);
+        car.pipe.write_all(&burst).now_or_never().unwrap().unwrap();
+        session.try_send(Navigation(RouteStarted(ROUTE))).unwrap();
+        session.try_send(Navigation(RouteEnded(ROUTE))).unwrap();
+        module(&mut car, proto::NAVI_RUNNING).await;
+        module(&mut car, proto::NAVI_IDLE).await;
         car.ask(&[TURN_BY_TURN]).await;
     })
     .await;
-}
-
-#[tokio::test]
-async fn oversized_turn_returns_an_error_without_losing_the_session() {
-    Host::default()
-        .connect(65536, |mut car, nav| async move {
-            car.introduce("20062100").await;
-            start(&mut car).await;
-            let mut large = turn(90);
-            large.road_name = "x".repeat(frame::max_body(frame::CMD) as usize);
-            assert_eq!(
-                nav.execute(SendTurn(large)).await.unwrap_err().kind(),
-                std::io::ErrorKind::InvalidInput
-            );
-            assert_eq!(
-                nav.execute(SendTurn(turn(80))).await.unwrap(),
-                applied(1, true)
-            );
-            assert_eq!(car.expect(NEXT_TURN).await.body, turn(80).encode());
-        })
-        .await;
-}
-
-#[tokio::test]
-async fn sustained_input_yields_one_command_per_eight_frames() {
-    use tokio::io::AsyncWriteExt;
-    Host::default()
-        .connect(65536, |mut car, nav| async move {
-            car.introduce("20062100").await;
-            let message = frame::encode(
-                frame::CMD,
-                HU_DATA_SUBSCRIBE_START,
-                0,
-                &module_list(&[TURN_BY_TURN]),
-            );
-            let burst = [
-                frame::outer_head(frame::CMD, message.len()).to_vec(),
-                message,
-            ]
-            .concat()
-            .repeat(1024);
-            // Buffer the whole burst and both commands before yielding to the writer.
-            car.pipe.write_all(&burst).now_or_never().unwrap().unwrap();
-            let idle = nav.try_submit(SetModule(Idle)).unwrap();
-            let running = nav.try_submit(SetModule(Running)).unwrap();
-            assert_eq!(idle.await.unwrap().unwrap(), applied(8, true));
-            assert_eq!(running.await.unwrap().unwrap(), applied(16, true));
-            for state in [proto::NAVI_IDLE, proto::NAVI_RUNNING] {
-                assert_eq!(
-                    car.expect(MODULE_STATUS).await.body,
-                    proto::module_status(proto::NAVI_MODULE, state)
-                );
-            }
-            car.ask(&[TURN_BY_TURN]).await;
-            assert_eq!(nav.subscription(), snapshot(1024, true));
-        })
-        .await;
-}
-
-#[tokio::test]
-async fn delayed_receipt_distinguishes_start_before_and_after_running() {
-    for early in [true, false] {
-        Host::default()
-            .connect(65536, |mut car, nav| async move {
-                car.introduce("20062100").await;
-                start(&mut car).await;
-                assert_eq!(nav.subscription(), snapshot(1, true));
-                let running = nav.try_submit(SetModule(Running)).unwrap();
-                if early {
-                    car.send(HU_DATA_SUBSCRIBE_START, &module_list(&[TURN_BY_TURN]))
-                        .now_or_never()
-                        .unwrap();
-                }
-                car.expect(MODULE_STATUS).await;
-                if !early {
-                    car.send(HU_DATA_SUBSCRIBE_START, &module_list(&[TURN_BY_TURN]))
-                        .await;
-                }
-                // The latest subscription is identical by the time we read either receipt.
-                car.ask(&[TURN_BY_TURN]).await;
-                assert_eq!(nav.subscription(), snapshot(2, true));
-                assert_eq!(
-                    running.await.unwrap().unwrap(),
-                    applied(if early { 2 } else { 1 }, true)
-                );
-            })
-            .await;
-    }
-}
-
-#[tokio::test]
-async fn disconnect_before_hu_info_wakes_closed_and_replaces_the_controller() {
-    let host = Host::default();
-    let old = host
-        .connect(65536, |car, nav| async move {
-            assert!(nav.closed().now_or_never().is_none());
-            drop(car);
-            nav.closed().await;
-            nav
-        })
-        .await;
-    assert!(host.events.lock().unwrap().is_empty());
-    assert!(host.control.lock().unwrap().is_some());
-    host.connect(65536, |mut car, nav| async move {
-        assert!(old.closed().now_or_never().is_some());
-        assert!(nav.closed().now_or_never().is_none());
-        assert_eq!(nav.execute(SetModule(Running)).await.unwrap(), NotReady);
-        car.introduce("20062104").await;
-        assert_eq!(
-            nav.execute(SetModule(Running)).await.unwrap(),
-            applied(0, false)
-        );
-        car.expect(MODULE_STATUS).await;
-    })
-    .await;
-}
-
-#[tokio::test]
-async fn closed_wakes_after_all_feeds_are_reusable_on_eof_and_cancellation() {
-    let host = Host::default();
-    let ports = ports(
-        host.outlet.clone(),
-        &host,
-        home(),
-        Arc::new(Report::new()),
-        no_location(),
+    let events = host.events.lock().unwrap();
+    assert_eq!(events.len(), 1024 + 3);
+    assert_eq!(events[0], Ready);
+    assert_eq!(events[1 + 8], FromHost(RouteStarted(ROUTE)));
+    assert_eq!(events[2 + 16], FromHost(RouteEnded(ROUTE)));
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| **event == TbtSubscription(true))
+            .count(),
+        1024
     );
-    let settings = Machine::default();
-    for cancel in [false, true] {
-        let (device, peer) = tokio::io::duplex(65536);
-        let mut session = Box::pin(run(device, &settings, None, &ports));
-        assert!(futures_util::poll!(&mut session).is_pending());
-        let control = host.control.lock().unwrap().clone().unwrap();
-        let assert_returned =
-            close::watch_feeds(host.outlet.clone(), async move { control.closed().await });
-        if cancel {
-            drop(session);
-        } else {
-            drop(peer);
-            session.await.expect("clean EOF");
-        }
-        assert_returned();
-    }
 }

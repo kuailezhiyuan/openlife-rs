@@ -26,14 +26,9 @@ pub struct Subscriptions {
     pub media: bool,
 }
 
-/// Protocol observations and connection-local navigation notifications.
-/// Since 0.1.0, exhaustive matches must also handle the two navigation variants.
+/// Raw protocol observations from the head unit.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Event {
-    /// Initial module states have been accepted by the transport.
-    NavigationReady,
-    /// One accepted turn-by-turn START or STOP, including repeated requests.
-    NavigationSubscription(crate::NavigationSubscription),
     Input(crate::InputEvent),
     ModuleControl(crate::ModuleControl),
     Vehicle {
@@ -68,62 +63,17 @@ pub trait Delegate: Send + Sync {
         }
     }
 
-    /// Host defaults for this connection. The channel is unknown until
-    /// the head unit sends its statistics. Matching rules belong to the host.
-    fn policy_override(&self, _channel: Option<&str>) -> crate::policy::PolicyPatch {
-        crate::policy::PolicyPatch::default()
+    /// Construct fresh state for each connection.
+    fn behavior(&self) -> Box<dyn crate::SessionBehavior> {
+        Box::new(crate::StandardBehavior::default())
     }
 
-    /// Called once per connection. Each value replaces the entire runtime
-    /// patch. Closing the sender retains the last snapshot for this session.
-    fn policy_updates(&self) -> Option<tokio::sync::watch::Receiver<crate::policy::PolicyPatch>> {
-        None
-    }
+    /// Called before the handshake. Replace any previous handle. Never block
+    /// this callback waiting for capacity or for the writer to make progress.
+    fn connected(&self, _session: crate::SessionHandle) {}
 
-    /// Called once when a connection acquires the video queue, before handshake.
-    /// Keep the handle to observe state. Return [crate::KeyframeHandling::External]
-    /// to schedule requests outside MD. Do not block this synchronous callback.
-    /// Connections without a video reader receive no handle.
-    fn video(&self, _control: crate::VideoControl) -> crate::KeyframeHandling {
-        crate::KeyframeHandling::Builtin
-    }
-
-    /// Called once per connection before the handshake. Retain the handle
-    /// and return [crate::AudioMode::Controlled] to replace outlet voice control.
-    /// Use [crate::AudioControl::try_submit] here and await receipts elsewhere.
-    fn audio(&self, _control: crate::AudioControl) -> crate::AudioMode {
-        crate::AudioMode::Legacy
-    }
-
-    /// Forward prompt boundaries to an optional coordinator. Never wait here.
-    /// Only Ch4 pauses while the coordinator decides how to start this prompt.
-    /// The default plays immediately without requesting write confirmations.
-    fn tts(&self, event: crate::TtsEvent) -> io::Result<()> {
-        if let crate::TtsEvent::Starting(reply) = event {
-            reply
-                .send(crate::TtsMode::Direct)
-                .expect("local TTS receiver");
-        }
-        Ok(())
-    }
-
-    /// Each call begins a new connection. Replace the previous controller and
-    /// its session state. A disconnect before initialization does not trigger
-    /// `session(false)` but still resolves [crate::NavigationControl::closed].
-    /// Retain the handle to opt into commands and events. To offer turn-by-turn
-    /// data, also enable navigation in [Self::subscriptions].
-    fn navigation(&self, _control: crate::NavigationControl) {}
-
-    /// Runs synchronously inside the single writer loop. Never block on queue
-    /// capacity or wait for a navigation result here: doing so deadlocks the
-    /// writer. Forward events to a separate task or use nonblocking
-    /// [crate::NavigationControl::try_submit] and await the receipt elsewhere.
-    /// Existing mapped commands still reach Input::press.
+    /// Synchronous observation only. Existing mapped commands still reach Input.
     fn event(&self, _event: Event) {}
-    /// Read once per connection.
-    fn subscriptions(&self) -> Subscriptions {
-        Subscriptions::default()
-    }
 
     /// `true` once the car has been given our device information, `false` when
     /// the session ends for any reason. This is what opens and closes the

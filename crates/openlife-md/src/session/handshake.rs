@@ -1,105 +1,158 @@
-//! Phone-mode wire behavior observed in YegorkaPomidorka/headswap
-//! c531d54507fc512badfcce82034ef62d53f6cf6b (Handshake.kt, ProtocolHandshake.kt,
-//! CarLifeSession.kt). The greeting precedes both HU_INFO and the channel ID.
-
-use super::{Event, Session};
-use anyhow::{ensure, Context, Result};
+//! Default opening sequence from 0x5e/cp2cl f73ed161, with the same
+//! advertised identity for RSA and UTF-8 v2 challenge handling.
+use super::{Session, SessionEvent};
+use anyhow::{ensure, Result};
 use openlife_proto::{auth, frame, proto, service::*, transport::Sender};
 use std::time::Duration;
 use tokio::time::Instant;
 
-const MODULE_DELAY: Duration = Duration::from_millis(500);
+/// Handshake inputs are independent of the order in which the HU identifies
+/// itself and supplies its channel. The host never handles signing keys here.
+#[derive(Debug, Clone, Copy)]
+pub enum HandshakeEvent<'a> {
+    Version {
+        body: &'a [u8],
+        previous: Option<(i32, i32)>,
+    },
+    HuInfo {
+        version: Option<(i32, i32)>,
+    },
+    Statistics {
+        online: bool,
+    },
+}
+
+/// Ordered protocol writes. The session owns the transport and identity.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HandshakeStep {
+    MatchVersion(i32, i32),
+    Foreground,
+    MobileInfo,
+    ScreenOn,
+    JudgeChannel,
+    RequestFeatures,
+    SubscribeVehicles,
+    /// Report the four idle modules, then notify the host.
+    ModulesAtRest,
+    /// Notify the host now and sample the named modules when the delay expires.
+    DeferredModules {
+        delay: Duration,
+        modules: Vec<i32>,
+    },
+}
+
+impl HandshakeEvent<'_> {
+    pub fn standard(self) -> Vec<HandshakeStep> {
+        use HandshakeStep::*;
+        match self {
+            Self::Version { body, .. } => {
+                let (major, minor) = proto::decode_protocol_version(body);
+                vec![MatchVersion(major, minor)]
+            }
+            Self::HuInfo { version } => {
+                let mut steps = vec![
+                    Foreground,
+                    MobileInfo,
+                    ScreenOn,
+                    JudgeChannel,
+                    RequestFeatures,
+                ];
+                if version.is_some_and(|(major, _)| major > 2) {
+                    steps.push(SubscribeVehicles);
+                }
+                steps.push(ModulesAtRest);
+                steps
+            }
+            Self::Statistics { online: true } => vec![JudgeChannel],
+            Self::Statistics { online: false } => Vec::new(),
+        }
+    }
+}
 
 impl<W: Sender> Session<'_, W> {
-    pub(super) async fn greet(&mut self, body: &[u8]) -> Result<()> {
-        let Some(version) = proto::checked_protocol_version(body) else {
-            tracing::warn!("carlife.handshake.invalid_version");
-            return Ok(());
-        };
-        if let Some(current) = self.car_version {
-            if current != version {
-                tracing::warn!(?current, ?version, "carlife.handshake.conflicting_version");
+    pub(super) async fn handshake(&mut self, event: HandshakeEvent<'_>) -> Result<()> {
+        use HandshakeStep::*;
+        for step in self.behavior.handshake(event) {
+            match step {
+                MatchVersion(major, minor) => {
+                    let version = (major, minor);
+                    self.car_version = Some(version);
+                    self.status.with(|s| s.carlife.protocol = Some(version));
+                    self.send(
+                        MATCH_STATUS,
+                        &proto::protocol_version_match_status(proto::MATCH),
+                    )
+                    .await?;
+                }
+                Foreground => self.send(FOREGROUND, &[]).await?,
+                ScreenOn => self.send(SCREEN_ON, &[]).await?,
+                MobileInfo => {
+                    let info = self.identity.encode();
+                    ensure!(
+                        info.len() <= frame::max_body(frame::CMD) as usize,
+                        "MD_INFO exceeds command channel limit"
+                    );
+                    // A retained host handle can submit VR writes on another channel.
+                    if self.host_rx.is_closed() && self.host_rx.is_empty() {
+                        self.send(MD_INFO, &info).await?;
+                    } else {
+                        self.confirm(MD_INFO, 0, &info).await?;
+                    }
+                }
+                JudgeChannel => self.judge().await?,
+                RequestFeatures => self.send(FEATURE_CONFIG_REQUEST, &[]).await?,
+                SubscribeVehicles => self.send(CAR_DATA_SUBSCRIBE, &[]).await?,
+                ModulesAtRest => {
+                    self.send(MODULE_STATUS, &proto::modules_at_rest()).await?;
+                    if !self.up {
+                        self.online();
+                        self.dispatch(SessionEvent::Ready).await?;
+                    }
+                }
+                DeferredModules { delay, modules } => {
+                    self.modules_due = Some((Instant::now() + delay, modules));
+                    if !self.up {
+                        self.online();
+                    }
+                }
             }
-            return Ok(());
         }
-
-        let info = self.identity.encode();
-        ensure!(
-            info.len() <= frame::max_body(frame::CMD) as usize,
-            "MD_INFO exceeds command channel limit"
-        );
-        self.send(
-            MATCH_STATUS,
-            &proto::protocol_version_match_status(proto::MATCH),
-        )
-        .await?;
-        self.send(FOREGROUND, &[]).await?;
-        self.send(SCREEN_ON, &[]).await?;
-        if self
-            .feeds
-            .as_ref()
-            .expect("live session owns its feeds")
-            .audio
-            .is_some()
-        {
-            // An independent VR writer may otherwise overtake the CMD queue.
-            self.writer
-                .send_confirmed(frame::Chunk {
-                    channel: frame::CMD,
-                    body: frame::encode(frame::CMD, MD_INFO, 0, &info),
-                })
-                .await
-                .context("write MD_INFO")?;
-        } else {
-            self.send(MD_INFO, &info).await?;
-        }
-
-        self.car_version = Some(version);
-        self.modules_due = Some(Instant::now() + MODULE_DELAY);
-        self.status.with(|s| {
-            s.carlife.protocol = Some(version);
-            s.carlife.session_up = true;
-        });
-        tracing::info!(?version, "carlife.session_up");
-        self.ports.delegate.session(true);
         Ok(())
+    }
+
+    fn online(&mut self) {
+        self.up = true;
+        self.status.with(|s| s.carlife.session_up = true);
+        tracing::info!(version = ?self.car_version, "carlife.session_up");
+        self.ports.delegate.session(true);
     }
 
     pub(super) async fn initial_modules(&mut self) -> Result<()> {
-        // Navigation commands stay gated until this write completes. Audio and
-        // microphone controls can already have changed during the delay.
-        let states = [
-            (proto::PHONE_MODULE, proto::MODULE_IDLE),
-            (proto::NAVI_MODULE, proto::NAVI_IDLE),
-            (proto::MUSIC_MODULE, i32::from(self.media_format.is_some())),
-            (proto::VR_MODULE, self.vr_module),
-            (6, 0),
-            (8, 0),
-            (9, 0),
-        ];
-        let (major, _) = self
-            .car_version
-            .expect("module timer follows version match");
-        let count = if major >= 2 { 7 } else { 5 };
-        self.send(MODULE_STATUS, &proto::module_statuses(&states[..count]))
-            .await?;
-        self.modules_due = None;
-        self.navigation.ready();
-        if self.navigation.enabled() {
-            self.ports.delegate.event(Event::NavigationReady);
-        }
-        Ok(())
+        let (_, modules) = self.modules_due.take().expect("scheduled module report");
+        let states: Vec<_> = modules
+            .into_iter()
+            .map(|id| {
+                let state = match id {
+                    proto::MUSIC_MODULE => i32::from(self.media_format.is_some()),
+                    proto::VR_MODULE => self.vr_module,
+                    _ => proto::MODULE_IDLE,
+                };
+                (id, state)
+            })
+            .collect();
+        self.send(MODULE_STATUS, &proto::module_statuses(&states))
+            .await
     }
 
-    pub(super) async fn answer_statistics(&mut self, channel: &str) -> Result<()> {
-        // Preserve the host's channel verdict independently of phone verification.
+    async fn judge(&mut self) -> Result<()> {
+        let Some(channel) = self.car_channel.as_deref() else {
+            return Ok(());
+        };
         let legal = auth::channel_is_legal(channel);
         self.status.with(|s| s.carlife.channel_legal = Some(legal));
         tracing::info!(channel, legal, "carlife.channel_check");
         self.send(MD_AUTHEN_RESULT, &proto::authen_result(legal))
-            .await?;
-        self.send(FEATURE_CONFIG_REQUEST, &[]).await?;
-        self.send(CAR_DATA_SUBSCRIBE, &[]).await
+            .await
     }
 
     pub(super) async fn answer(&mut self, body: &[u8]) -> Result<()> {
