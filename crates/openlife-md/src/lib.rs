@@ -17,5 +17,5 @@ pub mod session;
 #[cfg(all(target_os = "linux", feature = "functionfs"))]
 pub use functionfs::Md;
 pub use openlife_proto::*;
-pub use policy::{Policy, PolicyPatch};
+pub use policy::{Override, Policy, PolicyPatch};
 pub use ports::Ports;

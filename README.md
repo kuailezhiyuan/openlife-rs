@@ -62,11 +62,64 @@ Vehicle reports flow from HU to MD on channel 1 or 7. `VehicleData` covers
 speed, GPS, gyroscope, acceleration and oil data. This API leaves the existing
 vehicle subscription handshake unchanged. Gear reporting remains unresolved.
 
+## Optional media profiles
+
+The MD engine works on its own. To opt in, keep an `openlife_quirks::Matcher`
+in the application and implement this method on the session delegate.
+
+```rust
+fn policy_override(&self, channel: Option<&str>) -> openlife_md::PolicyPatch {
+    self.matcher.resolve_patch(channel, self.host_patch)
+}
+```
+
+`Matcher::default()` registers two exact matches. These settings affect
+outgoing media metadata only.
+
+| Profile ID | Channel | Artwork budget | Title and artist |
+| --- | --- | --- | --- |
+| `honda-20772104` | `20772104` | Empty field | 255 UTF-8 bytes each |
+| `mazda-20622111` | `20622111` | 12,000 bytes | Unrestricted by profile |
+
+The Honda profile follows the P2L media behavior for the observed channel.
+The Mazda budget follows [HeadSwap ADR 0009](https://github.com/YegorkaPomidorka/headswap/blob/c531d54507fc512badfcce82034ef62d53f6cf6b/docs/adr/0009-usb-write-chunking-16k.md).
+The host supplies images within the budget. Profiles do not resize images
+or split packets.
+
+Use `Matcher::empty()` for a custom registry. Register profiles with
+`register`. Duplicate IDs, conflicting exact channels or prefixes, and
+empty prefixes are errors. A manual selection with `set_manual(Some(id))`
+applies before the channel arrives. Use `set_manual(None)` to resume automatic
+selection by exact channel, then longest prefix. An unmatched channel keeps
+the host patch.
+
+The MD session applies defaults, the selected profile, the host patch and
+the latest `Delegate::policy_updates` snapshot in that order. For text limits,
+omit a JSON field to inherit, use `null` to remove a lower limit, or use a
+byte count to set one. Zero sends an empty string. For artwork, both missing
+and `null` inherit, and zero disables images. The artwork cap is 30 KiB.
+Only outgoing text is shortened. The host report retains the original text.
+
+### 0.1.0 API migration
+
+`Policy` and `PolicyPatch` are now `#[non_exhaustive]`. External callers
+must replace struct literals with `new()` or `default()` and setters, and
+use `..` in destructuring patterns.
+
+```rust
+use openlife_md::{Override, PolicyPatch};
+
+let host_patch = PolicyPatch::new()
+    .with_max_artwork_bytes(16 * 1024)
+    .with_max_title_bytes(Override::Disabled);
+```
+
 ## Workspace
 
 - `openlife-proto` defines framing, authentication, shared types and the
   `Transport`, `Receiver` and `Sender` interfaces.
 - `openlife-md` runs the mobile-device protocol and re-exports the shared API.
+- `openlife-quirks` supplies optional static profiles without enabling FunctionFS.
 - `openlife-usb` provides Linux FunctionFS and accessory transports.
 - `openlife-tcp` provides the listener and connector for either peer.
 - `openlife-hu` is reserved for the head-unit protocol engine.

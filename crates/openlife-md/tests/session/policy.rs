@@ -5,9 +5,7 @@ const LIMITED: &str = "20062100";
 const OTHER: &str = "21350001";
 
 fn limit(bytes: usize) -> PolicyPatch {
-    PolicyPatch {
-        max_artwork_bytes: Some(bytes),
-    }
+    PolicyPatch::new().with_max_artwork_bytes(bytes)
 }
 
 struct Host {
@@ -360,4 +358,109 @@ async fn another_limit_can_arrive_while_the_empty_cover_is_being_written() {
     completed.expect("the blocked write resumes");
     result.unwrap();
     assert!(ports.report.artwork().is_none());
+}
+
+fn text_limits(title: usize, artist: usize) -> PolicyPatch {
+    PolicyPatch::new()
+        .with_max_title_bytes(crate::Override::Set(title))
+        .with_max_artist_bytes(crate::Override::Set(artist))
+}
+
+#[tokio::test]
+async fn text_limits_clip_only_the_wire_and_refresh_on_visible_changes() {
+    let (tx, host) = Host::new(text_limits(5, 4));
+    connect(&media_ports(&host), |mut panel| async move {
+        panel.car.introduce(OTHER).await;
+        let original = Track {
+            song: Some("ab路z".into()),
+            artist: Some("🎵🎵".into()),
+            album: Some("Album".into()),
+            ..Track::default()
+        };
+        panel.sink.playing(NowPlaying::Track(original.clone()));
+        panel.track = Track {
+            song: Some("ab路".into()),
+            artist: Some("🎵".into()),
+            ..original.clone()
+        };
+        panel.expect_cover(no_cover()).await;
+        tx.send(text_limits(4, 3)).unwrap();
+        panel.track.song = Some("ab".into());
+        panel.track.artist = Some(String::new());
+        panel.expect_cover(no_cover()).await;
+        assert_eq!(panel.report.song_json()["song"], "ab路z");
+        assert_eq!(panel.report.song_json()["artist"], "🎵🎵");
+
+        // Different budgets, identical UTF-8 prefixes. The next message must
+        // already carry the new album rather than a duplicate of the old one.
+        tx.send(text_limits(3, 2)).unwrap();
+        panel.sink.playing(NowPlaying::Track(Track {
+            album: Some("B".into()),
+            ..Default::default()
+        }));
+        panel.track.album = Some("B".into());
+        panel.expect_cover(no_cover()).await;
+        tx.send(text_limits(0, 0)).unwrap();
+        panel.track.song = Some(String::new());
+        panel.expect_cover(no_cover()).await;
+        tx.send(PolicyPatch::new()).unwrap();
+        panel.track = Track {
+            album: Some("B".into()),
+            ..original
+        };
+        panel.expect_cover(no_cover()).await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn artwork_and_ascii_changes_are_published_together() {
+    let (tx, host) = Host::new(limit(8));
+    connect(&media_ports(&host), |mut panel| async move {
+        panel.car.introduce(OTHER).await;
+        panel.artwork(b"old");
+        panel.title("abcdef", b"old").await;
+        tx.send(text_limits(3, 0).with_max_artwork_bytes(0))
+            .unwrap();
+        panel.track.song = Some("abc".into());
+        panel.expect_cover(no_cover()).await;
+        panel.car.ask(&[MEDIA]).await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn stopped_subscription_blocks_text_refresh_until_another_update_after_start() {
+    let (tx, mut host) = Host::new(PolicyPatch::default());
+    host.require_subscription = true;
+    connect(&media_ports(&host), |mut panel| async move {
+        panel.car.introduce(OTHER).await;
+        panel
+            .car
+            .send(HU_DATA_SUBSCRIBE_START, &module_list(&[MEDIA]))
+            .await;
+        panel.car.ask(&[MEDIA]).await;
+        panel.title("abc", no_cover()).await;
+        panel
+            .car
+            .send(HU_DATA_SUBSCRIBE_STOP, &module_list(&[MEDIA]))
+            .await;
+        panel.car.ask(&[MEDIA]).await;
+        tx.send(text_limits(1, 0)).unwrap();
+        // Force policy resolution while stopped and use the reply as a barrier.
+        panel.car.send(HU_STATISTIC_INFO, &statistics(OTHER)).await;
+        panel.car.expect(MD_AUTHEN_RESULT).await;
+        panel
+            .car
+            .send(HU_DATA_SUBSCRIBE_START, &module_list(&[MEDIA]))
+            .await;
+        panel.car.ask(&[MEDIA]).await;
+        panel.sink.playing(NowPlaying::Track(Track {
+            song: Some("def".into()),
+            ..Default::default()
+        }));
+        panel.track.song = Some("d".into());
+        panel.expect_cover(no_cover()).await;
+    })
+    .await;
 }

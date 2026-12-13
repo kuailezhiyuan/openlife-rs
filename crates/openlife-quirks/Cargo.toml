@@ -1,0 +1,13 @@
+[package]
+name = "openlife-quirks"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+openlife-md.workspace = true
+serde.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+tokio = { workspace = true, features = ["macros", "rt", "time"] }

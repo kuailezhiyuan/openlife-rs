@@ -1,0 +1,144 @@
+use openlife_md::{Override, PolicyPatch};
+use openlife_quirks::{MatchError, Matcher, Profile, Rule};
+
+fn profile(id: &str, rules: Vec<Rule>) -> Profile {
+    Profile {
+        id: id.into(),
+        name: format!("Test HU {id}"),
+        rules,
+        policy: PolicyPatch::new(),
+    }
+}
+
+#[test]
+fn builtins_are_exact_only() {
+    let matcher = Matcher::default();
+    assert_eq!(matcher.profiles().len(), 2);
+
+    let honda = matcher.matched(Some("20772104")).unwrap();
+    assert_eq!(honda.id, "honda-20772104");
+    assert_eq!(
+        honda.policy,
+        PolicyPatch::new()
+            .with_max_artwork_bytes(0)
+            .with_max_title_bytes(Override::Set(255))
+            .with_max_artist_bytes(Override::Set(255))
+    );
+    let mazda = matcher.matched(Some("20622111")).unwrap();
+    assert_eq!(mazda.id, "mazda-20622111");
+    assert_eq!(
+        mazda.policy,
+        PolicyPatch::new().with_max_artwork_bytes(12_000)
+    );
+
+    for channel in [
+        None,
+        Some(""),
+        Some("207721040"),
+        Some("206221110"),
+        Some("2077210"),
+    ] {
+        assert_eq!(matcher.matched(channel), None);
+    }
+}
+
+#[test]
+fn exact_then_longest_prefix_regardless_of_registration_order() {
+    let short = profile("short", vec![Rule::Prefix("demo".into())]);
+    let long = profile("long", vec![Rule::Prefix("demo-1".into())]);
+    let exact = profile("exact", vec![Rule::Exact("demo-1".into())]);
+    for profiles in [
+        [short.clone(), long.clone(), exact.clone()],
+        [exact, long, short],
+    ] {
+        let mut matcher = Matcher::empty();
+        for p in profiles {
+            matcher.register(p).unwrap();
+        }
+        for (channel, expected) in [
+            ("demo-1", "exact"),
+            ("demo-10", "long"),
+            ("demo-2", "short"),
+        ] {
+            assert_eq!(matcher.matched(Some(channel)).unwrap().id, expected);
+        }
+        assert_eq!(matcher.matched(Some("pre-demo")), None);
+    }
+}
+
+#[test]
+fn manual_selection_survives_unknown_ids_and_can_be_cleared() {
+    let mut matcher = Matcher::default();
+    matcher.register(profile("custom", vec![])).unwrap();
+    matcher.set_manual(Some("custom")).unwrap();
+    assert_eq!(
+        matcher.set_manual(Some("missing")),
+        Err(MatchError::UnknownProfile("missing".into()))
+    );
+    for channel in [None, Some("20772104"), Some("unknown")] {
+        assert_eq!(matcher.matched(channel).unwrap().id, "custom");
+    }
+    assert_eq!(
+        matcher.resolve_patch(Some("20772104"), PolicyPatch::new()),
+        PolicyPatch::new()
+    );
+    matcher.set_manual(None).unwrap();
+    assert_eq!(matcher.matched(None), None);
+    assert_eq!(
+        matcher.matched(Some("20772104")).unwrap().id,
+        "honda-20772104"
+    );
+}
+
+#[test]
+fn rejected_registrations_leave_the_registry_unchanged() {
+    let mut matcher = Matcher::empty();
+    let exact = Rule::Exact("demo".into());
+    let prefix = Rule::Prefix("test".into());
+    let original = profile("first", vec![exact.clone(), prefix.clone()]);
+    matcher.register(original.clone()).unwrap();
+    assert_eq!(
+        matcher.register(profile("first", vec![])),
+        Err(MatchError::DuplicateId("first".into()))
+    );
+    assert_eq!(
+        matcher.register(profile("second", vec![Rule::Prefix(String::new())])),
+        Err(MatchError::EmptyPrefix)
+    );
+    for (rule, error) in [
+        (exact, MatchError::DuplicateChannel("demo".into())),
+        (prefix, MatchError::DuplicatePrefix("test".into())),
+    ] {
+        let fresh = Rule::Exact("fresh".into());
+        assert_eq!(
+            matcher.register(profile("second", vec![fresh, rule.clone()])),
+            Err(error)
+        );
+        assert_eq!(matcher.matched(Some("fresh")), None);
+        assert!(Matcher::empty()
+            .register(profile("both", vec![rule.clone(), rule]))
+            .is_err());
+    }
+    assert_eq!(matcher.profiles(), &[original]);
+}
+
+#[test]
+fn serde_preserves_custom_rules_and_sparse_policy() {
+    let json = serde_json::json!({
+        "id": "demo", "name": "Demo HU",
+        "rules": [{"exact": "example"}, {"prefix": "demo-"}],
+        "policy": {"max_title_bytes": null, "max_artist_bytes": 0}
+    });
+    let profile: Profile = serde_json::from_value(json.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&profile).unwrap(), json);
+    let mut matcher = Matcher::default();
+    matcher.register(profile).unwrap();
+    for channel in ["demo-1", "example"] {
+        assert_eq!(
+            matcher.resolve_patch(Some(channel), PolicyPatch::new()),
+            PolicyPatch::new()
+                .with_max_title_bytes(Override::Disabled)
+                .with_max_artist_bytes(Override::Set(0))
+        );
+    }
+}

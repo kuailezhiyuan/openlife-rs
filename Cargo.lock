@@ -291,6 +291,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "openlife-quirks"
+version = "0.1.0"
+dependencies = [
+ "openlife-md",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "openlife-tcp"
 version = "0.1.0"
 dependencies = [

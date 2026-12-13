@@ -1933,19 +1933,18 @@ impl<W: Sender> Session<'_, W> {
         if policy == self.effective_policy {
             return Ok(());
         }
-        tracing::info!(
-            previous_bytes = self.effective_policy.max_artwork_bytes,
-            max_artwork_bytes = policy.max_artwork_bytes,
-            "carlife.policy_changed"
-        );
+        let previous = self.effective_policy;
+        tracing::info!(?previous, ?policy, "carlife.policy_changed");
         self.effective_policy = policy;
-        if self
+        let clear_cover = self
             .art
             .as_ref()
-            .is_some_and(|art| art.len() > policy.max_artwork_bytes)
-        {
+            .is_some_and(|art| art.len() > policy.max_artwork_bytes);
+        if clear_cover {
             self.art = None;
             self.publish_cover();
+        }
+        if clear_cover || previous.media_text(&self.track) != policy.media_text(&self.track) {
             self.write_media().await?;
         }
         Ok(())
@@ -2164,9 +2163,10 @@ impl<W: Sender> Session<'_, W> {
         if self.track.is_silent() {
             return Ok(());
         }
-        let song = self.track.song.as_deref().unwrap_or_default();
-        let artist = self.track.artist.as_deref().unwrap_or_default();
-        let album = self.track.album.as_deref().unwrap_or_default();
+        let track = self.effective_policy.wire_track(&self.track);
+        let song = track.song.as_deref().unwrap_or_default();
+        let artist = track.artist.as_deref().unwrap_or_default();
+        let album = track.album.as_deref().unwrap_or_default();
         // The source the car is given is a stamp, not the app: see
         // `proto::media_info`. The size rather than a flag, so this line and the
         // car's own can be put side by side: the panel takes the picture from
@@ -2183,9 +2183,9 @@ impl<W: Sender> Session<'_, W> {
              album={album:?} albumArt_kb={:.1} duration={}",
             names::ServiceType(MEDIA_INFO),
             cover.len() as f64 / 1024.0,
-            self.track.duration_s.unwrap_or(0)
+            track.duration_s.unwrap_or(0)
         );
-        let body = proto::media_info(&self.track, cover, &source);
+        let body = proto::media_info(&track, cover, &source);
         self.send(MEDIA_INFO, &body).await
     }
 
