@@ -113,9 +113,14 @@ async fn exercise(
     let sink = ports.outlet.sink();
     sink.stream(true);
     let machine = Machine::default();
+    const FEATURES: &[(&str, i32)] = &[
+        ("CONTENT_ENCRYPTION", 0),
+        ("VOICE_MIC", 0),
+        ("TEST_FEATURE", 0),
+    ];
     let config = Config {
         version,
-        features: &[("CONTENT_ENCRYPTION", 0)],
+        features: FEATURES,
         ..Config::default()
     };
     let requested = config.video;
@@ -138,7 +143,11 @@ async fn exercise(
             assert_eq!(state.protocol, Some(version));
             assert_eq!(state.accepted, Some(true));
             assert_eq!(state.channel_legal, Some(true));
-            assert_eq!(state.features, [("CONTENT_ENCRYPTION".to_owned(), 0)]);
+            assert!(state
+                .features
+                .iter()
+                .map(|(name, value)| (name.as_str(), *value))
+                .eq(FEATURES.iter().copied()));
         });
         sink.video(FRAME.to_vec(), true);
         let Some(Event::Video { data, .. }) = received.recv().await else {
@@ -201,7 +210,7 @@ async fn memory_video_audio_input_and_reconnect() {
     timeout(LIMIT, async {
         let outlet = Arc::new(Outlet::new());
         for version in [(2, 0), (4, 2)] {
-            let (md, hu) = tokio::io::duplex(64);
+            let (md, hu) = tokio::io::duplex(8);
             exercise(Multiplexed(md), Multiplexed(hu), version, outlet.clone()).await;
         }
     })

@@ -1,13 +1,41 @@
 use openlife_hu::{run, Command, Config, Event};
 use openlife_proto::{
-    auth, frame, proto, service::*, transport::Multiplexed, DeviceInfo, InputEvent,
-    VideoEncoderInfo,
+    auth, frame, proto,
+    service::*,
+    transport::{Multiplexed, Sender, Transport},
+    Chunk, DeviceInfo, InputEvent, VideoEncoderInfo,
 };
 use tokio::{
     io::{duplex, AsyncWriteExt, DuplexStream},
     sync::mpsc,
     task::JoinHandle,
 };
+
+// Queue admission alone leaves the last frame unwritten on shutdown.
+struct Queued(DuplexStream);
+struct Confirmed(Multiplexed<tokio::io::WriteHalf<DuplexStream>>);
+
+impl Transport for Queued {
+    type Rx = <Multiplexed<DuplexStream> as Transport>::Rx;
+    type Tx = Confirmed;
+    fn split(self) -> (Self::Rx, Self::Tx) {
+        let (rx, tx) = Multiplexed(self.0).split();
+        (rx, Confirmed(tx))
+    }
+}
+impl Sender for Confirmed {
+    async fn send(&mut self, chunk: Chunk) -> std::io::Result<()> {
+        let msg = frame::decode(chunk.channel, &chunk.body).unwrap();
+        assert!(
+            !matches!(msg.service_type, TOUCH_HARD_KEY | HU_AUTHEN_RESULT),
+            "unconfirmed terminal write"
+        );
+        self.0.send(chunk).await
+    }
+    async fn send_confirmed(&mut self, chunk: Chunk) -> std::io::Result<()> {
+        self.0.send_confirmed(chunk).await
+    }
+}
 
 struct Peer {
     io: DuplexStream,
@@ -25,7 +53,7 @@ impl Peer {
             features: &[("test", 1)],
             ..Default::default()
         };
-        let task = tokio::spawn(run(Multiplexed(hu), config, rx, move |event| {
+        let task = tokio::spawn(run(Queued(hu), config, rx, move |event| {
             tx.send(event).unwrap()
         }));
         let mut peer = Self {
@@ -182,6 +210,8 @@ async fn heartbeat_and_controls_preserve_partial_frame() {
 async fn rejects_bad_challenge_before_video_init() {
     let mut peer = Peer::start().await;
     peer.challenge().await;
+    peer.send(MD_AUTHEN_RESULT, &proto::authen_result(true))
+        .await;
     peer.send(MD_AUTHEN_RESPONSE, &proto::authen_response("wrong"))
         .await;
     assert_eq!(
@@ -209,6 +239,12 @@ async fn rejects_mismatch_and_early_or_invalid_init() {
     peer.init().await;
     peer.send(VIDEO_ENCODER_INIT_DONE, &[]).await;
     peer.fails("invalid video format").await;
+    let mut peer = Peer::start().await;
+    peer.init().await;
+    let mut truncated = proto::video_encoder_info(Config::default().video);
+    truncated.push(0x80);
+    peer.send(VIDEO_ENCODER_INIT_DONE, &truncated).await;
+    peer.fails("invalid video format").await;
 }
 
 #[tokio::test(start_paused = true)]
@@ -226,4 +262,65 @@ async fn timeout_waiting_for_handshake_or_video() {
         peer.expect(VIDEO_HEARTBEAT).await;
     }
     peer.fails("timed out during video playback").await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn preserves_audio_before_ready() {
+    let mut peer = Peer::start().await;
+    peer.challenge().await;
+    for (service, body) in [
+        (MEDIA_INIT, proto::media_init(44100, 2)),
+        (MEDIA_DATA, vec![1, 2, 3, 4]),
+    ] {
+        peer.send(service, &body).await;
+        assert!(
+            matches!(peer.events.recv().await, Some(Event::Audio(msg)) if msg.service_type == service && msg.body == body)
+        );
+    }
+    peer.io.shutdown().await.unwrap();
+    peer.fails("disconnected during handshake").await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn requires_mobile_authentication_result() {
+    let mut peer = Peer::start().await;
+    let answer = peer.challenge().await;
+    peer.send(MD_AUTHEN_RESPONSE, &proto::authen_response(&answer))
+        .await;
+    peer.send(
+        VIDEO_ENCODER_INIT_DONE,
+        &proto::video_encoder_info(Config::default().video),
+    )
+    .await;
+    assert!(peer.events.recv().await.is_none());
+    peer.fails("MD_AUTHEN_RESULT").await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn writes_last_input_before_shutdown() {
+    let mut peer = Peer::start().await;
+    peer.play().await;
+    peer.commands
+        .send(Command::Input(InputEvent::Key(14)))
+        .await
+        .unwrap();
+    drop(peer.commands);
+    peer.task.await.unwrap().unwrap();
+    let chunk = frame::read_chunk(&mut peer.io).await.unwrap().unwrap();
+    let msg = frame::decode(chunk.channel, &chunk.body).unwrap();
+    assert_eq!(
+        InputEvent::decode(msg.service_type, &msg.body),
+        Some(InputEvent::Key(14))
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn reports_partial_frame_after_queued_audio() {
+    let mut peer = Peer::start().await;
+    peer.play().await;
+    peer.send(MEDIA_DATA, &[1, 2]).await;
+    peer.io.write_all(&[0, 0, 0]).await.unwrap();
+    peer.io.shutdown().await.unwrap();
+    assert!(matches!(peer.events.recv().await, Some(Event::Audio(msg)) if msg.body == [1, 2]));
+    peer.fails("receive MD frame").await;
 }

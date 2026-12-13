@@ -63,20 +63,48 @@ pub enum Event {
         data: Vec<u8>,
     },
     /// Native MEDIA, TTS and VR messages including format and playback controls.
+    /// Audio can arrive after MD_INFO and before Ready.
     Audio(Message),
 }
 
+/// The transport must support confirmed writes.
 /// Commands are processed after Ready. Closing the queue then ends the session.
 /// The event sink must not block. Paused phones can stop sending video heartbeats,
 /// so the video receive timeout restarts on resume.
 pub async fn run<T: Transport>(
     transport: T,
     config: Config<'_>,
-    mut commands: mpsc::Receiver<Command>,
-    mut emit: impl FnMut(Event),
+    commands: mpsc::Receiver<Command>,
+    emit: impl FnMut(Event),
 ) -> Result<()> {
     check_video(config.video)?;
     let (mut rx, tx) = transport.split();
+    // Drain the MD handshake burst even while a HU write fills a shared stream.
+    let (frames, incoming) = mpsc::channel(8);
+    let reader = async move {
+        while let Some(frame) = rx.recv().await.transpose() {
+            let failed = frame.is_err();
+            frames.send(frame).await.expect("session owns the receiver");
+            if failed {
+                return;
+            }
+        }
+    };
+    let session = session(tx, incoming, config, commands, emit);
+    tokio::pin!(session);
+    tokio::select! {
+        result = &mut session => result,
+        () = reader => session.await,
+    }
+}
+
+async fn session(
+    tx: impl Sender,
+    mut incoming: mpsc::Receiver<std::io::Result<Chunk>>,
+    config: Config<'_>,
+    mut commands: mpsc::Receiver<Command>,
+    mut emit: impl FnMut(Event),
+) -> Result<()> {
     let mut writer = Writer {
         tx,
         timeout: config.timeout,
@@ -90,13 +118,10 @@ pub async fn run<T: Transport>(
     let mut heartbeat = time::interval(Duration::from_secs(1));
     heartbeat.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
     loop {
-        // A multiplexed read can already have consumed part of its header.
-        let read = rx.recv();
-        tokio::pin!(read);
         let chunk = loop {
             tokio::select! {
                 _ = time::sleep_until(deadline), if !matches!(phase, Phase::Paused) => anyhow::bail!("HU session timed out during {}", phase.name()),
-                chunk = &mut read => break chunk.context("receive MD frame")?,
+                chunk = incoming.recv() => break chunk.transpose().context("receive MD frame")?,
                 _ = heartbeat.tick(), if phase.ready() => writer.send(VIDEO_HEARTBEAT, &[]).await?,
                 command = commands.recv(), if phase.ready() => match command {
                     None => return Ok(()),
@@ -149,12 +174,21 @@ pub async fn run<T: Transport>(
                         &proto::authen_request(&format!("2.0;{nonce}")),
                     )
                     .await?;
-                phase = Phase::Challenge { mobile, nonce };
+                phase = Phase::Challenge {
+                    mobile,
+                    nonce,
+                    legal: false,
+                };
             }
-            MD_AUTHEN_RESULT => ensure!(
-                proto::decode_authen_result(body) == Some(true),
-                "MD rejected HU channel"
-            ),
+            MD_AUTHEN_RESULT => {
+                ensure!(
+                    proto::decode_authen_result(body) == Some(true),
+                    "MD rejected HU channel"
+                );
+                if let Phase::Challenge { legal, .. } = &mut phase {
+                    *legal = true;
+                }
+            }
             FEATURE_CONFIG_REQUEST => {
                 writer
                     .send(
@@ -164,14 +198,21 @@ pub async fn run<T: Transport>(
                     .await?
             }
             MD_AUTHEN_RESPONSE => {
-                let Phase::Challenge { mobile, nonce } = phase else {
+                let Phase::Challenge {
+                    mobile,
+                    nonce,
+                    legal,
+                } = phase
+                else {
                     anyhow::bail!("unexpected MD_AUTHEN_RESPONSE")
                 };
                 let expected = auth::answer_md5_v2(&mobile, &nonce);
-                let accepted = proto::decode_authen_response(body) == Some(expected.as_str());
+                let accepted =
+                    legal && proto::decode_authen_response(body) == Some(expected.as_str());
                 writer
                     .send(HU_AUTHEN_RESULT, &proto::authen_result(accepted))
                     .await?;
+                ensure!(legal, "missing MD_AUTHEN_RESULT during challenge");
                 ensure!(accepted, "invalid MD challenge response");
                 writer
                     .send(
@@ -185,7 +226,8 @@ pub async fn run<T: Transport>(
                 let Phase::Init(mobile) = phase else {
                     anyhow::bail!("unexpected VIDEO_ENCODER_INIT_DONE")
                 };
-                let video = proto::decode_video_encoder_info(body);
+                let video =
+                    proto::checked_video_encoder_info(body).context("invalid video format")?;
                 check_video(video)?;
                 writer.send(HU_VIDEO_ENCODER_START, &[]).await?;
                 phase = Phase::Playing;
@@ -204,7 +246,7 @@ pub async fn run<T: Transport>(
             }
             MEDIA_INIT | MEDIA_DATA | MEDIA_STOP | MEDIA_PAUSE | MEDIA_RESUME_PLAY
             | NAVI_TTS_INIT | NAVI_TTS_DATA | NAVI_TTS_END | VR_INIT | VR_DATA | VR_STOP
-                if phase.ready() =>
+                if !matches!(phase, Phase::Version | Phase::Identity) =>
             {
                 emit(Event::Audio(msg))
             }
@@ -227,6 +269,7 @@ enum Phase {
     Challenge {
         mobile: proto::MobileIdentity,
         nonce: String,
+        legal: bool,
     },
     Init(proto::MobileIdentity),
     Playing,
@@ -264,7 +307,7 @@ impl<W: Sender> Writer<W> {
             channel,
             body: frame::encode(channel, service, 0, body),
         };
-        time::timeout(self.timeout, self.tx.send(chunk))
+        time::timeout(self.timeout, self.tx.send_confirmed(chunk))
             .await
             .with_context(|| format!("HU write timed out for {service:#x}"))??;
         Ok(())
