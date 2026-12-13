@@ -3,7 +3,7 @@
 
 use openlife_proto::{
     frame::{self, Chunk, VIDEO},
-    transport::{Receiver, Sender, Transport},
+    transport::{Receiver, Sender, Transport, WriteCompletion},
 };
 use std::{
     future::poll_fn,
@@ -13,9 +13,9 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::AsyncWriteExt,
+    io::{AsyncWrite, AsyncWriteExt},
     net::{TcpListener, TcpStream},
-    sync::mpsc,
+    sync::{mpsc, oneshot},
     task::{JoinHandle, JoinSet},
     time::timeout,
 };
@@ -147,7 +147,37 @@ pub struct TcpReceiver {
 }
 
 pub struct TcpSender {
-    outgoing: Vec<mpsc::Sender<Vec<u8>>>,
+    outgoing: Vec<mpsc::Sender<WriteRequest>>,
+}
+
+struct WriteRequest {
+    body: Vec<u8>,
+    complete: Option<oneshot::Sender<io::Result<()>>>,
+}
+
+async fn write_frames(
+    mut writer: impl AsyncWrite + Unpin,
+    channel: u32,
+    mut pending: mpsc::Receiver<WriteRequest>,
+) -> io::Result<()> {
+    while let Some(request) = pending.recv().await {
+        let result = writer
+            .write_all(&request.body)
+            .await
+            .map_err(|e| channel_error("write", channel, e));
+        if let Some(complete) = request.complete {
+            // Keep the original error for the connection supervisor too.
+            let receipt = result
+                .as_ref()
+                .map(|_| ())
+                .map_err(|e| io::Error::new(e.kind(), e.to_string()));
+            if let Err(undelivered) = complete.send(receipt) {
+                tracing::debug!(channel, ?undelivered, "TCP write waiter cancelled");
+            }
+        }
+        result?;
+    }
+    Ok(())
 }
 
 impl Transport for Connection {
@@ -160,10 +190,10 @@ impl Transport for Connection {
         let mut outgoing = Vec::with_capacity(7);
         for (index, socket) in self.0.into_iter().enumerate() {
             let channel = index as u32 + 1;
-            let (mut reader, mut writer) = socket.into_split();
+            let (mut reader, writer) = socket.into_split();
             let depth = if channel == VIDEO { 2 } else { 16 };
             let (received, rx) = mpsc::channel(depth);
-            let (tx, mut pending) = mpsc::channel::<Vec<u8>>(depth);
+            let (tx, pending) = mpsc::channel(depth);
             workers.spawn(async move {
                 while let Some(chunk) = frame::read_inner(&mut reader, channel)
                     .await
@@ -186,15 +216,7 @@ impl Transport for Connection {
                 }
                 Ok(())
             });
-            workers.spawn(async move {
-                while let Some(body) = pending.recv().await {
-                    writer
-                        .write_all(&body)
-                        .await
-                        .map_err(|e| channel_error("write", channel, e))?;
-                }
-                Ok(())
-            });
+            workers.spawn(write_frames(writer, channel, pending));
             incoming.push(rx);
             outgoing.push(tx);
         }
@@ -249,21 +271,53 @@ impl Sender for TcpSender {
     /// Success means queued for the socket writer. Saturated video returns
     /// WouldBlock without queuing any bytes. Other channels apply backpressure.
     async fn send(&mut self, chunk: Chunk) -> io::Result<()> {
+        self.enqueue(chunk, None).await
+    }
+
+    async fn send_confirmed(&mut self, chunk: Chunk) -> io::Result<()> {
+        self.start_confirmed(chunk).await?.await
+    }
+
+    async fn start_confirmed(&mut self, chunk: Chunk) -> io::Result<WriteCompletion> {
+        let channel = chunk.channel;
+        let (complete, done) = oneshot::channel();
+        self.enqueue(chunk, Some(complete)).await?;
+        Ok(Box::pin(
+            async move { done.await.map_err(|_| closed(channel))? },
+        ))
+    }
+}
+
+fn closed(channel: u32) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::BrokenPipe,
+        format!("TCP channel {channel} closed"),
+    )
+}
+
+impl TcpSender {
+    async fn enqueue(
+        &self,
+        chunk: Chunk,
+        complete: Option<oneshot::Sender<io::Result<()>>>,
+    ) -> io::Result<()> {
         frame::validate_inner(chunk.channel, &chunk.body)?;
         let queue = &self.outgoing[chunk.channel as usize - 1];
-        let closed = || {
-            io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                format!("TCP channel {} closed", chunk.channel),
-            )
+        let request = WriteRequest {
+            body: chunk.body,
+            complete,
         };
         if chunk.channel == VIDEO {
-            queue.try_send(chunk.body).map_err(|e| match e {
+            queue.try_send(request).map_err(|e| match e {
                 mpsc::error::TrySendError::Full(_) => io::ErrorKind::WouldBlock.into(),
-                mpsc::error::TrySendError::Closed(_) => closed(),
+                mpsc::error::TrySendError::Closed(_) => closed(chunk.channel),
             })
         } else {
-            queue.send(chunk.body).await.map_err(|_| closed())
+            queue.send(request).await.map_err(|_| closed(chunk.channel))
         }
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/writer/mod.rs"]
+mod tests;

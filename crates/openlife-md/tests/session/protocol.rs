@@ -1,5 +1,5 @@
 use super::*;
-use crate::{link::Subscriptions, vehicle::Speed, NextTurn, TurnDetail, VehicleData};
+use crate::{vehicle::Speed, NextTurn, TurnDetail, VehicleData};
 
 #[tokio::test]
 async fn typed_events_reach_the_host_on_their_original_channels() {
@@ -61,14 +61,11 @@ async fn typed_events_reach_the_host_on_their_original_channels() {
     ));
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn navigation_and_metadata_have_independent_start_stop() {
     let (device, pipe) = tokio::io::duplex(65536);
     let watched = Watched {
-        offers: Subscriptions {
-            navigation: true,
-            media: true,
-        },
+        behavior: Some(Box::new(|| Box::new(navigation::Subscribed::with_media()))),
         ..Default::default()
     };
     let outlet = Arc::new(Outlet::new());
@@ -80,9 +77,11 @@ async fn navigation_and_metadata_have_independent_start_stop() {
         Arc::new(Report::new()),
         no_location(),
     );
-    let peer = tokio::spawn(async move {
+    let peer = async {
         let mut car = Car { pipe };
         car.introduce("20062100").await;
+        let session = watched.handle();
+        let change = |turn| HostCommand::Navigation(HostNavigation::TurnChanged(RouteId(1), turn));
         let mut turn = NextTurn {
             action: 1,
             next_turn: 7,
@@ -91,26 +90,29 @@ async fn navigation_and_metadata_have_independent_start_stop() {
             remaining_distance: 9,
             detail: TurnDetail::TimeSeconds(12),
         };
-        assert_eq!(sink.next_turn(turn.clone()), Err(turn.clone()));
+        session.send(change(turn.clone())).await.unwrap();
+        car.expect_silence(Duration::from_millis(10)).await;
         car.send(0x18045, &[8, 2, 18, 2, 8, 0]).await;
         car.ask(&[1]).await;
-        assert!(sink.next_turn(turn.clone()).is_err());
+        session.send(change(turn.clone())).await.unwrap();
+        car.expect_silence(Duration::from_millis(10)).await;
         car.send(0x18045, &module_list(&[0])).await;
         assert_eq!(
             car.ask(&[0, 1, 2]).await.body,
             [8, 3, 18, 4, 8, 0, 16, 1, 18, 4, 8, 1, 16, 0, 18, 4, 8, 2, 16, 1]
         );
         let show = turn.clone();
-        sink.next_turn(show.clone()).unwrap();
+        session.send(change(show.clone())).await.unwrap();
         turn.action = 2;
         turn.detail = TurnDetail::Icon(vec![10, 20]);
-        sink.next_turn(turn.clone()).unwrap();
+        session.send(change(turn.clone())).await.unwrap();
         assert_eq!(car.expect(0x10030).await.body, show.encode());
         assert_eq!(car.expect(0x10030).await.body, turn.encode());
         car.send(0x18046, &module_list(&[0])).await;
         car.send(0x18045, &module_list(&[2])).await;
         car.ask(&[2]).await;
-        assert!(sink.next_turn(turn.clone()).is_err());
+        session.send(change(turn.clone())).await.unwrap();
+        car.expect_silence(Duration::from_millis(10)).await;
         sink.playing(NowPlaying::Track(Track {
             song: Some("A".into()),
             ..Default::default()
@@ -125,13 +127,36 @@ async fn navigation_and_metadata_have_independent_start_stop() {
         }));
         car.expect_silence(Duration::from_millis(30)).await;
         turn.action = 3;
-        sink.next_turn(turn.clone()).unwrap();
+        session.send(change(turn.clone())).await.unwrap();
         assert_eq!(car.expect(0x10030).await.body, turn.encode());
-    });
-    run(device, &Machine::default(), None, &ports)
-        .await
-        .unwrap();
-    peer.await.unwrap();
+    };
+    let settings = Machine::default();
+    let (result, ()) = tokio::join!(run(device, &settings, None, &ports), peer);
+    result.unwrap();
+    let services: Vec<_> = watched
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|event| match event {
+            Event::Subscription { service, .. } => *service,
+            other => panic!("unexpected protocol event {other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        services,
+        [
+            HU_DATA_SUBSCRIBE,
+            HU_DATA_SUBSCRIBE_START,
+            HU_DATA_SUBSCRIBE,
+            HU_DATA_SUBSCRIBE_STOP,
+            HU_DATA_SUBSCRIBE_START,
+            HU_DATA_SUBSCRIBE,
+            HU_DATA_SUBSCRIBE_STOP,
+            HU_DATA_SUBSCRIBE_START,
+            HU_DATA_SUBSCRIBE,
+        ]
+    );
 }
 
 #[derive(Default)]

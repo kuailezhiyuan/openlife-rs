@@ -1,0 +1,210 @@
+use super::transport::{confirm_info, gated_info, Gated};
+use super::*;
+use crate::SessionEvent::{Tick, TtsEnded, TtsStarting};
+use std::time::Instant as Deadline;
+
+struct DelayedPrompt {
+    deadline: Option<Deadline>,
+    events: Arc<Mutex<Vec<SessionEvent>>>,
+}
+
+impl SessionBehavior for DelayedPrompt {
+    fn on_event(&mut self, now: Deadline, event: SessionEvent) -> Vec<SessionAction> {
+        let actions = match event {
+            TtsStarting => {
+                assert!(self
+                    .deadline
+                    .replace(now + Duration::from_millis(100))
+                    .is_none());
+                vec![SessionAction::SetNaviModule(
+                    crate::NavigationStatus::Running,
+                )]
+            }
+            Tick { .. } => {
+                assert!(now >= self.deadline.take().unwrap());
+                vec![SessionAction::EmitTtsInit]
+            }
+            TtsEnded => vec![SessionAction::SetNaviModule(crate::NavigationStatus::Idle)],
+            _ => return Vec::new(),
+        };
+        self.events.lock().unwrap().push(event);
+        actions
+    }
+
+    fn next_deadline(&self) -> Option<Deadline> {
+        self.deadline
+    }
+}
+
+fn delayed_prompt(events: Arc<Mutex<Vec<SessionEvent>>>) -> Watched {
+    Watched {
+        behavior: Some(Box::new(move || {
+            Box::new(DelayedPrompt {
+                deadline: None,
+                events: events.clone(),
+            })
+        })),
+        ..Default::default()
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn delayed_init_holds_the_first_pcm_and_explicit_end_or_silence_closes_once() {
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let watched = delayed_prompt(events.clone());
+    let ports = ports(
+        Arc::new(Outlet::new()),
+        &watched,
+        home(),
+        Arc::new(Report::new()),
+        no_location(),
+    );
+    let sink = ports.outlet.sink();
+    let (device, pipe) = tokio::io::duplex(65536);
+    let settings = Machine::default();
+    let peer = async move {
+        let mut car = Car { pipe };
+        car.introduce("20062100").await;
+        sink.navi(Navi::Format {
+            rate: 24000,
+            channels: 1,
+        });
+        for explicit in [true, false] {
+            let start = Instant::now();
+            for n in [1, 2] {
+                sink.navi(Navi::Pcm {
+                    timestamp_ms: n,
+                    data: vec![n as u8, 0],
+                });
+            }
+            if explicit {
+                sink.navi(Navi::Ended);
+            }
+            assert_eq!(
+                car.expect(MODULE_STATUS).await.body,
+                proto::module_status(proto::NAVI_MODULE, proto::NAVI_RUNNING)
+            );
+            car.ask(&[0]).await;
+            car.expect_silence(Duration::from_millis(99)).await;
+            assert_eq!(
+                car.expect(NAVI_TTS_INIT).await.body,
+                proto::media_init(24000, 1)
+            );
+            assert_eq!(start.elapsed(), Duration::from_millis(100));
+            for n in [1, 2] {
+                let pcm = car.expect(NAVI_TTS_DATA).await;
+                assert_eq!(pcm.timestamp_ms, Some(n));
+                assert_eq!(pcm.body, [n as u8, 0]);
+            }
+            car.expect(NAVI_TTS_END).await;
+            assert_eq!(
+                start.elapsed(),
+                Duration::from_millis(if explicit { 100 } else { 800 })
+            );
+            assert_eq!(
+                car.expect(MODULE_STATUS).await.body,
+                proto::module_status(proto::NAVI_MODULE, proto::NAVI_IDLE)
+            );
+            sink.navi(Navi::Ended);
+            car.expect_silence(Duration::from_millis(10)).await;
+        }
+    };
+    let (result, ()) = tokio::join!(run(device, &settings, None, &ports), peer);
+    result.unwrap();
+    assert_eq!(
+        *events.lock().unwrap(),
+        [
+            TtsStarting,
+            Tick {
+                video_queue_empty: true
+            },
+            TtsEnded,
+            TtsStarting,
+            Tick {
+                video_queue_empty: true
+            },
+            TtsEnded,
+        ]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn due_tts_init_waits_for_the_navigation_module_write() {
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let watched = delayed_prompt(events.clone());
+    let ports = ports(
+        Arc::new(Outlet::new()),
+        &watched,
+        home(),
+        Arc::new(Report::new()),
+        no_location(),
+    );
+    let sink = ports.outlet.sink();
+    let (device, pipe) = tokio::io::duplex(65536);
+    let (tx, mut gates) = tokio::sync::mpsc::channel(1);
+    let settings = Machine::default();
+    let peer = async move {
+        let mut car = Car { pipe };
+        let info = gated_info(&mut car, &mut gates).await;
+        confirm_info(&mut car, info).await;
+        sink.navi(Navi::Pcm {
+            timestamp_ms: 7,
+            data: vec![1, 2],
+        });
+        assert_eq!(
+            car.expect(MODULE_STATUS).await.body,
+            proto::module_status(proto::NAVI_MODULE, proto::NAVI_RUNNING)
+        );
+        let module = gates.recv().await.unwrap();
+        car.expect_silence(Duration::from_millis(150)).await;
+        assert!(matches!(
+            &events.lock().unwrap()[..],
+            [TtsStarting, Tick { .. }]
+        ));
+        module.send(Ok(())).unwrap();
+        car.expect(NAVI_TTS_INIT).await;
+        assert_eq!(car.expect(NAVI_TTS_DATA).await.body, [1, 2]);
+    };
+    let (result, ()) = tokio::join!(
+        run_transport(Gated(device, tx), &settings, None, &ports),
+        peer
+    );
+    result.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn initial_module_report_preserves_a_prompt_started_during_the_greeting_delay() {
+    let watched = delayed_prompt(Arc::default());
+    let ports = ports(
+        Arc::new(Outlet::new()),
+        &watched,
+        home(),
+        Arc::new(Report::new()),
+        no_location(),
+    );
+    let sink = ports.outlet.sink();
+    let settings = Machine::default();
+    let (device, pipe) = tokio::io::duplex(65536);
+    let peer = async move {
+        let mut car = Car { pipe };
+        car.greet(2).await;
+        let start = Instant::now();
+        sink.navi(Navi::Pcm {
+            timestamp_ms: 1,
+            data: vec![1, 2],
+        });
+        assert_eq!(
+            car.expect(MODULE_STATUS).await.body,
+            proto::module_status(proto::NAVI_MODULE, proto::NAVI_RUNNING)
+        );
+        car.expect(NAVI_TTS_INIT).await;
+        car.expect(NAVI_TTS_DATA).await;
+        assert_eq!(
+            car.expect(MODULE_STATUS).await.body,
+            proto::module_statuses(&[(1, 0), (2, 1), (3, 0), (4, 0), (6, 0), (8, 0), (9, 0)])
+        );
+        assert_eq!(start.elapsed(), Duration::from_millis(500));
+    };
+    let (result, ()) = tokio::join!(run(device, &settings, None, &ports), peer);
+    result.unwrap();
+}

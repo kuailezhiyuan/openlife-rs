@@ -168,11 +168,7 @@ pub fn protocol_version_match_status(match_status: i32) -> Vec<u8> {
 /// There is one value, and the reference sends it.
 pub const MATCH: i32 = 1;
 
-/// What we claim to be in `MSG_CMD_MD_INFO`.
-///
-/// `CarlifeDeviceInfo` is twenty-three optional fields. Only the ones the
-/// reference implementations fill in are offered; the car treats all of them as
-/// optional, so leaving the rest out is not a shortcut.
+/// The basic device fields in `MSG_CMD_MD_INFO`.
 #[derive(Debug, Clone, Default)]
 pub struct DeviceInfo {
     pub os: String,
@@ -184,11 +180,38 @@ pub struct DeviceInfo {
 }
 
 pub fn device_info(info: &DeviceInfo) -> Vec<u8> {
+    encode_device_info(info, "", "")
+}
+
+/// The identity advertised in MD_INFO and used to answer a v2 challenge.
+/// Field mapping follows HeadSwap c531d54507fc512badfcce82034ef62d53f6cf6b,
+/// `Handshake.kt` and `ProtocolHandshake.kt`.
+#[derive(Debug, Clone, Default)]
+pub struct MobileIdentity {
+    pub device: DeviceInfo,
+    pub sdk: String,
+    pub manufacturer: String,
+    pub carlife_version: String,
+    pub carlife_type: i32,
+}
+
+impl MobileIdentity {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = encode_device_info(&self.device, &self.manufacturer, &self.sdk);
+        put_str(&mut out, 24, &self.carlife_version);
+        put_int(&mut out, 25, self.carlife_type);
+        out
+    }
+}
+
+fn encode_device_info(info: &DeviceInfo, manufacturer: &str, sdk: &str) -> Vec<u8> {
     let mut out = Vec::new();
     put_str(&mut out, 1, &info.os);
     put_str(&mut out, 4, &info.brand);
+    put_str(&mut out, 13, manufacturer);
     put_str(&mut out, 14, &info.model);
     put_str(&mut out, 19, &info.release);
+    put_str(&mut out, 20, sdk);
     if info.sdk_int != 0 {
         put_int(&mut out, 21, info.sdk_int);
     }
@@ -382,8 +405,7 @@ pub fn module_statuses(states: &[(i32, i32)]) -> Vec<u8> {
 /// one, so its state is only ever the idle one — see `modules_at_rest`.
 pub const PHONE_MODULE: i32 = 1;
 
-/// `CARLIFE_NAVI_MODULE_ID`: the navigation module. Nothing here guides a route,
-/// so its state is only ever the idle one — see `modules_at_rest`.
+/// `CARLIFE_NAVI_MODULE_ID`: the navigation module.
 pub const NAVI_MODULE: i32 = 2;
 
 /// `CARLIFE_MUSIC_MODULE_ID`: the module playing the song, whose state follows
@@ -405,9 +427,11 @@ pub const VR_RUNNING: i32 = 1;
 pub const MUSIC_IDLE: i32 = 0;
 pub const MUSIC_RUNNING: i32 = 1;
 
-/// `NaviState.IDLE`: a navigation that is not running, which is the only state
-/// this side has anything to say about a navigation module.
+/// `NaviState.IDLE`: no active navigation.
 pub const NAVI_IDLE: i32 = 0;
+
+/// `NaviState.RUNNING`: navigation is active.
+pub const NAVI_RUNNING: i32 = 1;
 
 /// `PhoneState.IDLE` and `VRState.IDLE`: the state the two modules above are in
 /// whenever this side has anything to say about them.
@@ -544,17 +568,39 @@ pub fn decode_protocol_version(body: &[u8]) -> (i32, i32) {
     )
 }
 
-/// The car's `randomValue` from `MSG_CMD_HU_AUTHEN_REQUEST`.
-///
-/// A string, not bytes: the reference builds it as `"<random>_<minimum phone
-/// version>"` and the device is expected back with it encrypted.
-pub fn decode_authen_request(body: &[u8]) -> Option<&str> {
-    str_of(body, 1)
+/// Require exactly one major and one minor before accepting a handshake.
+/// Unknown fields are allowed, but the entire message must decode.
+pub fn checked_protocol_version(mut body: &[u8]) -> Option<(i32, i32)> {
+    let (mut major, mut minor) = (None, None);
+    while !body.is_empty() {
+        match reader::next(&mut body)? {
+            (1, reader::Value::Int(n)) if major.is_none() => major = Some(i32::try_from(n).ok()?),
+            (2, reader::Value::Int(n)) if minor.is_none() => minor = Some(i32::try_from(n).ok()?),
+            (1 | 2, _) => return None,
+            _ => continue,
+        }
+    }
+    Some((major.filter(|n| *n > 0)?, minor?))
+}
+
+/// A single UTF-8 `randomValue` from `MSG_CMD_HU_AUTHEN_REQUEST`.
+pub fn decode_authen_request(mut body: &[u8]) -> Option<&str> {
+    let mut challenge = None;
+    while !body.is_empty() {
+        match reader::next(&mut body)? {
+            (1, reader::Value::Bytes(bytes)) if challenge.is_none() => {
+                challenge = Some(std::str::from_utf8(bytes).ok()?);
+            }
+            (1, _) => return None,
+            _ => continue,
+        }
+    }
+    challenge
 }
 
 /// The car's verdict from `MSG_CMD_HU_AUTHEN_RESULT`.
 pub fn decode_authen_result(body: &[u8]) -> Option<bool> {
-    int_of(body, 1).map(|value| value != 0)
+    Reader::parse(body)?.uint(1).map(|value| value != 0)
 }
 
 /// `MSG_CMD_HU_STATISTIC_INFO`: who the car thinks it is talking to. Nothing

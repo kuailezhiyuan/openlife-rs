@@ -15,5 +15,13 @@ pub mod session;
 
 #[cfg(all(target_os = "linux", feature = "functionfs"))]
 pub use functionfs::Md;
+pub use link::Subscriptions;
 pub use openlife_proto::*;
+pub use outlet::{VideoAdmission, VideoQueueSnapshot};
 pub use ports::Ports;
+pub use session::audio::{AudioCommand, VrStatus};
+pub use session::behavior::{
+    HostCommand, HostNavigation, KeyframeReason, NavigationStatus, RouteId, SessionAction,
+    SessionBehavior, SessionEvent, SessionHandle, StandardBehavior, VideoEncoderState,
+};
+pub use session::handshake::{HandshakeEvent, HandshakeStep};

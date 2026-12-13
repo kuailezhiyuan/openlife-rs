@@ -1,9 +1,9 @@
 //! One mobile-device session. The peer speaks first. Transport backends
 //! supply complete messages, whether the channels share a pipe or not.
 //!
-//! The order of the messages, the ids and the field numbers all come from the
-//! car's own library and the official guide; see the plan for the table and the
-//! citations. One thing is deliberately incomplete:
+//! A valid VERSION starts the phone greeting and schedules the module report.
+//! Statistics trigger the channel verdict, feature request and vehicle subscription.
+//! The session behavior can select an alternate order before connection.
 //!
 //! * **Touch and panel keys go one way.** They arrive on the sixth channel and
 //!   are turned into the commands the CarPlay side already knows how to send;
@@ -12,7 +12,7 @@
 //! The car's authentication challenge is answered, and the car is judged in turn,
 //! by `auth`; what that needs and what happens without it is documented there.
 
-use openlife_proto::transport::{Multiplexed, Receiver, Sender, Transport};
+use openlife_proto::transport::{Multiplexed, Receiver, Sender, Transport, WriteCompletion};
 use std::fmt::Write as _;
 use std::sync::Arc;
 use std::time::Duration;
@@ -26,17 +26,27 @@ use tokio::time::Instant;
 
 use crate::channels::ChannelEntry;
 use crate::gps;
+pub(crate) mod audio;
+pub(crate) mod behavior;
+pub(crate) mod handshake;
+use handshake::HandshakeEvent;
 mod subscriptions;
+mod writes;
 use crate::link::{Event, Location};
 use crate::machine::Machine;
 use crate::outlet::{Frame, Video};
 use crate::ports::Ports;
 use crate::report::{Geometry, Physical, Report, Statistic};
+use behavior::{
+    HostCommand, KeyframeReason, NavigationStatus, SessionAction, SessionBehavior, SessionEvent,
+    SessionHandle, VideoEncoderState,
+};
 use openlife_proto::auth;
 use openlife_proto::media::{Media, Navi, Voice};
 use openlife_proto::now_playing::{NowPlaying, Track};
 use openlife_proto::press::{Command, TouchContact, PHONE_DROP, PHONE_HOOK_SWITCH, PHONE_MUTE};
 use openlife_proto::{frame, names, proto};
+use writes::{Pending, Writes};
 
 use openlife_proto::service::*;
 
@@ -66,13 +76,6 @@ const PROBE_QUIET: Duration = Duration::from_secs(2);
 /// How long the probe's write is waited on. A host that is reading the endpoint
 /// takes it in one transfer; one that is not never does.
 const PROBE_WAIT: Duration = Duration::from_secs(1);
-
-/// How often the phone may be asked for a keyframe.
-///
-/// A car that restarts the encoder in quick succession would ask once per
-/// restart, and every one of those is a request the phone answers by encoding a
-/// picture that cannot be delivered either.
-const KEYFRAME_INTERVAL: Duration = Duration::from_secs(2);
 
 /// How long silence on the navigation channel may last before the car is told
 /// the prompt is over.
@@ -131,33 +134,26 @@ pub(crate) async fn serve(
     ports: &Ports<'_>,
     set_clock: Option<fn(u64)>,
 ) -> Result<()> {
-    // A session is what drains the bridge, so it takes all four receiving halves
-    // for as long as it runs: one channel carries pictures, two the phone's
-    // sound — the music and the navigation prompt — and the last what the phone
-    // is playing. The car unplugged and plugged back in is a new session and a
-    // new call to this function, which is why the halves are given back on the
-    // way out rather than dropped with everything else.
     // A panel that has just been plugged in has no song on it: what the last
     // session was showing belongs to a car that is no longer here, and the page
     // would otherwise go on showing it.
     ports.report.song_cleared();
-    // Whether the phone has a screen stream open, which decides whether a
-    // keyframe can be asked for at all. It is the sink's own state, watched
-    // rather than copied: the stream opens and closes on the other side of the
-    // bridge.
-    //
-    // The keyframe requests are the video queue's: it drops a picture when it
-    // has no room for one, and what follows that picture cannot be decoded, so
-    // the phone is asked for a new starting point. Watched rather than read
-    // once, because the drops happen on the other side of the bridge too.
+    ports.report.with(|s| {
+        let car = &mut s.carlife;
+        car.protocol = None;
+        car.statistic = None;
+        car.channel_legal = None;
+        car.challenge = None;
+        car.challenge_answered = None;
+        car.accepted = None;
+    });
+    // Claim the queue and its drop notifications together on each connection.
     let outlet = &ports.outlet;
-    let video = outlet.take_video();
+    let (video, mut keyframes) = outlet.take_video_with_requests().unzip();
     if video.is_none() {
         tracing::warn!("carlife.video_source_taken action=heartbeat_only");
     }
-    let phone_screen = video.as_ref().map(|_| outlet.streaming());
-    let mut keyframes = video.as_ref().map(|_| outlet.keyframe_requests());
-    let mut feeds = Feeds {
+    let feeds = Feeds {
         outlet,
         media: video.as_ref().and_then(|_| outlet.take_media()),
         navi: video.as_ref().and_then(|_| outlet.take_navi()),
@@ -174,25 +170,32 @@ pub(crate) async fn serve(
     });
     tokio::pin!(incoming);
 
+    let behavior = ports.delegate.behavior();
+    let (handle, host_rx) = SessionHandle::channel();
     let mut session = Session {
-        subscriptions: subscriptions::State::new(ports.delegate.subscriptions()),
+        feeds: Some(feeds),
+        host_rx,
+        writes: Writes::default(),
+        streaming: outlet.streaming(),
+        subscriptions: subscriptions::State::new(behavior.subscriptions()),
+        behavior,
         writer,
         set_clock,
         settings,
         ports,
-        car_channel: None,
         channel_touched: None,
-        screen_in_force: None,
+        init_format: None,
+        current_fps: FALLBACK.2,
         channel_entry: ChannelEntry::default(),
         started_at: None,
-        keyframe_asked: None,
         media_format: None,
         navi_format: None,
-        navi_open: false,
-        nav_deadline: None,
+        prompt: Prompt::Closed,
         voice_format: None,
         voice_open: false,
         mic_recording: false,
+        vr_module: proto::MODULE_IDLE,
+        navi_module: proto::NAVI_IDLE,
         track: Track::default(),
         art: None,
         // Nothing is known about where the song is until the phone says, and
@@ -200,8 +203,8 @@ pub(crate) async fn serve(
         playhead: None,
         progress_sent: None,
         media_streaming: false,
-        // Built in beside the icon and the page, so the same key answers every
-        // session — a car plugged out and back in finds what the first one did.
+        identity: ports.delegate.mobile_identity(settings),
+        modules_due: None,
         auth,
         next_tick: Instant::now(),
         position_seen: false,
@@ -213,12 +216,15 @@ pub(crate) async fn serve(
         // fix that arrives before it would not be subscribed to anyway.
         gcj02: false,
         car_version: None,
-        location: ports.location.clone(),
+        car_channel: None,
         up: false,
+        location: ports.location.clone(),
         last_touch: None,
-        phone_screen,
         status: ports.report.clone(),
     };
+
+    ports.delegate.connected(handle);
+    session.observe_stream().await?;
 
     // A car that has configured the pipe and then said nothing is either one
     // that never opened it or one that is waiting for this side to speak first,
@@ -232,36 +238,148 @@ pub(crate) async fn serve(
     // clock rather than the video one's, and a session whose picture is paused
     // still has a song playing behind the panel.
     let mut progress_at = Instant::now() + PROGRESS_PERIOD;
+    const INPUT_QUOTA: usize = 8;
+    let mut incoming_due = 0;
+    let mut host_due = 0;
+    let mut inbound_while_waiting = 0;
+    let mut waiting_navigation = None;
+    let mut host_open = true;
+    let mut host_voice = false;
+    enum Dispatch {
+        Incoming(Option<std::io::Result<frame::Chunk>>),
+        Host(Option<HostCommand>),
+        ModulesDue,
+        Tick,
+        Greeted(Result<std::vec::IntoIter<handshake::HandshakeStep>>),
+        AudioWritten(Result<audio::AfterWrite>),
+        ModuleWritten(Result<()>),
+        PromptEnded(Result<()>),
+    }
 
     loop {
+        let feeds = session.feeds.as_mut().expect("live session owns its feeds");
         let deadline = session.next_tick;
-        let prompt_idle = session.nav_deadline;
+        let prompt_idle = match session.prompt {
+            Prompt::Playing { deadline } => Some(deadline),
+            _ => None,
+        };
+        let modules_due = session.modules_due.as_ref().map(|(at, _)| *at);
+        let plugin_deadline = session.behavior.next_deadline().map(Instant::from_std);
+        let poll_host = host_open
+            && session.up
+            && waiting_navigation.is_none()
+            && session.writes.greeting.is_none()
+            && session.writes.audio.is_none()
+            && session.writes.module.is_none();
+        // Count only inputs processed while the timer is due. Traffic before
+        // the deadline must not use up the budget for a queued STOP or cancel.
+        let due = plugin_deadline.is_some_and(|at| at <= Instant::now());
+        if !due {
+            incoming_due = 0;
+            host_due = 0;
+        }
+        // A queued host cancellation is still ahead of Tick while the
+        // preceding FIFO write is pending. Its completion wakes this loop.
+        let defer_tick = !poll_host
+            && session.up
+            && host_due < INPUT_QUOTA
+            && (waiting_navigation.is_some() || !session.host_rx.is_empty());
         tokio::select! {
-            turn = session.subscriptions.next_turn() => {
-                session.send(NEXT_TURN,&turn?.encode()).await?;
+            changed = session.streaming.changed() => {
+                changed.context("screen stream publisher disconnected")?;
+                session.observe_stream().await?;
             }
-            arriving = incoming.next() => match arriving {
-                Some(Ok(chunk)) => session.handle(chunk).await?,
-                Some(Err(e)) => return Err(e.into()),
-                None => return Ok(()),
+            // Let buffered STOPs precede commands, but give a waiting command
+            // a turn even if the inbound channel stays continuously readable.
+            next = async {
+                tokio::select! {
+                    biased;
+                    steps = Pending::finish(&mut session.writes.greeting) => Dispatch::Greeted(steps),
+                    written = Pending::finish(&mut session.writes.audio) => Dispatch::AudioWritten(written),
+                    written = Pending::finish(&mut session.writes.module) => Dispatch::ModuleWritten(written),
+                    written = Pending::finish(&mut session.writes.tts_end) => Dispatch::PromptEnded(written),
+                    _ = wait_until(modules_due) => Dispatch::ModulesDue,
+                    arriving = incoming.next(), if (defer_tick || incoming_due < INPUT_QUOTA) && (!poll_host || inbound_while_waiting < INPUT_QUOTA) => Dispatch::Incoming(arriving),
+                    command = session.host_rx.recv(), if poll_host && host_due < INPUT_QUOTA => Dispatch::Host(command),
+                    _ = wait_until(plugin_deadline), if !defer_tick => Dispatch::Tick,
+                }
+            } => match next {
+                Dispatch::Greeted(steps) => session.run_handshake(steps?).await?,
+                Dispatch::AudioWritten(result) => session.audio_written(result?).await?,
+                Dispatch::ModuleWritten(result) => {
+                    result?;
+                    session.flush_actions().await?;
+                }
+                Dispatch::PromptEnded(result) => {
+                    result?;
+                    session.dispatch(SessionEvent::TtsEnded).await?;
+                }
+                Dispatch::Tick => {
+                    // A command may have arrived while the timer slept and
+                    // the blocked FIFO was not being polled.
+                    if !poll_host && session.up && host_due < INPUT_QUOTA && !session.host_rx.is_empty() {
+                        continue;
+                    }
+                    incoming_due = 0;
+                    host_due = 0;
+                    let video_queue_empty = feeds.video.as_ref().is_none_or(|v| v.snapshot().queued_frames == 0);
+                    session.dispatch(SessionEvent::Tick { video_queue_empty }).await?;
+                }
+                Dispatch::ModulesDue => {
+                    session.initial_modules().await?;
+                    session.dispatch(SessionEvent::Ready).await?;
+                    if let Some(nav) = waiting_navigation.take() {
+                        session.dispatch(SessionEvent::Host(nav)).await?;
+                    }
+                }
+                Dispatch::Incoming(Some(Ok(chunk))) => {
+                    incoming_due += usize::from(due);
+                    if poll_host && !session.host_rx.is_empty() {
+                        inbound_while_waiting += 1;
+                    }
+                    session.handle(chunk).await?;
+                }
+                Dispatch::Incoming(Some(Err(e))) => return Err(e.into()),
+                Dispatch::Incoming(None) => return Ok(()),
+                Dispatch::Host(command) => {
+                    host_due += usize::from(due);
+                    inbound_while_waiting = 0;
+                    match command {
+                        Some(HostCommand::Audio(command)) => {
+                            if !command.validate() {
+                                continue;
+                            }
+                            if !host_voice {
+                                session.close_voice().await?;
+                                host_voice = true;
+                            }
+                            session.audio_command(command).await?;
+                        }
+                        Some(HostCommand::Navigation(nav)) if modules_due.is_some() => waiting_navigation = Some(nav),
+                        Some(HostCommand::Navigation(nav)) => session.dispatch(SessionEvent::Host(nav)).await?,
+                        None => host_open = false,
+                    }
+                }
             },
-            // A picture from the CarPlay side, written straight through. It is
-            // not put on the tick: the phone's encoder decides how often frames
-            // come, and holding them back to a schedule of our own would only
-            // add delay. The queue it came from keeps the newest pictures and
-            // drops older ones to do it, so what arrives here is never stale.
-            frame = recv_video(&mut feeds.video) => {
-                session.send_video(frame).await?;
-            },
+            // TCP admission is not a completed write. Keep the confirmation
+            // in this loop so a slow video socket cannot block other channels.
+            current = Pending::finish(&mut session.writes.idr) => {
+                if current? {
+                    session.dispatch(SessionEvent::VideoIdrSent).await?;
+                }
+            }
+            frame = recv_video(&mut feeds.video), if session.writes.idr.is_none() => {
+                session.writes.idr = session.send_video(frame).await?.map(Pending::idr);
+            }
             // A picture the queue had no room for went, so the ones behind it
             // cannot be decoded: the phone is asked to start again. The request
-            // is what turns a burst of drops into one, and it is skipped when
-            // there is no stream to ask on.
-            _ = keyframe_requested(&mut keyframes) => session.request_keyframe().await,
+            // coalesces a burst of drops. The built-in handler skips requests
+            // when there is no stream to ask on.
+            _ = keyframe_requested(&mut keyframes) => session.request_keyframe(KeyframeReason::QueueDrop).await?,
             // The phone's sound, on the media channel. Written as it arrives,
             // like the pictures and for the same reason: the phone is what
             // decides when it plays.
-            item = recv_media(&mut feeds.media) => match item {
+            item = recv_feed(&mut feeds.media) => match item {
                 Some(item) => {
                     session.send_media(item).await?;
                 }
@@ -271,22 +389,15 @@ pub(crate) async fn serve(
             // The prompt, on the channel the car keeps for speech. Written as it
             // arrives for the same reason as the music, but the end of it is
             // also decided here: see `TTS_IDLE`.
-            item = recv_navi(&mut feeds.navi) => match item {
-                Some(item) => {
-                    session.send_navi(item).await?;
-                }
-                // The CarPlay side has gone; there is nothing left to say.
+            item = recv_feed(&mut feeds.navi), if session.writes.tts_end.is_none() && !matches!(session.prompt, Prompt::Buffered { .. }) => match item {
+                Some(item) => session.send_navi(item).await?,
                 None => feeds.navi = None,
             },
-            // The prompt has been quiet long enough that it is over. This is the
-            // branch that puts the music back on a head unit that paused it.
-            _ = prompt_idle_after(prompt_idle) => {
-                session.close_navi().await?;
-            },
+            _ = wait_until(prompt_idle) => session.close_navi().await?,
             // The voice channel: what the assistant says, and what the other end
             // of a call says. Written as it arrives, like the three above —
             // there is no idle timeout, because silence in a call is silence.
-            item = recv_voice(&mut feeds.voice) => match item {
+            item = recv_feed(&mut feeds.voice), if !host_voice => match item {
                 Some(item) => {
                     session.send_voice(item).await?;
                 }
@@ -297,7 +408,7 @@ pub(crate) async fn serve(
             // arrives, like the three above: the phone is what decides when the
             // song changes, and what the car is told is the whole of what is
             // known, so a message says only what the phone has said.
-            said = recv_playing(&mut feeds.playing) => match said {
+            said = recv_feed(&mut feeds.playing) => match said {
                 Some(item) => {
                     session.send_playing(item).await?;
                 }
@@ -323,9 +434,8 @@ pub(crate) async fn serve(
                 session.send_progress().await?;
                 progress_at = Instant::now() + PROGRESS_PERIOD;
             }
-            // Nothing from the car since the pipe opened, and the handshake
-            // has not got as far as `up`. See `probe`.
-            _ = tokio::time::sleep_until(probe_at), if !probed && !session.up => {
+            // No version has been accepted since the pipe opened. See `probe`.
+            _ = tokio::time::sleep_until(probe_at), if !probed && session.car_version.is_none() && !session.up => {
                 probed = true;
                 session.probe().await?;
             }
@@ -346,9 +456,6 @@ struct Feeds<'a> {
 
 impl Drop for Feeds<'_> {
     fn drop(&mut self) {
-        if self.video.is_some() {
-            self.outlet.return_video();
-        }
         if let Some(rx) = self.media.take() {
             self.outlet.return_media(rx);
         }
@@ -361,6 +468,10 @@ impl Drop for Feeds<'_> {
         if let Some(rx) = self.playing.take() {
             self.outlet.return_playing(rx);
         }
+        // Taking video grants access to all feeds. Release that gate last.
+        if self.video.is_some() {
+            self.outlet.return_video();
+        }
     }
 }
 
@@ -369,10 +480,6 @@ impl<W: Sender> Drop for Session<'_, W> {
         // The car has gone, and its position went with it: a phone still connected
         // to us would otherwise keep using the last place the car was.
         self.take_back_from_phone();
-        if self.up {
-            self.ports.delegate.session(false);
-            tracing::info!("carlife.session_over action=close_carplay");
-        }
         // A session that has ended is not one that is running, and the page has to
         // say so: an encoder left "running" after the car has gone is the one thing
         // on it that would be actively wrong rather than merely stale.
@@ -385,6 +492,13 @@ impl<W: Sender> Drop for Session<'_, W> {
             s.carlife.gps = None;
             s.carlife.speed = None;
         });
+        // Both the close waiter and session(false) may reconnect immediately.
+        self.feeds = None;
+        self.host_rx.close();
+        if self.up {
+            self.ports.delegate.session(false);
+            tracing::info!("carlife.session_over action=close_carplay");
+        }
     }
 }
 
@@ -506,44 +620,18 @@ async fn keyframe_requested(requests: &mut Option<watch::Receiver<u64>>) {
     }
 }
 
-/// The same, for the media channel.
-async fn recv_media(media: &mut Option<mpsc::Receiver<Media>>) -> Option<Media> {
-    match media {
+/// An unclaimed feed stays out of the select loop.
+async fn recv_feed<T>(feed: &mut Option<mpsc::Receiver<T>>) -> Option<T> {
+    match feed {
         Some(rx) => rx.recv().await,
         None => std::future::pending().await,
     }
 }
 
-/// The same, for the navigation channel.
-async fn recv_navi(navi: &mut Option<mpsc::Receiver<Navi>>) -> Option<Navi> {
-    match navi {
-        Some(rx) => rx.recv().await,
-        None => std::future::pending().await,
-    }
-}
-
-/// The same, for the voice channel.
-async fn recv_voice(voice: &mut Option<mpsc::Receiver<Voice>>) -> Option<Voice> {
-    match voice {
-        Some(rx) => rx.recv().await,
-        None => std::future::pending().await,
-    }
-}
-
-/// Waits for the moment a prompt that has gone quiet is taken as over, or never
-/// when none is waiting — the same trick the three above use to keep a branch
-/// in the loop without a second code path.
-async fn prompt_idle_after(deadline: Option<Instant>) {
+/// An absent deadline leaves the select branch disabled.
+async fn wait_until(deadline: Option<Instant>) {
     match deadline {
         Some(at) => tokio::time::sleep_until(at).await,
-        None => std::future::pending().await,
-    }
-}
-
-/// The same, for what the phone is playing.
-async fn recv_playing(playing: &mut Option<mpsc::Receiver<NowPlaying>>) -> Option<NowPlaying> {
-    match playing {
-        Some(rx) => rx.recv().await,
         None => std::future::pending().await,
     }
 }
@@ -563,26 +651,33 @@ struct Playhead {
     moving: bool,
 }
 
+// While a behavior defers INIT, keep just the first PCM frame here and
+// leave subsequent frames in the bounded Ch4 feed.
+enum Prompt {
+    Closed,
+    Buffered { timestamp_ms: u32, data: Vec<u8> },
+    Playing { deadline: Instant },
+}
+
 struct Session<'a, W: Sender> {
+    behavior: Box<dyn SessionBehavior>,
+    host_rx: mpsc::Receiver<HostCommand>,
+    writes: Writes,
+    streaming: watch::Receiver<bool>,
+    feeds: Option<Feeds<'a>>,
     subscriptions: subscriptions::State,
     set_clock: Option<fn(u64)>,
     writer: W,
     settings: &'a Machine,
     /// Everything the session needs from the program it runs in.
     ports: &'a Ports<'a>,
-    /// The same number, kept here until the car has been told what a phone makes
-    /// of it. The two are not the same moment: the number arrives with the
-    /// statistics and the verdict goes out after `MD_INFO`, which is the order a
-    /// phone sends them in.
-    car_channel: Option<String>,
     /// When the video channel last carried anything at all. With pictures
     /// arriving on their own clock, this is what decides whether the heartbeat
     /// still has a job to do.
     channel_touched: Option<Instant>,
-    /// The screen the channel carries, once the car has named one: what the file,
-    /// the table and the car add up to, written here rather than kept beside the
-    /// car's, so everything downstream reads one field.
-    screen_in_force: Option<proto::VideoEncoderInfo>,
+    /// Repeated INIT replays the first reply even after a rate change.
+    init_format: Option<proto::VideoEncoderInfo>,
+    current_fps: i32,
     /// What the channel table says about the screen behind this car's number,
     /// once that number has arrived: the size the phone is asked for, when the
     /// table preconfigures one. Nothing has been said yet, so nothing is assumed
@@ -591,9 +686,6 @@ struct Session<'a, W: Sender> {
     /// When the encoder started, which is what the video channel's timestamps
     /// are measured from.
     started_at: Option<Instant>,
-    /// When the phone was last asked for a keyframe. Nothing is asked for while
-    /// this is younger than `KEYFRAME_INTERVAL`.
-    keyframe_asked: Option<Instant>,
     /// The format the car has been told the media channel's samples are in, once
     /// it has been told. A stream that opens with the same one is not worth a
     /// second message: nothing about it has changed.
@@ -602,13 +694,7 @@ struct Session<'a, W: Sender> {
     /// the next one announces its player again, and the format it announces is
     /// the one the phone last said, not one to be worked out twice.
     navi_format: Option<(u32, u16)>,
-    /// Whether the car currently has a prompt player open, which is what
-    /// `MSG_NAVI_TTS_END` closes. It goes out with the first frame of a prompt
-    /// and with nothing else.
-    navi_open: bool,
-    /// When silence on the navigation channel is taken as the end of the prompt.
-    /// `None` while no prompt player is open.
-    nav_deadline: Option<Instant>,
+    prompt: Prompt,
     /// The format the car has been told the voice channel's samples are in. Only
     /// the downlink's format is announced: the microphone goes back up at a rate
     /// the car fixed and the phone agreed to separately.
@@ -621,6 +707,10 @@ struct Session<'a, W: Sender> {
     /// the microphone, and the reason the two messages that say it are sent once
     /// per change rather than once per block.
     mic_recording: bool,
+    /// Last VR module status, independent of capture.
+    vr_module: i32,
+    /// Last navigation status queued before the initial module snapshot.
+    navi_module: i32,
     /// What the phone has said about the song that is playing, folded together.
     /// It describes one attribute per update and the car's message is the whole
     /// song, so this is what the two are reconciled through.
@@ -638,9 +728,9 @@ struct Session<'a, W: Sender> {
     /// first one is worth a line: the channel takes no reply, so a sample
     /// written is the only evidence this side has that the sound is on the wire.
     media_streaming: bool,
-    /// The key the car's challenge is answered with, when one was built in.
-    /// `None` is a session that cannot answer it, which is said out loud when the
-    /// car asks.
+    /// The same identity is used for MD_INFO and every MD5 challenge.
+    identity: proto::MobileIdentity,
+    /// Only RSA challenges need a signer.
     auth: Option<auth::Signer>,
     /// Whether the car has sent a position yet. The first one is worth a line at
     /// `info`, because it is the evidence that the subscription worked; every
@@ -665,30 +755,19 @@ struct Session<'a, W: Sender> {
     /// car names one of the two when it is asked to start reporting, and the
     /// phone's maps are in the datum the satellites are in.
     gcj02: bool,
-    /// The protocol version the car named when it opened the session, major and
-    /// then minor, as it sent them. The major number is what decides whether the
-    /// car is asked which of its own data it can report: a car speaking 2 or
-    /// below is not asked, because the question is not in that version. `None`
-    /// is a car that has not named one, and it is left unasked for the same
-    /// reason.
+    modules_due: Option<(Instant, Vec<i32>)>,
+    up: bool,
+    car_channel: Option<String>,
     car_version: Option<(i32, i32)>,
     /// The iAP2 side's sending half, shared with whichever session is up: a
     /// position only reaches the phone through it.
     location: Arc<dyn Location>,
     next_tick: Instant,
-    up: bool,
     /// Where the finger was the last time the car said. A release has to name it
     /// — see `touch`.
     last_touch: Option<(u16, u16)>,
-    /// Whether the phone's screen stream is open. `None` where there is no phone
-    /// to wait for — a session fed from a file, or from nowhere.
-    ///
-    /// It is what decides whether a keyframe can be asked for at all: with no
-    /// stream open there is nothing to ask, and a stream that opens later begins
-    /// with a keyframe of its own.
-    phone_screen: Option<watch::Receiver<bool>>,
     /// Where the status page reads this session from. Reported to and never
-    /// read back: see `crate::web::status`.
+    /// read back through the host report.
     status: Arc<Report>,
 }
 
@@ -778,19 +857,11 @@ impl<W: Sender> Session<'_, W> {
         }
         match message.service_type {
             HU_PROTOCOL_VERSION => {
-                let (major, minor) = proto::decode_protocol_version(&message.body);
-                tracing::info!(
-                    "carlife.msg.recv service_type={} majorVersion={major} minorVersion={minor}",
-                    names::ServiceType(HU_PROTOCOL_VERSION)
-                );
-                self.status
-                    .with(|s| s.carlife.protocol = Some((major, minor)));
-                // Kept here rather than read back out of the page: what depends
-                // on it is a message sent once, minutes before anything looks at
-                // the page.
-                self.car_version = Some((major, minor));
-                let body = proto::protocol_version_match_status(proto::MATCH);
-                self.send(MATCH_STATUS, &body).await?;
+                self.handshake(HandshakeEvent::Version {
+                    body: &message.body,
+                    previous: self.car_version,
+                })
+                .await?
             }
             HU_INFO => {
                 let info = proto::decode_hu_info(&message.body);
@@ -805,52 +876,10 @@ impl<W: Sender> Session<'_, W> {
                     info.bt_address,
                     info.bt_name
                 );
-                // Everything a phone has to say about itself, in the order the
-                // reference app says it: that it is in front, then what it is,
-                // then that its screen is on. Nothing here depends on that
-                // order, but it is the one a real phone was logged sending.
-                self.send(FOREGROUND, &[]).await?;
-                let body = proto::device_info(&proto::DeviceInfo {
-                    os: "Android".into(),
-                    brand: self.settings.name.clone(),
-                    model: self.settings.name.clone(),
-                    release: "10".into(),
-                    sdk_int: 29,
-                    bt_address: self.settings.bt_address.clone(),
-                });
-                self.send(MD_INFO, &body).await?;
-                self.send(SCREEN_ON, &[]).await?;
-                // The car's channel number, judged — now and not when it
-                // arrived, because a phone answers the car's question about
-                // itself before it says what it makes of the car.
-                self.judge().await?;
-                // The car will not configure anything until it is asked, and it
-                // has a two-minute limit on sending the statistics it opened
-                // with, so the two questions follow them as closely as they can:
-                // its feature switches, and which of its own data it can report.
-                // The second is asked whether or not a route ever starts — the
-                // answer is a property of the car, and a fix is worth having
-                // either way, but only from a car that speaks protocol 3: the
-                // question is not in the version before it, and a car that
-                // cannot read it is a car left waiting for something else. The
-                // car names its version before it asks who is there, so the
-                // answer is known by the time this is decided. A car that
-                // reports its data without being asked is read all the same:
-                // every arm of `handle` that takes a report stands on its own.
-                self.send(FEATURE_CONFIG_REQUEST, &[]).await?;
-                if self.car_version.is_some_and(|(major, _)| major > 2) {
-                    self.send(CAR_DATA_SUBSCRIBE, &[]).await?;
-                }
-                // And the state of this device's own modules, which at this
-                // point is all four of them idle.
-                let body = proto::modules_at_rest();
-                self.send(MODULE_STATUS, &body).await?;
-                if !self.up {
-                    self.up = true;
-                    self.status.with(|s| s.carlife.session_up = true);
-                    tracing::info!("carlife.session_up");
-                    self.ports.delegate.session(true);
-                }
+                self.handshake(HandshakeEvent::HuInfo {
+                    version: self.car_version,
+                })
+                .await?;
             }
             HU_STATISTIC_INFO => {
                 let info = proto::decode_statistic_info(&message.body);
@@ -897,16 +926,11 @@ impl<W: Sender> Session<'_, W> {
                         preset.fps
                     );
                 }
-                // The other half of the authentication is owed on this number,
-                // but not here: the verdict goes out after `MD_INFO`, which is
-                // where a phone answers the car's question about itself — see
-                // `HU_INFO`. A car that introduced itself first is answered as
-                // soon as its number arrives, so neither order leaves it
-                // waiting.
-                self.car_channel = Some(info.channel.to_string());
-                if self.up {
-                    self.judge().await?;
-                }
+                self.car_channel = Some(info.channel.to_owned());
+                self.handshake(HandshakeEvent::Statistics { online: self.up })
+                    .await?;
+                self.dispatch(SessionEvent::ChannelId(self.car_channel.clone()))
+                    .await?;
             }
             HU_FEATURE_CONFIG_RESPONSE => {
                 let configs = proto::decode_feature_configs(&message.body);
@@ -1048,37 +1072,22 @@ impl<W: Sender> Session<'_, W> {
                 self.hand_to_phone(&fix);
                 self.status.with(|s| s.carlife.gps = Some(fix));
             }
-            HU_AUTHEN_REQUEST => {
-                let challenge = proto::decode_authen_request(&message.body).unwrap_or_default();
-                self.answer(challenge).await?;
-            }
+            HU_AUTHEN_REQUEST => self.answer(&message.body).await?,
             HU_AUTHEN_RESULT => {
-                // The car's own verdict on us, which it sends whether or not it
-                // liked the answer. Nothing is owed back: the phone's verdict is
-                // about the car and was sent with the statistics above.
-                let passed = proto::decode_authen_result(&message.body).unwrap_or(false);
+                let Some(passed) = proto::decode_authen_result(&message.body) else {
+                    tracing::warn!("carlife.auth.invalid_result reason=missing_or_invalid_field");
+                    return Ok(());
+                };
                 self.status.with(|s| s.carlife.accepted = Some(passed));
-                if passed {
-                    tracing::info!(
-                        "carlife.msg.recv service_type={} authenResult=true",
-                        names::ServiceType(HU_AUTHEN_RESULT)
-                    );
-                } else if self.auth.is_none() {
-                    // The answer to a challenge that was skipped, which is
-                    // nothing the operator was not already told at startup.
-                    tracing::debug!(
-                        "carlife.msg.recv service_type={} authenResult=false reason=no_key",
-                        names::ServiceType(HU_AUTHEN_RESULT)
-                    );
-                } else {
-                    tracing::warn!(
-                        "carlife.msg.recv service_type={} authenResult=false \
-                         consequence=disconnect",
-                        names::ServiceType(HU_AUTHEN_RESULT)
-                    );
-                }
+                tracing::info!(passed, "carlife.auth.head_unit_verdict");
             }
             HU_VIDEO_ENCODER_INIT => {
+                // Repeated INIT asks for the negotiated format again.
+                if let Some(current) = self.init_format {
+                    return self
+                        .send(VIDEO_ENCODER_INIT_DONE, &proto::video_encoder_info(current))
+                        .await;
+                }
                 let asked = proto::decode_video_encoder_info(&message.body);
                 // What the car names, clamped into what this side can produce.
                 let (fallback_width, fallback_height, fallback_fps) = FALLBACK;
@@ -1115,7 +1124,8 @@ impl<W: Sender> Session<'_, W> {
                     size_source,
                     rate_source
                 );
-                self.screen_in_force = Some(in_force);
+                self.init_format = Some(in_force);
+                self.current_fps = in_force.frame_rate;
                 // The panel is the car's, so its physical size is worked out
                 // here, from the size the phone is actually asked for, the
                 // diagonal the operator set and the percent it is scaled by:
@@ -1146,6 +1156,7 @@ impl<W: Sender> Session<'_, W> {
                 });
                 let body = proto::video_encoder_info(in_force);
                 self.send(VIDEO_ENCODER_INIT_DONE, &body).await?;
+                self.send(FOREGROUND, &[]).await?;
                 // The channel is what the car decodes and what the phone draws,
                 // so this is the size the other half is told: the two halves
                 // meet here.
@@ -1161,38 +1172,44 @@ impl<W: Sender> Session<'_, W> {
                     names::ServiceType(HU_VIDEO_ENCODER_START)
                 );
                 let now = Instant::now();
+                self.reset_video_timeline();
                 self.started_at = Some(now);
                 self.status.with(|s| s.carlife.encoding = true);
                 // From here the car is reading pictures, so a picture the queue
                 // had no room for is one it wanted and did not get: the queue is
                 // allowed to say so. Before this it is not — see `Video`.
                 self.ports.outlet.encoding(true);
+                self.dispatch(SessionEvent::VideoEncoder(VideoEncoderState::Started))
+                    .await?;
                 // The start itself is what the car hears next, so the first
                 // heartbeat is only owed if no picture arrives within a period.
                 self.channel_touched = Some(now);
                 self.next_tick = now;
-                // And the phone says it is in front once more: the reference
-                // phone's second `FOREGROUND` came with this message, in the same
-                // millisecond the car started it.
-                self.send(FOREGROUND, &[]).await?;
                 // The car starts the encoder again when it comes back to the
                 // interface, and whatever decodes from here is a new decoder
                 // with no picture behind it. A keyframe is asked for so the
                 // first thing it draws is a whole one. A session's first start
                 // is not that case and costs nothing here: the phone has no
-                // stream open yet, which is what `request_keyframe` checks.
-                self.request_keyframe().await;
+                // stream open yet, which the built-in handler checks.
+                self.request_keyframe(KeyframeReason::EncoderStart).await?;
             }
             HU_VIDEO_ENCODER_PAUSE | HU_VIDEO_ENCODER_RESET => {
                 tracing::info!(
                     "carlife.msg.recv service_type={}",
                     names::ServiceType(message.service_type)
                 );
+                self.reset_video_timeline();
                 self.started_at = None;
                 self.status.with(|s| s.carlife.encoding = false);
                 // A paused car is not one to report a drop to: the pictures
                 // arriving now are thrown away by `send_video` all the same.
                 self.ports.outlet.encoding(false);
+                let state = if message.service_type == HU_VIDEO_ENCODER_PAUSE {
+                    VideoEncoderState::Paused
+                } else {
+                    VideoEncoderState::Reset
+                };
+                self.dispatch(SessionEvent::VideoEncoder(state)).await?;
             }
             HU_VIDEO_ENCODER_FRAME_RATE_CHANGE => {
                 let asked = proto::decode_frame_rate(&message.body).unwrap_or(0);
@@ -1201,18 +1218,15 @@ impl<W: Sender> Session<'_, W> {
                 // another would leave the car pacing a picture it never sends.
                 let fixed =
                     self.settings.screen.fps.is_some() || self.channel_entry.preset.is_some();
-                let current = self.screen_in_force.map_or(30, |screen| screen.frame_rate);
                 let accepted = match asked {
                     MIN_FPS..=MAX_FPS if !fixed => asked,
-                    _ => current,
+                    _ => self.current_fps,
                 };
                 tracing::info!(
                     "carlife.msg.recv service_type={} frameRate={asked} served_frameRate={accepted}",
                     names::ServiceType(HU_VIDEO_ENCODER_FRAME_RATE_CHANGE)
                 );
-                if let Some(screen) = self.screen_in_force.as_mut() {
-                    screen.frame_rate = accepted;
-                }
+                self.current_fps = accepted;
                 self.status.with(|s| {
                     if let Some(agreed) = s.carlife.agreed.as_mut() {
                         agreed.fps = accepted;
@@ -1325,85 +1339,6 @@ impl<W: Sender> Session<'_, W> {
     /// The one way to the phone: the block of sentences, as it stands.
     fn push_location(&self, block: &str) {
         self.location.fix(block);
-    }
-
-    /// The car's authentication challenge, answered with the phone's key.
-    ///
-    /// A challenge that cannot be answered is not answered at all: the app sends
-    /// nothing when it cannot put one through its key, and a car given an answer
-    /// it cannot check is no better off than one given none — except that it was
-    /// lied to. The car does not get to hear about the failure either way; it
-    /// works it out for itself, and says so with `HU_AUTHEN_RESULT`.
-    ///
-    /// A session handed no key skips the exchange altogether and carries on. The
-    /// head unit asks again every half minute and is skipped again, so the line
-    /// is `debug`: the operator was told once, where the key was read.
-    async fn answer(&mut self, challenge: &str) -> Result<()> {
-        // Reported before it is attempted, so that a challenge nothing can
-        // answer shows up as asked-and-unanswered rather than as never asked.
-        self.status.with(|s| {
-            s.carlife.challenge = Some(challenge.to_string());
-            s.carlife.challenge_answered = Some(false);
-        });
-        let Some(key) = self.auth.as_ref() else {
-            tracing::debug!(
-                "carlife.msg.recv service_type={} randomValue={challenge:?} action=none \
-                 reason=no_key",
-                names::ServiceType(HU_AUTHEN_REQUEST)
-            );
-            return Ok(());
-        };
-        let Some(value) = key.answer(challenge) else {
-            return Ok(());
-        };
-        tracing::info!(
-            "carlife.msg.recv service_type={} randomValue={challenge:?} action=answered \
-             encryptValue_chars={}",
-            names::ServiceType(HU_AUTHEN_REQUEST),
-            value.len()
-        );
-        self.status
-            .with(|s| s.carlife.challenge_answered = Some(true));
-        let body = proto::authen_response(&value);
-        self.send(MD_AUTHEN_RESPONSE, &body).await
-    }
-
-    /// The car's channel number, judged, and the car told what a phone makes of
-    /// it. See `auth::channel_is_legal` for what the judgement is.
-    ///
-    /// Called from `HU_INFO`, where the car learns who is answering and the
-    /// verdict follows `MD_INFO`; a car that introduced itself before it named a
-    /// channel has its number judged as soon as it arrives instead. A car that
-    /// named no number at all is not judged: there is nothing to have an opinion
-    /// about, and a verdict sent anyway would be an opinion about nothing.
-    ///
-    /// The verdict itself is sent whether the number is accepted or refused. A
-    /// phone that does not accept a car is expected to disconnect from it, and
-    /// this device does not: the car is the only way the phone's screen reaches a
-    /// panel, and a channel number that is not one the app serves is a reason to
-    /// say so rather than to take the picture away. The car is free to act on the
-    /// verdict, which is the same thing a real phone would be telling it.
-    async fn judge(&mut self) -> Result<()> {
-        let Some(channel) = self.car_channel.clone() else {
-            // Nothing to have an opinion about, so nothing is sent either.
-            tracing::warn!("carlife.channel_check result=skipped reason=no_statistics");
-            return Ok(());
-        };
-        let legal = auth::channel_is_legal(&channel);
-        self.status.with(|s| s.carlife.channel_legal = Some(legal));
-        if legal {
-            tracing::info!(
-                "carlife.msg.send service_type={} channel={channel:?} authenResult=true",
-                names::ServiceType(MD_AUTHEN_RESULT)
-            );
-        } else {
-            tracing::warn!(
-                "carlife.msg.send service_type={} channel={channel:?} authenResult=false",
-                names::ServiceType(MD_AUTHEN_RESULT)
-            );
-        }
-        let body = proto::authen_result(legal);
-        self.send(MD_AUTHEN_RESULT, &body).await
     }
 
     /// A chunk on any channel but the command channel.
@@ -1551,7 +1486,7 @@ impl<W: Sender> Session<'_, W> {
     /// The size the picture is drawn at, which is the size the car was answered
     /// with: one field, with nothing left to choose between.
     fn canvas(&self) -> (u32, u32) {
-        self.screen_in_force
+        self.init_format
             .map_or((u32::from(u16::MAX), u32::from(u16::MAX)), |screen| {
                 (screen.width.max(1) as u32, screen.height.max(1) as u32)
             })
@@ -1609,53 +1544,63 @@ impl<W: Sender> Session<'_, W> {
         Ok(())
     }
 
+    fn reset_video_timeline(&mut self) {
+        // A completed write may already have left its slot while older
+        // pictures are still queued. Neither belongs to the next decoder.
+        if let Some(write) = &mut self.writes.idr {
+            write.invalidate();
+        }
+        if let Some(video) = &self.feeds.as_ref().expect("live session").video {
+            video.discard_pending();
+        }
+    }
+
     /// One picture from the CarPlay side, on the video channel.
     ///
     /// A frame that arrives before the car has started the encoder, or while it
     /// has it paused, is dropped rather than queued: the car is not expecting
     /// pictures then, and one held back would arrive attached to a timestamp
     /// measured from a start that has since been reset.
-    async fn send_video(&mut self, frame: Frame) -> Result<()> {
+    async fn send_video(&mut self, frame: Frame) -> Result<Option<WriteCompletion>> {
         let Some(started_at) = self.started_at else {
-            return Ok(());
+            return Ok(None);
         };
         let timestamp_ms = started_at.elapsed().as_millis() as u32;
         self.channel_touched = Some(Instant::now());
-        self.send_frame(VIDEO_DATA, timestamp_ms, &frame.data).await
+        let Some(chunk) = outgoing(VIDEO_DATA, timestamp_ms, &frame.data) else {
+            return Ok(None);
+        };
+        let write = if frame.keyframe {
+            self.writer.start_confirmed(chunk).await.map(Some)
+        } else {
+            self.writer.send(chunk).await.map(|()| None)
+        };
+        match write {
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                tracing::warn!(%error, "carlife.video.queue_full");
+                self.request_keyframe(KeyframeReason::TransportBackpressure)
+                    .await?;
+                Ok(None)
+            }
+            result => result.context("send video frame"),
+        }
     }
 
-    /// Asks the phone to encode a keyframe now.
-    ///
-    /// Nothing is asked while the phone has no screen stream open: a session's
-    /// first start is the car asking before CarPlay has connected, and there is
-    /// no encoder behind that request. A stream that opens afterwards begins
-    /// with a keyframe of its own, so the request is not owed then either.
-    ///
-    /// The CarLife protocol has no message that means this, so it goes out on
-    /// the CarPlay side's event channel, where a CarPlay session's own commands
-    /// travel. Two calls inside `KEYFRAME_INTERVAL` are one request: a car that
-    /// restarts the encoder twice asks twice otherwise, and the second answer is
-    /// another picture nobody needs.
-    async fn request_keyframe(&mut self) {
-        let open = self
-            .phone_screen
-            .as_ref()
-            .is_some_and(|screen| *screen.borrow());
-        if !open {
-            tracing::debug!("carlife.video.keyframe_request_skipped reason=no_stream");
-            return;
+    async fn observe_stream(&mut self) -> Result<()> {
+        let open = *self.streaming.borrow_and_update();
+        self.dispatch(SessionEvent::VideoStream(open)).await
+    }
+
+    async fn request_keyframe(&mut self, reason: KeyframeReason) -> Result<()> {
+        if self.feeds.as_ref().expect("live session").video.is_none() {
+            return Ok(());
         }
-        let now = Instant::now();
-        if self
-            .keyframe_asked
-            .is_some_and(|asked| now.duration_since(asked) < KEYFRAME_INTERVAL)
-        {
-            return;
+        // START and a stream change can be ready in the same select round.
+        if self.streaming.has_changed()? {
+            self.observe_stream().await?;
         }
-        self.keyframe_asked = Some(now);
-        if let Err(e) = self.ports.input.press(Command::KeyFrame).await {
-            tracing::warn!("carlife.video.keyframe_request_failed err={e}");
-        }
+        self.dispatch(SessionEvent::VideoKeyframeDemand(reason))
+            .await
     }
 
     /// What a phone sends as a song starts, in the order it reaches the car.
@@ -1723,66 +1668,50 @@ impl<W: Sender> Session<'_, W> {
         }
     }
 
-    /// One thing the phone's navigation prompt produced, on the TTS channel.
-    ///
-    /// The car is told the format with the first frame and not before: the INIT
-    /// is what sets a player up, and a player set up over silence is one the car
-    /// has an open channel for and nothing to put in. The frames themselves are
-    /// 20 ms of 16 kHz mono, one message each — the channel's body cap is 50 KB
-    /// and a frame is 640 bytes, so nothing here needs splitting.
     async fn send_navi(&mut self, item: Navi) -> Result<()> {
         match item {
             Navi::Format { rate, channels } => {
-                // The same format as the last one is not a new player, and
-                // restarting it mid-sentence would be heard as one.
-                if self.navi_format == Some((rate, channels)) {
-                    return Ok(());
+                if self.navi_format != Some((rate, channels)) {
+                    self.close_navi().await?;
+                    self.navi_format = Some((rate, channels));
                 }
-                // A player already open at another format is put down first: the
-                // car builds one from the INIT it is sent, and two of them for
-                // one voice is the kind of thing that is only heard, not seen.
-                self.close_navi().await?;
-                self.navi_format = Some((rate, channels));
                 Ok(())
             }
-            Navi::Pcm { timestamp_ms, data } => {
-                // Every frame is the prompt still going on, so every frame puts
-                // the end of it further away.
-                self.nav_deadline = Some(Instant::now() + TTS_IDLE);
-                if !self.navi_open {
-                    let (rate, channels) = self.navi_format.unwrap_or((16_000, 1));
-                    self.navi_open = true;
-                    tracing::info!(
-                        "carlife.msg.send service_type={} sampleRate={rate} \
-                         channelConfig={channels} sampleFormat=16",
-                        names::ServiceType(NAVI_TTS_INIT)
-                    );
-                    self.send(NAVI_TTS_INIT, &proto::media_init(rate, channels))
-                        .await?;
-                }
-                self.send_frame(NAVI_TTS_DATA, timestamp_ms, &data).await
+            Navi::Pcm { timestamp_ms, data } if matches!(self.prompt, Prompt::Closed) => {
+                self.prompt = Prompt::Buffered { timestamp_ms, data };
+                self.dispatch(SessionEvent::TtsStarting).await
             }
+            Navi::Pcm { timestamp_ms, data } => self.prompt_pcm(timestamp_ms, &data).await,
             Navi::Ended => self.close_navi().await,
         }
     }
 
-    /// Tells the car the prompt is over, once.
-    ///
-    /// Called both when the phone says so and when it has gone quiet for longer
-    /// than `TTS_IDLE`, which is why it has to be safe to call twice: the phone
-    /// often leaves the stream open after the last word, and the second END
-    /// would be closing a player that is not there.
-    async fn close_navi(&mut self) -> Result<()> {
-        self.nav_deadline = None;
-        if !self.navi_open {
+    async fn emit_tts_init(&mut self) -> Result<()> {
+        let Prompt::Buffered { timestamp_ms, data } = &mut self.prompt else {
+            tracing::warn!("EmitTtsInit without a buffered prompt");
             return Ok(());
+        };
+        let (timestamp_ms, data) = (*timestamp_ms, std::mem::take(data));
+        let (rate, channels) = self.navi_format.unwrap_or((16_000, 1));
+        self.send(NAVI_TTS_INIT, &proto::media_init(rate, channels))
+            .await?;
+        self.prompt_pcm(timestamp_ms, &data).await
+    }
+
+    async fn prompt_pcm(&mut self, timestamp_ms: u32, data: &[u8]) -> Result<()> {
+        self.send_frame(NAVI_TTS_DATA, timestamp_ms, data).await?;
+        self.prompt = Prompt::Playing {
+            deadline: Instant::now() + TTS_IDLE,
+        };
+        Ok(())
+    }
+
+    async fn close_navi(&mut self) -> Result<()> {
+        if matches!(self.prompt, Prompt::Playing { .. }) {
+            self.writes.tts_end = Some(self.start_write(NAVI_TTS_END, 0, &[], ()).await?);
+            self.prompt = Prompt::Closed;
         }
-        self.navi_open = false;
-        tracing::debug!(
-            "carlife.msg.send service_type={}",
-            names::ServiceType(NAVI_TTS_END)
-        );
-        self.send(NAVI_TTS_END, &[]).await
+        Ok(())
     }
 
     /// One thing the phone's speech produced, on the voice channel.
@@ -1889,7 +1818,9 @@ impl<W: Sender> Session<'_, W> {
             names::ServiceType(VR_MODULE_STATUS)
         );
         self.send_frame(VR_MODULE_STATUS, 0, &body).await?;
-        self.send(MODULE_STATUS, &body).await
+        self.send(MODULE_STATUS, &body).await?;
+        self.vr_module = state;
+        Ok(())
     }
 
     /// One thing the phone said it is playing, folded into what is known and
@@ -1928,7 +1859,6 @@ impl<W: Sender> Session<'_, W> {
                 }
                 if started {
                     self.art = None;
-                    self.publish_cover();
                 }
             }
             // Where the song is, which is a message of its own rather than part
@@ -2011,19 +1941,14 @@ impl<W: Sender> Session<'_, W> {
                     tracing::debug!("carlife.media_cover_empty action=send_empty");
                 }
                 self.art = Some(image);
-                // The page draws it as soon as it is here rather than when the
-                // song it belongs to goes out: it is the same picture the car
-                // will be given, and a cover often arrives after the title.
-                self.publish_cover();
             }
         }
 
         // An app name on its own is not a song, and the panel is better left
         // with the last song it was told than emptied by the play state.
-        if self.track.is_silent() {
-            return Ok(());
+        if !self.track.is_silent() {
+            self.publish_song();
         }
-        self.publish_song();
         self.write_media().await
     }
 
@@ -2061,40 +1986,22 @@ impl<W: Sender> Session<'_, W> {
         });
     }
 
-    /// And the cover, which the page draws from a path of its own.
-    ///
-    /// The same picture the car is given, `cover()` and all: the page and the
-    /// panel are meant to show one thing, and a cover that differs between them
-    /// would be a difference with nothing behind it.
-    fn publish_cover(&self) {
-        self.status.artwork_changed(self.cover().to_vec());
-    }
-
-    /// The cover for the song: what the phone sent, and nothing when it sent
-    /// none.
-    ///
-    /// A song whose app has no cover goes out with the field present and empty,
-    /// which is what the phone itself sends in that case. A cover the phone sent
-    /// has already been made to fit by the program.
-    fn cover(&self) -> &[u8] {
-        self.art.as_deref().unwrap_or_default()
-    }
-
-    /// The whole of what is known about the song, as the car's one message.
-    ///
-    /// What `send_playing` calls once the phone's word is folded in.
+    /// Filter a fresh copy on every send, including explicit replays.
     async fn write_media(&mut self) -> Result<()> {
-        if !self.subscriptions.media_enabled() {
+        let mut track = self.track.clone();
+        let mut art = self.art.clone();
+        self.behavior.filter_media(&mut track, &mut art);
+        let cover = art
+            .as_deref()
+            .filter(|v| v.len() <= proto::MAX_ARTWORK)
+            .unwrap_or_default();
+        self.status.artwork_changed(cover.to_vec());
+        if !self.subscriptions.media_enabled() || self.track.is_silent() {
             return Ok(());
         }
-        // A song that has been emptied since is not one to tell the panel
-        // about: the last one it was told is better than a blank.
-        if self.track.is_silent() {
-            return Ok(());
-        }
-        let song = self.track.song.as_deref().unwrap_or_default();
-        let artist = self.track.artist.as_deref().unwrap_or_default();
-        let album = self.track.album.as_deref().unwrap_or_default();
+        let song = track.song.as_deref().unwrap_or_default();
+        let artist = track.artist.as_deref().unwrap_or_default();
+        let album = track.album.as_deref().unwrap_or_default();
         // The source the car is given is a stamp, not the app: see
         // `proto::media_info`. The size rather than a flag, so this line and the
         // car's own can be put side by side: the panel takes the picture from
@@ -2104,16 +2011,15 @@ impl<W: Sender> Session<'_, W> {
         // `debug` rather than `info`: an app that puts its lyrics in the title
         // has the phone sending a new one per line, so this is per-event detail
         // however much it looks like one line per song.
-        let cover = self.cover();
         let source = proto::source_stamp();
         tracing::debug!(
             "carlife.msg.send service_type={} source={source} song={song:?} artist={artist:?} \
              album={album:?} albumArt_kb={:.1} duration={}",
             names::ServiceType(MEDIA_INFO),
             cover.len() as f64 / 1024.0,
-            self.track.duration_s.unwrap_or(0)
+            track.duration_s.unwrap_or(0)
         );
-        let body = proto::media_info(&self.track, cover, &source);
+        let body = proto::media_info(&track, cover, &source);
         self.send(MEDIA_INFO, &body).await
     }
 
@@ -2158,56 +2064,40 @@ impl<W: Sender> Session<'_, W> {
         Ok(())
     }
 
-    /// One message out on the command channel.
+    /// One message out on the channel encoded in its service ID.
     async fn send(&mut self, service_type: u32, body: &[u8]) -> Result<()> {
         self.send_frame(service_type, 0, body).await
     }
 
-    /// One message out, on the channel its number names.
-    ///
-    /// The channel is the number's top half-word and is written from it rather
-    /// than passed separately, so the two cannot disagree.
-    ///
-    /// A body larger than the channel allows is dropped here rather than
-    /// written. The car's own reader refuses such a message, and refusing it
-    /// means the length no longer matches what is on the wire: the whole channel
-    /// goes with it. Dropping it costs one message; writing it costs the
-    /// session.
-    async fn send_frame(
-        &mut self,
-        service_type: u32,
-        timestamp_ms: u32,
-        body: &[u8],
-    ) -> Result<()> {
-        let channel = service_type >> 16;
-        let cap = frame::max_body(channel);
-        if body.len() > cap as usize {
-            tracing::warn!(
-                "carlife.msg.send service_type={} action=dropped bytes={} cap_bytes={cap}",
-                names::ServiceType(service_type),
-                body.len()
-            );
+    async fn send_frame(&mut self, service: u32, timestamp: u32, body: &[u8]) -> Result<()> {
+        let Some(chunk) = outgoing(service, timestamp, body) else {
             return Ok(());
-        }
-        let message = frame::encode(channel, service_type, timestamp_ms, body);
-        match self
-            .writer
-            .send(frame::Chunk {
-                channel,
-                body: message,
-            })
-            .await
-        {
-            Err(e) if channel == frame::VIDEO && e.kind() == std::io::ErrorKind::WouldBlock => {
-                tracing::warn!("carlife.video.queue_full service={service_type:#010x} err={e}");
-                if service_type == VIDEO_DATA {
-                    self.request_keyframe().await;
-                }
+        };
+        match self.writer.send(chunk).await {
+            Err(error)
+                if service == VIDEO_HEARTBEAT && error.kind() == std::io::ErrorKind::WouldBlock =>
+            {
+                tracing::warn!(%error, "carlife.video.heartbeat_queue_full");
                 Ok(())
             }
-            result => result.with_context(|| format!("write {service_type:#010x}")),
+            result => result.with_context(|| format!("write {service:#010x}")),
         }
     }
+}
+
+/// Oversized payloads would desynchronize the peer's decoder. Drop the
+/// entire message before framing it, without terminating the connection.
+fn outgoing(service: u32, timestamp: u32, body: &[u8]) -> Option<frame::Chunk> {
+    let channel = service >> 16;
+    let cap = frame::max_body(channel);
+    if body.len() > cap as usize {
+        tracing::warn!(service = %names::ServiceType(service), bytes = body.len(), cap, "carlife.msg.oversize");
+        return None;
+    }
+    Some(frame::Chunk {
+        channel,
+        body: frame::encode(channel, service, timestamp, body),
+    })
 }
 
 /// Where the panel's bar belongs at `now`, from what the phone last said.

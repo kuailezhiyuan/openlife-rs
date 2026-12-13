@@ -1,7 +1,52 @@
 use super::*;
 use openlife_proto::frame::{Chunk, CMD, VEHICLE};
 use openlife_tcp::{addresses, connect, Listeners};
+use std::io;
 use std::net::Ipv4Addr;
+use tokio::sync::{mpsc, oneshot};
+
+// The pipe observes admission order. Each confirmed frame has a separate
+// gate representing its last byte reaching the local socket.
+pub(super) type Gate = oneshot::Sender<io::Result<()>>;
+
+pub(super) struct Gated<T>(pub(super) T, pub(super) mpsc::Sender<Gate>);
+
+impl Transport for Gated<DuplexStream> {
+    type Rx = Multiplexed<tokio::io::ReadHalf<DuplexStream>>;
+    type Tx = Gated<Multiplexed<tokio::io::WriteHalf<DuplexStream>>>;
+
+    fn split(self) -> (Self::Rx, Self::Tx) {
+        let (rx, tx) = Multiplexed(self.0).split();
+        (rx, Gated(tx, self.1))
+    }
+}
+
+impl<T: Sender> Sender for Gated<T> {
+    async fn send(&mut self, chunk: frame::Chunk) -> io::Result<()> {
+        self.0.send(chunk).await
+    }
+
+    async fn send_confirmed(&mut self, chunk: frame::Chunk) -> io::Result<()> {
+        self.start_confirmed(chunk).await?.await
+    }
+
+    async fn start_confirmed(&mut self, chunk: frame::Chunk) -> io::Result<WriteCompletion> {
+        let (gate, done) = oneshot::channel();
+        self.send(chunk).await?;
+        self.1.try_send(gate).unwrap();
+        Ok(Box::pin(async move { done.await.unwrap() }))
+    }
+}
+
+pub(super) async fn gated_info(car: &mut Car, gates: &mut mpsc::Receiver<Gate>) -> Gate {
+    car.greet(1).await;
+    gates.recv().await.unwrap()
+}
+
+pub(super) async fn confirm_info(car: &mut Car, gate: Gate) {
+    gate.send(Ok(())).unwrap();
+    car.expect(MODULE_STATUS).await;
+}
 
 const LIMIT: Duration = Duration::from_secs(3);
 
@@ -41,8 +86,8 @@ async fn tcp_handshake_vehicle_speed_and_disconnect() {
             for expected in [
                 MATCH_STATUS,
                 FOREGROUND,
-                MD_INFO,
                 SCREEN_ON,
+                MD_INFO,
                 MD_AUTHEN_RESULT,
                 FEATURE_CONFIG_REQUEST,
                 CAR_DATA_SUBSCRIBE,

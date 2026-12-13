@@ -37,7 +37,7 @@ async fn duplex_partial_io_disconnect_and_reopen() {
         host.read_exact(&mut buf).unwrap();
         assert_eq!(buf, expected);
     });
-    tx.send(Chunk {
+    tx.send_confirmed(Chunk {
         channel: VIDEO,
         body: video,
     })

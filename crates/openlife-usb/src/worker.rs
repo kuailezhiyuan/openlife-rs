@@ -122,10 +122,13 @@ impl Drop for Worker {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
         let handle = self.handle.take().unwrap();
+        // Rust exposes the native handle as an integer on Linux. libc models
+        // pthread_t as a pointer on musl and an unsigned long on glibc.
+        let thread_id = handle.as_pthread_t() as libc::pthread_t;
         // Repeat to cover a signal delivered between the stop check and read.
         while !handle.is_finished() {
             // SAFETY: the join handle still owns the pthread.
-            let rc = unsafe { libc::pthread_kill(handle.as_pthread_t(), libc::SIGUSR1) };
+            let rc = unsafe { libc::pthread_kill(thread_id, libc::SIGUSR1) };
             if rc != 0 {
                 tracing::warn!(
                     "interrupt accessory I/O: {}",

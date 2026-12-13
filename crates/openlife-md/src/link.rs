@@ -26,7 +26,7 @@ pub struct Subscriptions {
     pub media: bool,
 }
 
-/// Observations of incoming protocol messages, before host command mapping.
+/// Raw protocol observations from the head unit.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Event {
     Input(crate::InputEvent),
@@ -44,13 +44,36 @@ pub enum Event {
 
 /// What the host is told as the session runs.
 pub trait Delegate: Send + Sync {
-    /// Called synchronously on the session loop. Existing mapped commands
-    /// still reach Input::press.
-    fn event(&self, _event: Event) {}
-    /// Read once per connection.
-    fn subscriptions(&self) -> Subscriptions {
-        Subscriptions::default()
+    /// Read once per connection, before the head unit identifies itself.
+    /// The advertised brand, model and textual SDK also enter the MD5 response.
+    fn mobile_identity(&self, machine: &crate::machine::Machine) -> crate::proto::MobileIdentity {
+        crate::proto::MobileIdentity {
+            device: crate::proto::DeviceInfo {
+                os: "Android".into(),
+                brand: machine.name.clone(),
+                model: machine.name.clone(),
+                release: "10".into(),
+                sdk_int: 29,
+                bt_address: machine.bt_address.clone(),
+            },
+            manufacturer: machine.vendor.clone(),
+            sdk: "29".into(),
+            carlife_version: "8.9.0".into(),
+            carlife_type: 1,
+        }
     }
+
+    /// Construct fresh state for each connection.
+    fn behavior(&self) -> Box<dyn crate::SessionBehavior> {
+        Box::new(crate::StandardBehavior::default())
+    }
+
+    /// Called before the handshake. Replace any previous handle. Never block
+    /// this callback waiting for capacity or for the writer to make progress.
+    fn connected(&self, _session: crate::SessionHandle) {}
+
+    /// Synchronous observation only. Existing mapped commands still reach Input.
+    fn event(&self, _event: Event) {}
 
     /// `true` once the car has been given our device information, `false` when
     /// the session ends for any reason. This is what opens and closes the
@@ -92,10 +115,9 @@ pub trait Location: Send + Sync {
 /// phone asked for — a coding, a rate, a packet size — is not this side's to
 /// know; it was told at the stream's SETUP.
 ///
-/// Whether the phone is listening is not asked here. The car records whenever
-/// the voice channel is open, which is what the phone whose messages it copies
-/// does: the microphone is the other half of that channel, not a separate
-/// question.
+/// By default the microphone follows outlet voice playback. In controlled
+/// mode [crate::AudioCommand::MicStart] and [crate::AudioCommand::MicEnd]
+/// independently delimit microphone delivery.
 pub trait Voice: Send + Sync {
     /// One block of the car's microphone, 16 kHz mono signed 16-bit
     /// little-endian, exactly as the VR channel carried it.

@@ -152,4 +152,9 @@ impl Sender for AccessoryTx {
             .map_err(|_| io::ErrorKind::BrokenPipe)?;
         done.await.map_err(|_| io::ErrorKind::BrokenPipe)?
     }
+
+    async fn send_confirmed(&mut self, frame: Chunk) -> io::Result<()> {
+        // The worker completes send only after write_frame returns.
+        self.send(frame).await
+    }
 }

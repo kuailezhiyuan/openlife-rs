@@ -37,13 +37,7 @@ pub struct Md<'a> {
     settings: &'a Machine,
     ports: &'a Ports<'a>,
     replug: mpsc::Receiver<()>,
-    /// The key the car's challenge is answered with, parsed by the program.
-    ///
-    /// Once rather than per session: it is one key, and a car plugged out and
-    /// back in finds what the session before it had. `None` is a caller that
-    /// holds no key it could read, which leaves the car unauthenticated rather
-    /// than failed — the challenge is skipped, the head unit asks again in half
-    /// a minute, and the streams run either way.
+    /// Optional RSA signer shared across connections. MD5 works without it.
     auth: Option<auth::Signer>,
 }
 

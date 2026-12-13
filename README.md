@@ -33,6 +33,26 @@ A receive queue that stays full for two seconds also ends the group, so an
 unresponsive consumer cannot hold the remaining sockets open indefinitely.
 The library does not launch ADB or configure port forwarding.
 
+## Handshake and authentication
+
+The first valid `HU_PROTOCOL_VERSION` triggers the CarLife 2.0 phone greeting
+in order: `MATCH_STATUS`, `FOREGROUND`, `SCREEN_ON`, then `MD_INFO`.
+The MD calls `Delegate::session(true)` after the greeting. It reports five
+modules for v1 or seven for v2 and later after 500 ms, then delivers
+`SessionEvent::Ready`. Repeated versions and `HU_INFO` do not restart the greeting.
+Each `HU_STATISTIC_INFO` triggers `MD_AUTHEN_RESULT`, `FEATURE_CONFIG_REQUEST`
+and `CAR_DATA_SUBSCRIBE`, independently of `HU_INFO`.
+
+Override `Delegate::mobile_identity` to supply a `proto::MobileIdentity`
+once per connection. The MD uses the same identity for `MD_INFO` and authentication.
+
+- For `2.0;<nonce>` with a nonempty nonce, the MD returns the lowercase hex
+  digest of `MD5("CARLIFE" + brand + model + sdk + nonce)` using UTF-8.
+  The [v2 challenge format](https://github.com/YegorkaPomidorka/headswap/tree/c531d54507fc512badfcce82034ef62d53f6cf6b) uses the SDK from string field 20 of `MD_INFO`. Only the second segment
+  of the challenge supplies the nonce. No key is required.
+- Other nonempty challenges use the caller's RSA `Signer`. If none is
+  supplied, the MD leaves those challenges unanswered and continues the session.
+
 ## Protocol events and subscriptions
 
 Implement `link::Delegate::event` to observe input, module control, mobile
@@ -42,25 +62,39 @@ The existing primary touch and key mapping still calls `Input::press`.
 `PackedTouch` carries up to ten explicit pointer IDs with an Android action.
 The decoder does not infer contacts or synthesize gestures.
 
-Override `Delegate::subscriptions` to opt into navigation (module 0) or
+Override `SessionBehavior::subscriptions` to opt into navigation (module 0) or
 media metadata (module 2). A capability query reports the enabled sources.
 START and STOP apply independently, including a START without a prior query.
 The session exposes requested frequencies to the host. It does not schedule
 updates from them. By default, navigation is disabled and media metadata
 keeps its original unsolicited behavior. Audio streams are independent.
 
-Use `Sink::next_turn(turn)` to publish one instruction while navigation is
-subscribed. It returns the instruction as an error if there is no subscriber.
-START does not replay old instructions. The application can publish its
-current route in response to `Event::Subscription`. The bounded queue logs
-any messages lost to a slow receiver.
+Use `HostCommand::Navigation` for route changes and turns. The session sends
+turns only while the HU has an active turn-by-turn subscription.
 Select `TurnDetail::TimeSeconds` or `TurnDetail::Icon` for field 6. On
 receive, `NextTurn::decode_time` and `NextTurn::decode_icon` select only
 the requested wire type, including when both occur in one message.
 
-Vehicle reports flow from HU to MD on channel 1 or 7. `VehicleData` covers
-speed, GPS, gyroscope, acceleration and oil data. This API leaves the existing
-vehicle subscription handshake unchanged. Gear reporting remains unresolved.
+Vehicle reports flow from HU to MD on channel 1 or 7.
+`VehicleData` covers speed, GPS, gyroscope, acceleration and oil data.
+Gear reporting remains unresolved.
+
+## Session control
+
+Each connection gets a fresh `SessionBehavior` from `Delegate::behavior`.
+The default `StandardBehavior` starts navigation prompts immediately and
+limits keyframe requests to one attempt every two seconds while the screen
+stream is open. Custom behaviors can filter a copy of the current track and
+artwork, return ordered actions from `on_event`, and schedule a monotonic
+deadline with `next_deadline`. Forward unhandled events to a per-connection
+`StandardBehavior` to retain its default actions.
+
+Keep the `SessionHandle` passed to `Delegate::connected`. Navigation and
+audio commands share one bounded FIFO. Use `try_send` in callbacks and
+`send().await` outside the session loop. Success means the command was
+queued. The first audio command takes over voice control for the connection.
+The outlet continues to carry music, navigation prompts, video and metadata.
+After `closed().await`, the outlet feeds are available for reconnection.
 
 ## Workspace
 
