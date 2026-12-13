@@ -21,16 +21,18 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, FixedOffset, SecondsFormat};
-use futures_util::{future::Either, stream, StreamExt};
+use futures_util::{stream, StreamExt};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 
 use crate::channels::ChannelEntry;
 use crate::gps;
+pub(crate) mod audio;
 mod handshake;
 pub(crate) mod navigation;
 mod subscriptions;
+pub(crate) mod tts;
 pub(crate) mod video;
 use crate::link::{Event, Location};
 use crate::machine::Machine;
@@ -161,6 +163,7 @@ pub(crate) async fn serve(
         media: video.as_ref().and_then(|_| outlet.take_media()),
         navi: video.as_ref().and_then(|_| outlet.take_navi()),
         voice: video.as_ref().and_then(|_| outlet.take_voice()),
+        audio: audio::connect(ports.delegate),
         playing: video.as_ref().and_then(|_| outlet.take_playing()),
         video,
     };
@@ -199,11 +202,12 @@ pub(crate) async fn serve(
         started_at: None,
         media_format: None,
         navi_format: None,
-        navi_open: false,
+        navi_open: None,
         nav_deadline: None,
         voice_format: None,
         voice_open: false,
         mic_recording: false,
+        vr_module: proto::MODULE_IDLE,
         track: Track::default(),
         art: None,
         // Nothing is known about where the song is until the phone says, and
@@ -245,17 +249,31 @@ pub(crate) async fn serve(
     let mut progress_at = Instant::now() + PROGRESS_PERIOD;
     const INBOUND_QUOTA: usize = 8;
     let mut inbound_while_waiting = 0;
+    let mut audio_write = None;
+    let mut prompt: Option<tts::Pending> = None;
+    let mut module_write: Option<navigation::Pending> = None;
+    enum Dispatch {
+        Written(Result<audio::Pending>),
+        ModulesDue,
+        Incoming(Option<std::io::Result<frame::Chunk>>),
+        Navigate(navigation::Request),
+    }
 
     loop {
         let feeds = session.feeds.as_mut().expect("live session owns its feeds");
         let deadline = session.next_tick;
         let prompt_idle = session.nav_deadline;
         let modules_due = session.modules_due;
+        let can_navigate = module_write.is_none();
         tokio::select! {
             changed = policy_changed(&mut session.policy_rx) => {
                 if changed {
                     session.refresh_policy().await?;
                 }
+            }
+            done = async { module_write.as_mut().unwrap().await }, if module_write.is_some() => {
+                done?;
+                module_write = None;
             }
             // Give buffered STOPs a bounded head start. Count only frames
             // processed with a command pending, so earlier traffic cannot
@@ -263,21 +281,26 @@ pub(crate) async fn serve(
             next = async {
                 tokio::select! {
                     biased;
-                    arriving = incoming.next(), if inbound_while_waiting < INBOUND_QUOTA => Either::Left(arriving),
-                    Some(request) = session.navigation.recv(), if session.navigation.enabled() => Either::Right(request),
+                    // Apply completed writes before the VR snapshot, MIC input or EOF.
+                    result = audio::Pending::wait(&mut audio_write) => Dispatch::Written(result),
+                    _ = wait_until(modules_due) => Dispatch::ModulesDue,
+                    arriving = incoming.next(), if inbound_while_waiting < INBOUND_QUOTA => Dispatch::Incoming(arriving),
+                    Some(request) = session.navigation.recv(), if can_navigate && session.navigation.enabled() => Dispatch::Navigate(request),
                 }
             } => match next {
-                Either::Left(Some(Ok(chunk))) => {
-                    if session.navigation.pending() {
+                Dispatch::Written(write) => audio_write = session.audio_written(write?).await?,
+                Dispatch::ModulesDue => session.initial_modules().await?,
+                Dispatch::Incoming(Some(Ok(chunk))) => {
+                    if can_navigate && session.navigation.pending() {
                         inbound_while_waiting += 1;
                     }
                     session.handle(chunk).await?;
                 }
-                Either::Left(Some(Err(e))) => return Err(e.into()),
-                Either::Left(None) => return Ok(()),
-                Either::Right(request) => {
+                Dispatch::Incoming(Some(Err(e))) => return Err(e.into()),
+                Dispatch::Incoming(None) => return Ok(()),
+                Dispatch::Navigate(request) => {
                     inbound_while_waiting = 0;
-                    session.navigate(request).await?;
+                    module_write = session.navigate(request).await?;
                 }
             },
             turn = session.subscriptions.next_turn() => {
@@ -309,9 +332,12 @@ pub(crate) async fn serve(
             // The prompt, on the channel the car keeps for speech. Written as it
             // arrives for the same reason as the music, but the end of it is
             // also decided here: see `TTS_IDLE`.
-            item = recv_navi(&mut feeds.navi) => match item {
+            ready = async { prompt.as_mut().unwrap().await }, if prompt.is_some() => {
+                prompt = session.resume_prompt(ready?).await?;
+            },
+            item = recv_navi(&mut feeds.navi), if prompt.is_none() => match item {
                 Some(item) => {
-                    session.send_navi(item).await?;
+                    prompt = session.send_navi(item).await?;
                 }
                 // The CarPlay side has gone; there is nothing left to say.
                 None => feeds.navi = None,
@@ -319,12 +345,16 @@ pub(crate) async fn serve(
             // The prompt has been quiet long enough that it is over. This is the
             // branch that puts the music back on a head unit that paused it.
             _ = wait_until(prompt_idle) => {
-                session.close_navi().await?;
+                prompt = session.close_navi().await?;
             },
+            // The connection keeps one voice owner even if the host drops its handle.
+            Some(request) = recv_voice(&mut feeds.audio), if session.car_version.is_some() && audio_write.is_none() => {
+                audio_write = session.audio_command(request).await?;
+            }
             // The voice channel: what the assistant says, and what the other end
             // of a call says. Written as it arrives, like the three above —
             // there is no idle timeout, because silence in a call is silence.
-            item = recv_voice(&mut feeds.voice) => match item {
+            item = recv_voice(&mut feeds.voice), if feeds.audio.is_none() => match item {
                 Some(item) => {
                     session.send_voice(item).await?;
                 }
@@ -348,9 +378,6 @@ pub(crate) async fn serve(
             _ = ports.home.notified() => {
                 session.send(GO_TO_DESKTOP, &[]).await?;
             },
-            _ = wait_until(modules_due) => {
-                session.initial_modules().await?;
-            }
             // Only a tick moves the schedule forward, so a busy stream of
             // messages cannot starve the video channel.
             _ = tokio::time::sleep_until(deadline) => {
@@ -381,6 +408,7 @@ struct Feeds<'a> {
     media: Option<mpsc::Receiver<Media>>,
     navi: Option<mpsc::Receiver<Navi>>,
     voice: Option<mpsc::Receiver<Voice>>,
+    audio: Option<mpsc::Receiver<audio::Request>>,
     playing: Option<mpsc::Receiver<NowPlaying>>,
 }
 
@@ -572,7 +600,7 @@ async fn recv_navi(navi: &mut Option<mpsc::Receiver<Navi>>) -> Option<Navi> {
 }
 
 /// The same, for the voice channel.
-async fn recv_voice(voice: &mut Option<mpsc::Receiver<Voice>>) -> Option<Voice> {
+async fn recv_voice<T>(voice: &mut Option<mpsc::Receiver<T>>) -> Option<T> {
     match voice {
         Some(rx) => rx.recv().await,
         None => std::future::pending().await,
@@ -665,7 +693,7 @@ struct Session<'a, W: Sender> {
     /// Whether the car currently has a prompt player open, which is what
     /// `MSG_NAVI_TTS_END` closes. It goes out with the first frame of a prompt
     /// and with nothing else.
-    navi_open: bool,
+    navi_open: Option<tts::TtsMode>,
     /// When silence on the navigation channel is taken as the end of the prompt.
     /// `None` while no prompt player is open.
     nav_deadline: Option<Instant>,
@@ -681,6 +709,8 @@ struct Session<'a, W: Sender> {
     /// the microphone, and the reason the two messages that say it are sent once
     /// per change rather than once per block.
     mic_recording: bool,
+    /// Last VR module status, independent of capture in controlled mode.
+    vr_module: i32,
     /// What the phone has said about the song that is playing, folded together.
     /// It describes one attribute per update and the car's message is the whole
     /// song, so this is what the two are reconciled through.
@@ -1587,68 +1617,6 @@ impl<W: Sender> Session<'_, W> {
         }
     }
 
-    /// One thing the phone's navigation prompt produced, on the TTS channel.
-    ///
-    /// The car is told the format with the first frame and not before: the INIT
-    /// is what sets a player up, and a player set up over silence is one the car
-    /// has an open channel for and nothing to put in. The frames themselves are
-    /// 20 ms of 16 kHz mono, one message each — the channel's body cap is 50 KB
-    /// and a frame is 640 bytes, so nothing here needs splitting.
-    async fn send_navi(&mut self, item: Navi) -> Result<()> {
-        match item {
-            Navi::Format { rate, channels } => {
-                // The same format as the last one is not a new player, and
-                // restarting it mid-sentence would be heard as one.
-                if self.navi_format == Some((rate, channels)) {
-                    return Ok(());
-                }
-                // A player already open at another format is put down first: the
-                // car builds one from the INIT it is sent, and two of them for
-                // one voice is the kind of thing that is only heard, not seen.
-                self.close_navi().await?;
-                self.navi_format = Some((rate, channels));
-                Ok(())
-            }
-            Navi::Pcm { timestamp_ms, data } => {
-                // Every frame is the prompt still going on, so every frame puts
-                // the end of it further away.
-                self.nav_deadline = Some(Instant::now() + TTS_IDLE);
-                if !self.navi_open {
-                    let (rate, channels) = self.navi_format.unwrap_or((16_000, 1));
-                    self.navi_open = true;
-                    tracing::info!(
-                        "carlife.msg.send service_type={} sampleRate={rate} \
-                         channelConfig={channels} sampleFormat=16",
-                        names::ServiceType(NAVI_TTS_INIT)
-                    );
-                    self.send(NAVI_TTS_INIT, &proto::media_init(rate, channels))
-                        .await?;
-                }
-                self.send_frame(NAVI_TTS_DATA, timestamp_ms, &data).await
-            }
-            Navi::Ended => self.close_navi().await,
-        }
-    }
-
-    /// Tells the car the prompt is over, once.
-    ///
-    /// Called both when the phone says so and when it has gone quiet for longer
-    /// than `TTS_IDLE`, which is why it has to be safe to call twice: the phone
-    /// often leaves the stream open after the last word, and the second END
-    /// would be closing a player that is not there.
-    async fn close_navi(&mut self) -> Result<()> {
-        self.nav_deadline = None;
-        if !self.navi_open {
-            return Ok(());
-        }
-        self.navi_open = false;
-        tracing::debug!(
-            "carlife.msg.send service_type={}",
-            names::ServiceType(NAVI_TTS_END)
-        );
-        self.send(NAVI_TTS_END, &[]).await
-    }
-
     /// One thing the phone's speech produced, on the voice channel.
     ///
     /// The same three messages as the navigation channel and in the same order,
@@ -1753,7 +1721,9 @@ impl<W: Sender> Session<'_, W> {
             names::ServiceType(VR_MODULE_STATUS)
         );
         self.send_frame(VR_MODULE_STATUS, 0, &body).await?;
-        self.send(MODULE_STATUS, &body).await
+        self.send(MODULE_STATUS, &body).await?;
+        self.vr_module = state;
+        Ok(())
     }
 
     async fn refresh_policy(&mut self) -> Result<()> {

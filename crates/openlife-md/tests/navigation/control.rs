@@ -70,14 +70,16 @@ async fn reserved_turn_uses_state_and_fifo_order_at_submission() {
         detail: crate::TurnDetail::TimeSeconds(12),
     });
     drop(permit.send(turn.clone()).unwrap());
-    assert_eq!(control.rx.try_recv().unwrap().command, module);
-    let request = control.rx.try_recv().unwrap();
-    assert_eq!(request.command, turn);
-    assert_eq!(request.state.subscription, current);
-    assert!(control.accepts(request.state));
+    assert_eq!(control.rx.try_recv().unwrap().into_command(), module);
+    let Request::Ordinary { command, state, .. } = control.rx.try_recv().unwrap() else {
+        panic!("expected a turn");
+    };
+    assert_eq!(command, turn);
+    assert_eq!(state.subscription, current);
+    assert!(control.accepts(state));
     control.update(false);
     control.update(true);
-    assert!(!control.accepts(request.state));
+    assert!(!control.accepts(state));
 }
 
 #[tokio::test]

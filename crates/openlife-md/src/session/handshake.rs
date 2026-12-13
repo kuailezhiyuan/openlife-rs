@@ -3,7 +3,7 @@
 //! CarLifeSession.kt). The greeting precedes both HU_INFO and the channel ID.
 
 use super::{Event, Session};
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 use openlife_proto::{auth, frame, proto, service::*, transport::Sender};
 use std::time::Duration;
 use tokio::time::Instant;
@@ -35,7 +35,24 @@ impl<W: Sender> Session<'_, W> {
         .await?;
         self.send(FOREGROUND, &[]).await?;
         self.send(SCREEN_ON, &[]).await?;
-        self.send(MD_INFO, &info).await?;
+        if self
+            .feeds
+            .as_ref()
+            .expect("live session owns its feeds")
+            .audio
+            .is_some()
+        {
+            // An independent VR writer may otherwise overtake the CMD queue.
+            self.writer
+                .send_confirmed(frame::Chunk {
+                    channel: frame::CMD,
+                    body: frame::encode(frame::CMD, MD_INFO, 0, &info),
+                })
+                .await
+                .context("write MD_INFO")?;
+        } else {
+            self.send(MD_INFO, &info).await?;
+        }
 
         self.car_version = Some(version);
         self.modules_due = Some(Instant::now() + MODULE_DELAY);
@@ -55,7 +72,7 @@ impl<W: Sender> Session<'_, W> {
             (proto::PHONE_MODULE, proto::MODULE_IDLE),
             (proto::NAVI_MODULE, proto::NAVI_IDLE),
             (proto::MUSIC_MODULE, i32::from(self.media_format.is_some())),
-            (proto::VR_MODULE, i32::from(self.mic_recording)),
+            (proto::VR_MODULE, self.vr_module),
             (6, 0),
             (8, 0),
             (9, 0),

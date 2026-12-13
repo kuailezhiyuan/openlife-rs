@@ -7,3 +7,4 @@ license.workspace = true
 [dependencies]
 openlife-proto.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+tracing.workspace = true

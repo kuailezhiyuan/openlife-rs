@@ -20,8 +20,11 @@ pub use openlife_proto::*;
 pub use outlet::{VideoAdmission, VideoQueueSnapshot};
 pub use policy::{Override, Policy, PolicyPatch};
 pub use ports::Ports;
+pub use session::audio::{AudioCommand, AudioControl, AudioMode, AudioReceipt, VrStatus};
 pub use session::navigation::{
-    NavigationCommand, NavigationCommit, NavigationControl, NavigationPermit, NavigationReceipt,
-    NavigationResult, NavigationStatus, NavigationSubscription,
+    NavigationCommand, NavigationCommit, NavigationControl, NavigationModuleReceipt,
+    NavigationPermit, NavigationReceipt, NavigationResult, NavigationStatus,
+    NavigationSubscription,
 };
+pub use session::tts::{TtsEvent, TtsMode};
 pub use session::video::{KeyframeHandling, KeyframeReason, VideoControl, VideoEvent, VideoState};

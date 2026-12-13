@@ -88,6 +88,25 @@ pub trait Delegate: Send + Sync {
         crate::KeyframeHandling::Builtin
     }
 
+    /// Called once per connection before the handshake. Retain the handle
+    /// and return [crate::AudioMode::Controlled] to replace outlet voice control.
+    /// Use [crate::AudioControl::try_submit] here and await receipts elsewhere.
+    fn audio(&self, _control: crate::AudioControl) -> crate::AudioMode {
+        crate::AudioMode::Legacy
+    }
+
+    /// Forward prompt boundaries to an optional coordinator. Never wait here.
+    /// Only Ch4 pauses while the coordinator decides how to start this prompt.
+    /// The default plays immediately without requesting write confirmations.
+    fn tts(&self, event: crate::TtsEvent) -> io::Result<()> {
+        if let crate::TtsEvent::Starting(reply) = event {
+            reply
+                .send(crate::TtsMode::Direct)
+                .expect("local TTS receiver");
+        }
+        Ok(())
+    }
+
     /// Each call begins a new connection. Replace the previous controller and
     /// its session state. A disconnect before initialization does not trigger
     /// `session(false)` but still resolves [crate::NavigationControl::closed].
@@ -146,10 +165,9 @@ pub trait Location: Send + Sync {
 /// phone asked for — a coding, a rate, a packet size — is not this side's to
 /// know; it was told at the stream's SETUP.
 ///
-/// Whether the phone is listening is not asked here. The car records whenever
-/// the voice channel is open, which is what the phone whose messages it copies
-/// does: the microphone is the other half of that channel, not a separate
-/// question.
+/// By default the microphone follows outlet voice playback. In controlled
+/// mode [crate::AudioCommand::MicStart] and [crate::AudioCommand::MicEnd]
+/// independently delimit microphone delivery.
 pub trait Voice: Send + Sync {
     /// One block of the car's microphone, 16 kHz mono signed 16-bit
     /// little-endian, exactly as the VR channel carried it.

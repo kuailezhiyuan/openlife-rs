@@ -8,6 +8,7 @@ use crate::{
 use mpsc::error::TrySendError;
 use std::io;
 use tokio::sync::{mpsc, oneshot, watch};
+use tokio::time::Instant;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NavigationStatus {
@@ -49,7 +50,7 @@ pub struct NavigationSubscription {
 }
 
 #[derive(Clone, Copy, Debug, Default)]
-struct State {
+pub(super) struct State {
     ready: bool,
     subscription: NavigationSubscription,
     last_stop: u64,
@@ -77,13 +78,53 @@ pub struct NavigationPermit<'a> {
 /// A closed receipt means the session ended before acknowledging the request.
 pub type NavigationReceipt = oneshot::Receiver<io::Result<NavigationResult>>;
 
-pub(super) struct Request {
-    command: NavigationCommand,
-    state: State,
-    reply: oneshot::Sender<io::Result<NavigationResult>>,
+/// Completion time and result for a confirmed module transition.
+pub type NavigationModuleReceipt = oneshot::Receiver<(Instant, NavigationResult)>;
+
+pub(super) enum Request {
+    Ordinary {
+        command: NavigationCommand,
+        state: State,
+        reply: oneshot::Sender<io::Result<NavigationResult>>,
+    },
+    ConfirmedModule {
+        status: NavigationStatus,
+        reply: oneshot::Sender<(Instant, NavigationResult)>,
+    },
+}
+
+impl Request {
+    fn into_command(self) -> NavigationCommand {
+        match self {
+            Self::Ordinary { command, .. } => command,
+            Self::ConfirmedModule { status, .. } => NavigationCommand::SetModule(status),
+        }
+    }
 }
 
 impl NavigationPermit<'_> {
+    /// Submit a module transition that must finish locally before another
+    /// channel may depend on it. A failed write ends the session and closes
+    /// this receipt. The subscription snapshot belongs to the submission.
+    pub fn send_module_confirmed(
+        self,
+        status: NavigationStatus,
+    ) -> io::Result<NavigationModuleReceipt> {
+        let state = *self.control.state.borrow();
+        if self.control.tx.is_closed() {
+            return Err(disconnected());
+        }
+        let (reply, receipt) = oneshot::channel();
+        if state.ready {
+            self.slot.send(Request::ConfirmedModule { status, reply });
+        } else {
+            reply
+                .send((Instant::now(), NavigationResult::NotReady))
+                .expect("receipt still local");
+        }
+        Ok(receipt)
+    }
+
     /// Submit without waiting, using readiness and subscription state at this call.
     /// A disconnected session returns `BrokenPipe`. Before initialization the
     /// receipt immediately reports [NavigationResult::NotReady].
@@ -97,7 +138,7 @@ impl NavigationPermit<'_> {
             return Ok(not_ready());
         }
         let (reply, receipt) = oneshot::channel();
-        self.slot.send(Request {
+        self.slot.send(Request::Ordinary {
             command,
             state,
             reply,
@@ -150,14 +191,14 @@ impl NavigationControl {
         }
         let (reply, receipt) = oneshot::channel();
         self.tx
-            .try_send(Request {
+            .try_send(Request::Ordinary {
                 command,
                 state,
                 reply,
             })
             .map_err(|err| match err {
-                TrySendError::Closed(r) => TrySendError::Closed(r.command),
-                TrySendError::Full(r) => TrySendError::Full(r.command),
+                TrySendError::Closed(r) => TrySendError::Closed(r.into_command()),
+                TrySendError::Full(r) => TrySendError::Full(r.into_command()),
             })?;
         Ok(receipt)
     }
@@ -175,7 +216,7 @@ impl NavigationControl {
         }
         let (reply, receipt) = oneshot::channel();
         self.tx
-            .send(Request {
+            .send(Request::Ordinary {
                 command,
                 state,
                 reply,
@@ -261,24 +302,47 @@ impl Control {
     }
 }
 
+pub(super) type Pending = futures_util::future::BoxFuture<'static, Result<()>>;
+
+fn module_body(status: NavigationStatus) -> Vec<u8> {
+    let value = match status {
+        NavigationStatus::Idle => proto::NAVI_IDLE,
+        NavigationStatus::Running => proto::NAVI_RUNNING,
+    };
+    proto::module_status(proto::NAVI_MODULE, value)
+}
+
 impl<W: Sender> Session<'_, W> {
-    pub(super) async fn navigate(&mut self, request: Request) -> Result<()> {
-        let Request {
-            command,
-            state,
-            reply,
-        } = request;
+    pub(super) async fn navigate(&mut self, request: Request) -> Result<Option<Pending>> {
+        let (command, state, reply) = match request {
+            Request::Ordinary {
+                command,
+                state,
+                reply,
+            } => (command, state, reply),
+            Request::ConfirmedModule { status, reply } => {
+                let done = self
+                    .writer
+                    .start_confirmed(frame::Chunk {
+                        channel: frame::CMD,
+                        body: frame::encode(frame::CMD, MODULE_STATUS, 0, &module_body(status)),
+                    })
+                    .await?;
+                // START can arrive after admission and before the writer
+                // reports completion. Keep the sequence at admission.
+                let commit = self.navigation.commit();
+                return Ok(Some(Box::pin(async move {
+                    done.await?;
+                    if let Err(undelivered) = reply.send((Instant::now(), commit)) {
+                        tracing::debug!(?undelivered, "navigation caller dropped write receipt");
+                    }
+                    Ok(())
+                })));
+            }
+        };
         let result = match command {
             NavigationCommand::SetModule(status) => {
-                let value = match status {
-                    NavigationStatus::Idle => proto::NAVI_IDLE,
-                    NavigationStatus::Running => proto::NAVI_RUNNING,
-                };
-                self.send(
-                    MODULE_STATUS,
-                    &proto::module_status(proto::NAVI_MODULE, value),
-                )
-                .await?;
+                self.send(MODULE_STATUS, &module_body(status)).await?;
                 Ok(self.navigation.commit())
             }
             NavigationCommand::SendTurn(_) if !self.navigation.accepts(state) => {
@@ -300,7 +364,7 @@ impl<W: Sender> Session<'_, W> {
         if let Err(undelivered) = reply.send(result) {
             tracing::debug!(?undelivered, "navigation caller dropped receipt");
         }
-        Ok(())
+        Ok(None)
     }
 }
 
