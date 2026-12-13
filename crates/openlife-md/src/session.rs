@@ -19,13 +19,14 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, FixedOffset, SecondsFormat};
-use futures_util::{stream, StreamExt};
+use futures_util::{future::Either, stream, StreamExt};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 
 use crate::channels::ChannelEntry;
 use crate::gps;
+pub(crate) mod navigation;
 mod subscriptions;
 use crate::link::{Event, Location};
 use crate::machine::Machine;
@@ -175,7 +176,10 @@ pub(crate) async fn serve(
     });
     tokio::pin!(incoming);
 
+    let (navigation, control) = navigation::Control::new();
+    ports.delegate.navigation(control);
     let mut session = Session {
+        navigation,
         policy_rx: ports.delegate.policy_updates(),
         runtime_policy: PolicyPatch::default(),
         effective_policy: Policy::default(),
@@ -248,14 +252,24 @@ pub(crate) async fn serve(
                     session.refresh_policy().await?;
                 }
             }
+            // Within this branch drain readable input before dispatching
+            // queued commands: a STOP can follow unrelated frames. Keep the
+            // outer select fair to media, timers and the legacy outlet.
+            next = async {
+                tokio::select! {
+                    biased;
+                    arriving = incoming.next() => Either::Left(arriving),
+                    Some(request) = session.navigation.recv(), if session.navigation.enabled() => Either::Right(request),
+                }
+            } => match next {
+                Either::Left(Some(Ok(chunk))) => session.handle(chunk).await?,
+                Either::Left(Some(Err(e))) => return Err(e.into()),
+                Either::Left(None) => return Ok(()),
+                Either::Right(request) => session.navigate(request).await?,
+            },
             turn = session.subscriptions.next_turn() => {
                 session.send(NEXT_TURN,&turn?.encode()).await?;
             }
-            arriving = incoming.next() => match arriving {
-                Some(Ok(chunk)) => session.handle(chunk).await?,
-                Some(Err(e)) => return Err(e.into()),
-                None => return Ok(()),
-            },
             // A picture from the CarPlay side, written straight through. It is
             // not put on the tick: the phone's encoder decides how often frames
             // come, and holding them back to a schedule of our own would only
@@ -377,6 +391,7 @@ impl Drop for Feeds<'_> {
 
 impl<W: Sender> Drop for Session<'_, W> {
     fn drop(&mut self) {
+        self.navigation.close();
         // The car has gone, and its position went with it: a phone still connected
         // to us would otherwise keep using the last place the car was.
         self.take_back_from_phone();
@@ -592,6 +607,7 @@ struct Session<'a, W: Sender> {
     policy_rx: Option<watch::Receiver<PolicyPatch>>,
     runtime_policy: PolicyPatch,
     effective_policy: Policy,
+    navigation: navigation::Control,
     subscriptions: subscriptions::State,
     set_clock: Option<fn(u64)>,
     writer: W,
@@ -869,15 +885,20 @@ impl<W: Sender> Session<'_, W> {
                 if self.car_version.is_some_and(|(major, _)| major > 2) {
                     self.send(CAR_DATA_SUBSCRIBE, &[]).await?;
                 }
-                // And the state of this device's own modules, which at this
-                // point is all four of them idle.
-                let body = proto::modules_at_rest();
-                self.send(MODULE_STATUS, &body).await?;
+                // Repeated HU_INFO must not undo an ordered SetModule.
+                // Preserve the original handshake for legacy hosts.
+                if !self.navigation.module_set {
+                    self.send(MODULE_STATUS, &proto::modules_at_rest()).await?;
+                }
                 if !self.up {
                     self.up = true;
                     self.status.with(|s| s.carlife.session_up = true);
                     tracing::info!("carlife.session_up");
+                    self.navigation.ready();
                     self.ports.delegate.session(true);
+                    if self.navigation.enabled() {
+                        self.ports.delegate.event(Event::NavigationReady);
+                    }
                 }
             }
             HU_STATISTIC_INFO => {

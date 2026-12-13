@@ -382,8 +382,7 @@ pub fn module_statuses(states: &[(i32, i32)]) -> Vec<u8> {
 /// one, so its state is only ever the idle one — see `modules_at_rest`.
 pub const PHONE_MODULE: i32 = 1;
 
-/// `CARLIFE_NAVI_MODULE_ID`: the navigation module. Nothing here guides a route,
-/// so its state is only ever the idle one — see `modules_at_rest`.
+/// `CARLIFE_NAVI_MODULE_ID`: the navigation module.
 pub const NAVI_MODULE: i32 = 2;
 
 /// `CARLIFE_MUSIC_MODULE_ID`: the module playing the song, whose state follows
@@ -405,9 +404,11 @@ pub const VR_RUNNING: i32 = 1;
 pub const MUSIC_IDLE: i32 = 0;
 pub const MUSIC_RUNNING: i32 = 1;
 
-/// `NaviState.IDLE`: a navigation that is not running, which is the only state
-/// this side has anything to say about a navigation module.
+/// `NaviState.IDLE`: no active navigation.
 pub const NAVI_IDLE: i32 = 0;
+
+/// `NaviState.RUNNING`: navigation is active.
+pub const NAVI_RUNNING: i32 = 1;
 
 /// `PhoneState.IDLE` and `VRState.IDLE`: the state the two modules above are in
 /// whenever this side has anything to say about them.

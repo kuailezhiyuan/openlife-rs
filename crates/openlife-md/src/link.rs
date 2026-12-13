@@ -26,9 +26,14 @@ pub struct Subscriptions {
     pub media: bool,
 }
 
-/// Observations of incoming protocol messages, before host command mapping.
+/// Protocol observations and connection-local navigation notifications.
+/// Since 0.1.0, exhaustive matches must also handle the two navigation variants.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Event {
+    /// Initial idle module states have been accepted by the transport.
+    NavigationReady,
+    /// One accepted turn-by-turn START or STOP, including repeated requests.
+    NavigationSubscription(crate::NavigationSubscription),
     Input(crate::InputEvent),
     ModuleControl(crate::ModuleControl),
     Vehicle {
@@ -56,8 +61,16 @@ pub trait Delegate: Send + Sync {
         None
     }
 
-    /// Called synchronously on the session loop. Existing mapped commands
-    /// still reach Input::press.
+    /// Called once per connection before initialization. Retain the handle to
+    /// opt into ordered commands and navigation events. To offer turn-by-turn
+    /// data, also enable navigation in [Self::subscriptions].
+    fn navigation(&self, _control: crate::NavigationControl) {}
+
+    /// Runs synchronously inside the single writer loop. Never block on queue
+    /// capacity or wait for a navigation result here: doing so deadlocks the
+    /// writer. Forward events to a separate task or use nonblocking
+    /// [crate::NavigationControl::try_submit] and await the receipt elsewhere.
+    /// Existing mapped commands still reach Input::press.
     fn event(&self, _event: Event) {}
     /// Read once per connection.
     fn subscriptions(&self) -> Subscriptions {

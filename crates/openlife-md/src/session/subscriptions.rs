@@ -101,6 +101,19 @@ impl<W: Sender> Session<'_, W> {
             self.subscriptions.turn = (self.subscriptions.navigation == Status::Active)
                 .then(|| self.ports.outlet.turn.subscribe());
         }
+        if self.subscriptions.navigation != Status::Unavailable
+            && matches!(service, HU_DATA_SUBSCRIBE_START | HU_DATA_SUBSCRIBE_STOP)
+            && entries.iter().any(|entry| entry.module == TURN_BY_TURN)
+        {
+            let snapshot = self
+                .navigation
+                .update(self.subscriptions.navigation == Status::Active);
+            if self.navigation.enabled() {
+                self.ports
+                    .delegate
+                    .event(Event::NavigationSubscription(snapshot));
+            }
+        }
         self.ports
             .delegate
             .event(Event::Subscription { service, entries });
