@@ -33,6 +33,30 @@ A receive queue that stays full for two seconds also ends the group, so an
 unresponsive consumer cannot hold the remaining sockets open indefinitely.
 The library does not launch ADB or configure port forwarding.
 
+## Handshake and authentication
+
+All transports follow the [HeadSwap phone handshake](https://github.com/YegorkaPomidorka/headswap/blob/c531d54507fc512badfcce82034ef62d53f6cf6b/android/app/src/main/java/com/yegorkapomidorka/headswap/Handshake.kt#L95-L135).
+On the first valid `HU_PROTOCOL_VERSION`, the MD sends `MATCH_STATUS`,
+`FOREGROUND`, `SCREEN_ON` and `MD_INFO` in order, without waiting for
+`HU_INFO` or a channel ID. Repeated version messages do not restart the session.
+The MD sends `FOREGROUND` again after the first `VIDEO_ENCODER_INIT_DONE`.
+
+The host receives `Delegate::session(true)` once the transport accepts
+`MD_INFO`. The MD schedules the initial `MODULE_STATUS` for 500 ms later.
+To send navigation commands, retain the controller from `Delegate::navigation`
+and wait for `Event::NavigationReady`. The session emits this event once the
+transport accepts the module list.
+
+Override `Delegate::mobile_identity` to supply a `proto::MobileIdentity`
+once per connection. The MD uses the same identity for `MD_INFO` and authentication.
+
+- For `2.0;<nonce>` with a nonempty nonce, the MD returns the lowercase hex
+  digest of `MD5("CARLIFE" + brand + model + sdk + nonce)` using UTF-8.
+  The SDK comes from string field 20 of `MD_INFO`. Only the second segment
+  of the challenge supplies the nonce. No key is required.
+- Other nonempty challenges use the caller's RSA `Signer`. If none is
+  supplied, the MD leaves those challenges unanswered and continues the session.
+
 ## Protocol events and subscriptions
 
 Implement `link::Delegate::event` to observe input, module control, mobile
@@ -58,9 +82,11 @@ Select `TurnDetail::TimeSeconds` or `TurnDetail::Icon` for field 6. On
 receive, `NextTurn::decode_time` and `NextTurn::decode_icon` select only
 the requested wire type, including when both occur in one message.
 
-Vehicle reports flow from HU to MD on channel 1 or 7. `VehicleData` covers
-speed, GPS, gyroscope, acceleration and oil data. This API leaves the existing
-vehicle subscription handshake unchanged. Gear reporting remains unresolved.
+On `HU_STATISTIC_INFO`, the MD checks the HU's channel ID and sends
+`MD_AUTHEN_RESULT`, an empty `FEATURE_CONFIG_REQUEST` and `CAR_DATA_SUBSCRIBE`,
+including on protocol 2. Vehicle reports flow from HU to MD on channel 1 or 7.
+`VehicleData` covers speed, GPS, gyroscope, acceleration and oil data.
+Gear reporting remains unresolved.
 
 ## Optional media profiles
 

@@ -1,4 +1,5 @@
 use super::*;
+mod handshake;
 mod navigation;
 mod policy;
 mod protocol;
@@ -278,35 +279,33 @@ impl Car {
         message
     }
 
-    /// The car naming its channel and then asking who is there, answered the
-    /// way a phone answers it: the verdict on that channel is one of the
-    /// seven, and it arrives after `MD_INFO` rather than before it.
-    async fn introduce(&mut self, channel: &str) -> frame::Message {
-        self.introduce_as(channel, 3).await
-    }
-
-    /// The same, with the protocol the car announces named. It is the first
-    /// thing a car says, and it decides whether the car is asked which of
-    /// its own data it can report — so a car below 3 has no such message
-    /// between the features and the module report.
-    async fn introduce_as(&mut self, channel: &str, major: i32) -> frame::Message {
+    async fn greet(&mut self, major: i32) -> frame::Message {
         let mut version = Vec::new();
         proto::put_int(&mut version, 1, major);
         proto::put_int(&mut version, 2, 0);
         self.send(HU_PROTOCOL_VERSION, &version).await;
-        self.expect(MATCH_STATUS).await;
+        assert_eq!(self.expect(MATCH_STATUS).await.body, [8, 1]);
+        assert!(self.expect(FOREGROUND).await.body.is_empty());
+        assert!(self.expect(SCREEN_ON).await.body.is_empty());
+        self.expect(MD_INFO).await
+    }
 
-        self.send(HU_STATISTIC_INFO, &statistics(channel)).await;
-        self.send(HU_INFO, &[]).await;
-
-        self.expect(FOREGROUND).await;
-        self.expect(MD_INFO).await;
-        self.expect(SCREEN_ON).await;
+    async fn expect_statistics_reply(&mut self) -> frame::Message {
         let verdict = self.expect(MD_AUTHEN_RESULT).await;
-        self.expect(FEATURE_CONFIG_REQUEST).await;
-        if major > 2 {
-            self.expect(CAR_DATA_SUBSCRIBE).await;
-        }
+        assert!(self.expect(FEATURE_CONFIG_REQUEST).await.body.is_empty());
+        assert!(self.expect(CAR_DATA_SUBSCRIBE).await.body.is_empty());
+        verdict
+    }
+
+    async fn introduce(&mut self, channel: &str) -> frame::Message {
+        self.introduce_as(channel, 3).await
+    }
+
+    async fn introduce_as(&mut self, channel: &str, major: i32) -> frame::Message {
+        self.greet(major).await;
+        self.send(HU_STATISTIC_INFO, &statistics(channel)).await;
+        let verdict = self.expect_statistics_reply().await;
+        self.send(HU_INFO, &[]).await;
         self.expect(MODULE_STATUS).await;
         verdict
     }
@@ -326,6 +325,7 @@ impl Car {
             .await;
         let answer = self.expect(VIDEO_ENCODER_INIT_DONE).await;
         assert_eq!(proto::decode_video_encoder_info(&answer.body), served);
+        self.expect(FOREGROUND).await;
     }
 
     async fn handshake(&mut self, asked: proto::VideoEncoderInfo) {
@@ -334,7 +334,9 @@ impl Car {
 
     async fn start_the_encoder(&mut self) {
         self.send(HU_VIDEO_ENCODER_START, &[]).await;
-        self.expect(FOREGROUND).await;
+        // START has no reply. Synchronize with the writer before inspecting the encoder.
+        self.send(HU_GO_TO_FOREGROUND, &[]).await;
+        self.expect(GO_TO_FOREGROUND_RESPONSE).await;
     }
 
     /// The car asking for another rate, and the rate it is answered with.
@@ -500,7 +502,7 @@ async fn a_tap_on_our_icon_asks_the_car_for_its_desktop() {
     assert!(message.body.is_empty(), "the command carries no body");
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn the_cars_channel_number_is_what_it_is_judged_by() {
     // A number out of the app's own table of 64.
     assert!(verdict("20062100".into()).await);
@@ -2015,11 +2017,8 @@ fn the_cars_stamp_is_read_as_utc_plus_eight() {
     assert_eq!(clock(0), "none");
 }
 
-/// A car that speaks protocol 2 is not asked which of its own data it can
-/// report: that question arrived with 3. What it reports anyway is read all
-/// the same, because nothing that takes a report is behind having asked.
 #[tokio::test]
-async fn a_car_below_protocol_three_is_not_asked_for_its_data_but_is_heard() {
+async fn protocol_two_subscribes_to_vehicle_data_and_accepts_reports() {
     let cfg = Machine::default();
     let (device, pipe) = tokio::io::duplex(64 * 1024);
     let status = Arc::new(Report::new());
@@ -2027,9 +2026,6 @@ async fn a_car_below_protocol_three_is_not_asked_for_its_data_but_is_heard() {
 
     let car = tokio::spawn(async move {
         let mut car = Car { pipe };
-        // The introduction expects no `CAR_DATA_SUBSCRIBE` between the
-        // features and the module report, which is the assertion: it would
-        // have arrived there.
         car.introduce_as("20062100", 2).await;
 
         // A car that reports regardless, which is the other half: the

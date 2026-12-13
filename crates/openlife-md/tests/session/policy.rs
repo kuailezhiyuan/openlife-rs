@@ -188,7 +188,7 @@ async fn a_closed_watch_keeps_its_last_limit_across_channel_changes() {
         panel.expect_cover(no_cover()).await;
 
         panel.car.send(HU_STATISTIC_INFO, &statistics(OTHER)).await;
-        panel.car.expect(MD_AUTHEN_RESULT).await;
+        panel.car.expect_statistics_reply().await;
         panel.artwork(b"1");
         panel.title("B", no_cover()).await;
     })
@@ -212,16 +212,9 @@ async fn zero_still_accepts_an_explicit_empty_picture() {
 async fn late_statistics_evict_the_cover_and_a_later_relaxation_does_not_restore_it() {
     let (_tx, host) = Host::new(PolicyPatch::default());
     connect(&media_ports(&host), |mut panel| async move {
+        panel.car.greet(2).await;
         panel.car.send(HU_INFO, &[]).await;
-        for service in [
-            FOREGROUND,
-            MD_INFO,
-            SCREEN_ON,
-            FEATURE_CONFIG_REQUEST,
-            MODULE_STATUS,
-        ] {
-            panel.car.expect(service).await;
-        }
+        panel.car.expect(MODULE_STATUS).await;
         panel.artwork(b"12345");
         panel.title("A", no_cover()).await;
         panel.artwork(b"1234");
@@ -231,16 +224,10 @@ async fn late_statistics_evict_the_cover_and_a_later_relaxation_does_not_restore
             .car
             .send(HU_STATISTIC_INFO, &statistics(LIMITED))
             .await;
-        // Both messages belong to the same statistics packet.
-        let first = panel.car.next().await;
-        if first.service_type == MD_AUTHEN_RESULT {
-            panel.expect_cover(no_cover()).await;
-        } else {
-            panel.check_cover(&first, no_cover());
-            panel.car.expect(MD_AUTHEN_RESULT).await;
-        }
+        panel.expect_cover(no_cover()).await;
+        panel.car.expect_statistics_reply().await;
         panel.car.send(HU_STATISTIC_INFO, &statistics(OTHER)).await;
-        panel.car.expect(MD_AUTHEN_RESULT).await;
+        panel.car.expect_statistics_reply().await;
         panel.title("B", no_cover()).await;
         panel.artwork(b"12345");
         panel.expect_cover(b"12345").await;
@@ -269,7 +256,7 @@ async fn a_stopped_subscription_clears_the_report_without_sending_metadata() {
             .car
             .send(HU_STATISTIC_INFO, &statistics(LIMITED))
             .await;
-        panel.car.expect(MD_AUTHEN_RESULT).await;
+        panel.car.expect_statistics_reply().await;
         panel.car.ask(&[MEDIA]).await;
         assert!(panel.report.artwork().is_none());
     })
@@ -449,7 +436,7 @@ async fn stopped_subscription_blocks_text_refresh_until_another_update_after_sta
         tx.send(text_limits(1, 0)).unwrap();
         // Force policy resolution while stopped and use the reply as a barrier.
         panel.car.send(HU_STATISTIC_INFO, &statistics(OTHER)).await;
-        panel.car.expect(MD_AUTHEN_RESULT).await;
+        panel.car.expect_statistics_reply().await;
         panel
             .car
             .send(HU_DATA_SUBSCRIBE_START, &module_list(&[MEDIA]))

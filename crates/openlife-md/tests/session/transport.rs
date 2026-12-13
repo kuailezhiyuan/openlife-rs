@@ -41,8 +41,8 @@ async fn tcp_handshake_vehicle_speed_and_disconnect() {
             for expected in [
                 MATCH_STATUS,
                 FOREGROUND,
-                MD_INFO,
                 SCREEN_ON,
+                MD_INFO,
                 MD_AUTHEN_RESULT,
                 FEATURE_CONFIG_REQUEST,
                 CAR_DATA_SUBSCRIBE,

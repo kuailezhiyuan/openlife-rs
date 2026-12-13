@@ -199,7 +199,6 @@ fn disconnected() -> io::Error {
 pub(super) struct Control {
     state: watch::Sender<State>,
     rx: mpsc::Receiver<Request>,
-    pub(super) module_set: bool,
 }
 
 impl Control {
@@ -207,11 +206,7 @@ impl Control {
         let (tx, rx) = mpsc::channel(8);
         let (state, snapshot) = watch::channel(State::default());
         (
-            Self {
-                state,
-                rx,
-                module_set: false,
-            },
+            Self { state, rx },
             NavigationControl {
                 tx,
                 state: snapshot,
@@ -282,7 +277,6 @@ impl<W: Sender> Session<'_, W> {
                     &proto::module_status(proto::NAVI_MODULE, value),
                 )
                 .await?;
-                self.navigation.module_set = true;
                 Ok(self.navigation.commit())
             }
             NavigationCommand::SendTurn(_) if !self.navigation.accepts(state) => {

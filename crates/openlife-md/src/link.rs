@@ -30,7 +30,7 @@ pub struct Subscriptions {
 /// Since 0.1.0, exhaustive matches must also handle the two navigation variants.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Event {
-    /// Initial idle module states have been accepted by the transport.
+    /// Initial module states have been accepted by the transport.
     NavigationReady,
     /// One accepted turn-by-turn START or STOP, including repeated requests.
     NavigationSubscription(crate::NavigationSubscription),
@@ -49,6 +49,25 @@ pub enum Event {
 
 /// What the host is told as the session runs.
 pub trait Delegate: Send + Sync {
+    /// Read once per connection, before the head unit identifies itself.
+    /// The advertised brand, model and textual SDK also enter the MD5 response.
+    fn mobile_identity(&self, machine: &crate::machine::Machine) -> crate::proto::MobileIdentity {
+        crate::proto::MobileIdentity {
+            device: crate::proto::DeviceInfo {
+                os: "Android".into(),
+                brand: machine.name.clone(),
+                model: machine.name.clone(),
+                release: "10".into(),
+                sdk_int: 29,
+                bt_address: machine.bt_address.clone(),
+            },
+            manufacturer: machine.vendor.clone(),
+            sdk: "29".into(),
+            carlife_version: "8.9.0".into(),
+            carlife_type: 1,
+        }
+    }
+
     /// Host defaults for this connection. The channel is unknown until
     /// the head unit sends its statistics. Matching rules belong to the host.
     fn policy_override(&self, _channel: Option<&str>) -> crate::policy::PolicyPatch {

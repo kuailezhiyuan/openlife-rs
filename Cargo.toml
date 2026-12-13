@@ -15,6 +15,7 @@ base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 futures-util = "0.3"
 libc = "0.2"
+md-5 = "0.10"
 rand = "0.8"
 rsa = "0.9"
 serde = { version = "1", features = ["derive"] }

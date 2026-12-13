@@ -130,7 +130,7 @@ pub struct Carlife {
     pub channel_legal: Option<bool>,
     /// The challenge the head unit set, as it arrived.
     pub challenge: Option<String>,
-    /// Whether that challenge was answered. `false` is a session with no key.
+    /// Whether the transport accepted the response to that challenge.
     pub challenge_answered: Option<bool>,
     /// The head unit's own verdict on us, from `HU_AUTHEN_RESULT`.
     pub accepted: Option<bool>,

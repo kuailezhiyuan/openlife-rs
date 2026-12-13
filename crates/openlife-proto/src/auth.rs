@@ -6,15 +6,11 @@
 //! as something else altogether, and a car whose channel the phone does not accept
 //! is told so.
 //!
-//! The car's half is asymmetric cryptography. Baidu generates one key pair, keeps
-//! the private half for its app and gives the public half to the head units built
-//! to talk to it; a car sends a string and takes it back only if it has been
-//! through that private key. Answering is therefore a matter of holding the key,
-//! which is the app's own, extracted from the APK, because Baidu does not hand
-//! that half out. It reaches this crate already parsed: the program reads the
-//! key and hands over a `Signer`, which puts the challenge through it. A key it
-//! cannot read is skipped instead: the head unit is left unauthenticated, asks
-//! again every half minute, and the streams run either way.
+//! The car selects the response format in its challenge. A `2.0;` prefix with a nonce
+//! requests an MD5 digest of the advertised mobile identity and a nonce.
+//! Legacy challenges require an RSA private key supplied by the caller.
+//! Protocol reference for v2: HeadSwap c531d54507fc512badfcce82034ef62d53f6cf6b,
+//! `Handshake.kt` and `ProtocolHandshake.kt`.
 //!
 //! The phone's half has no secret in it: the car sends its channel number along
 //! with its statistics, an app accepts it when it looks like one of the numbers
@@ -23,13 +19,46 @@
 //! Both are in the guide's §17. The channel rule is not: it was read out of the
 //! app itself.
 
+use crate::proto::MobileIdentity;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
+use md5::{Digest, Md5};
 use rsa::pkcs1::DecodeRsaPrivateKey;
 use rsa::pkcs1v15::Pkcs1v15Sign;
 use rsa::pkcs8::DecodePrivateKey;
 use rsa::traits::PublicKeyParts;
 use rsa::RsaPrivateKey;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Challenge<'a> {
+    Md5V2 { nonce: &'a str },
+    Rsa { text: &'a str },
+}
+
+/// Only the second segment of a v2 challenge contributes to the response.
+pub fn parse_challenge(value: &str) -> Result<Challenge<'_>, &'static str> {
+    if value.is_empty() {
+        return Err("empty authentication challenge");
+    }
+    // HeadSwap selects MD5 only for a non-empty second segment.
+    let mut parts = value.split(';');
+    match (parts.next(), parts.next()) {
+        (Some("2.0"), Some(nonce)) if !nonce.is_empty() => Ok(Challenge::Md5V2 { nonce }),
+        _ => Ok(Challenge::Rsa { text: value }),
+    }
+}
+
+/// Hash the UTF-8 strings sent in MD_INFO, including SDK (field 20).
+pub fn answer_md5_v2(identity: &MobileIdentity, nonce: &str) -> String {
+    let digest = Md5::new()
+        .chain_update(b"CARLIFE")
+        .chain_update(&identity.device.brand)
+        .chain_update(&identity.device.model)
+        .chain_update(&identity.sdk)
+        .chain_update(nonce)
+        .finalize();
+    format!("{digest:x}")
+}
 
 /// The CarLife version this device answers challenges as.
 ///

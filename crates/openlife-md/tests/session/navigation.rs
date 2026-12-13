@@ -123,7 +123,7 @@ async fn start(car: &mut Car) {
     car.ask(&[TURN_BY_TURN]).await;
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn ready_waits_for_the_whole_initial_module_report() {
     let host = &Host::default();
     // Only the outer header fits. The session cannot finish writing the
@@ -136,16 +136,14 @@ async fn ready_waits_for_the_whole_initial_module_report() {
                 .unwrap(),
             NotReady
         );
-        car.send(HU_INFO, &[]).await;
-        for service in [FOREGROUND, MD_INFO, SCREEN_ON, FEATURE_CONFIG_REQUEST] {
-            car.expect(service).await;
-        }
+        car.greet(2).await;
+        tokio::time::advance(Duration::from_millis(500)).await;
         assert!(host.events.lock().unwrap().is_empty());
         let mut early = nav.try_submit(SendTurn(turn(100))).unwrap();
         assert_eq!(early.try_recv().unwrap().unwrap(), NotReady);
         assert_eq!(
             car.expect(MODULE_STATUS).await.body,
-            proto::modules_at_rest()
+            proto::module_statuses(&[(1, 0), (2, 0), (3, 0), (4, 0), (6, 0), (8, 0), (9, 0)])
         );
         assert_eq!(*host.events.lock().unwrap(), [Event::NavigationReady]);
 
@@ -373,23 +371,17 @@ async fn the_legacy_outlet_works_without_opting_into_navigation_events() {
 async fn repeated_hu_info_does_not_reset_a_running_module() {
     let host = &Host::default();
     host.connect(65536, |mut car, nav| async move {
-        for round in 0..2 {
-            car.send(HU_INFO, &[]).await;
-            for service in [FOREGROUND, MD_INFO, SCREEN_ON, FEATURE_CONFIG_REQUEST] {
-                car.expect(service).await;
-            }
-            if round == 0 {
-                car.expect(MODULE_STATUS).await;
-                assert_eq!(
-                    nav.execute(SetModule(Running)).await.unwrap(),
-                    applied(0, false)
-                );
-                assert_eq!(
-                    car.expect(MODULE_STATUS).await.body,
-                    proto::module_status(2, 1)
-                );
-            }
-        }
+        car.introduce("20062100").await;
+        assert_eq!(
+            nav.execute(SetModule(Running)).await.unwrap(),
+            applied(0, false)
+        );
+        assert_eq!(
+            car.expect(MODULE_STATUS).await.body,
+            proto::module_status(2, 1)
+        );
+        car.send(HU_INFO, &[]).await;
+        car.send(HU_PROTOCOL_VERSION, &[8, 3, 16, 0]).await;
         assert_eq!(*host.events.lock().unwrap(), [Event::NavigationReady]);
         car.ask(&[TURN_BY_TURN]).await;
     })

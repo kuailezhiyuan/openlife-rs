@@ -105,10 +105,11 @@ async fn exercise(channel: &str, art_size: usize, expected_art: usize, truncate:
         send(&mut pipe, HU_INFO, &[]).await;
         for id in [
             FOREGROUND,
-            MD_INFO,
             SCREEN_ON,
+            MD_INFO,
             MD_AUTHEN_RESULT,
             FEATURE_CONFIG_REQUEST,
+            CAR_DATA_SUBSCRIBE,
             MODULE_STATUS,
         ] {
             expect(&mut pipe, id).await;

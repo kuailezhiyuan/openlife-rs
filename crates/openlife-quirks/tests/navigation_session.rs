@@ -229,18 +229,13 @@ impl Car {
 
     async fn introduce(&mut self) {
         self.send(HU_PROTOCOL_VERSION, &[8, 2, 16, 0]).await;
-        self.expect(MATCH_STATUS).await;
-        self.query().await;
-        self.send(HU_INFO, &[]).await;
-        for id in [
-            FOREGROUND,
-            MD_INFO,
-            SCREEN_ON,
-            FEATURE_CONFIG_REQUEST,
-            MODULE_STATUS,
-        ] {
+        for id in [MATCH_STATUS, FOREGROUND, SCREEN_ON, MD_INFO] {
             self.expect(id).await;
         }
+        self.query().await;
+        self.send(HU_INFO, &[]).await;
+        advance(Duration::from_millis(500)).await;
+        self.expect(MODULE_STATUS).await;
     }
 
     async fn statistics(&mut self, channel: &str) {
@@ -248,6 +243,8 @@ impl Car {
         proto::put_str(&mut stats, 4, channel);
         self.send(HU_STATISTIC_INFO, &stats).await;
         self.expect(MD_AUTHEN_RESULT).await;
+        self.expect(FEATURE_CONFIG_REQUEST).await;
+        self.expect(CAR_DATA_SUBSCRIBE).await;
     }
 
     async fn module(&mut self, status: i32) {
