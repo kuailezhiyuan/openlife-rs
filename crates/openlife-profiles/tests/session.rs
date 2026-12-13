@@ -113,6 +113,9 @@ async fn navigation_subscribed_before_statistics_survives_repeated_channel_repor
     result.unwrap();
 }
 
+#[path = "session/siri.rs"]
+mod siri;
+
 #[path = "session/video.rs"]
 mod video;
 

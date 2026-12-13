@@ -19,6 +19,7 @@ pub struct Profile {
     pub video: VideoProfile,
     pub duplicate_down_window: Option<Duration>,
     pub hud: Option<Hud>,
+    pub siri_half_duplex: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,6 +35,7 @@ impl Profile {
             channel: None,
             duplicate_down_window: None,
             hud: None,
+            siri_half_duplex: false,
             video: VideoProfile {
                 max_frame_bytes: None,
                 recovery: None,

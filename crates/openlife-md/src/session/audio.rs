@@ -2,7 +2,22 @@
 use super::{Result, Sender, Session};
 use crate::{frame, proto, service::*};
 
-/// State reported on both the VR and command channels.
+/// Explicit assistant intent from the host. A wake key alone never selects a direction.
+#[derive(Debug, PartialEq, Eq)]
+pub enum AssistantCommand {
+    Listen,
+    /// Begin a reply, including a direct answer without a prior Listen.
+    Reply,
+    /// 16 kHz mono PCM16LE, with a timestamp relative to the reply.
+    Data {
+        timestamp_ms: u32,
+        data: Vec<u8>,
+    },
+    /// Finish or cancel the current turn.
+    End,
+}
+
+/// VR module state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VrStatus {
     Idle,
@@ -19,6 +34,8 @@ pub enum AudioCommand {
     MicEnd,
     /// Write VR_MODULE_STATUS first, then MODULE_STATUS.
     SetVrModule(VrStatus),
+    /// Report MODULE_STATUS on Ch1 alone.
+    ReportVrModule(VrStatus),
     /// Announce a playback format without changing the microphone or module.
     VrInit { rate: u32, channels: u16 },
     /// Signed little-endian 16-bit PCM in the announced format.
@@ -48,7 +65,7 @@ impl AudioCommand {
 pub(super) enum AfterWrite {
     Done,
     Recording(bool),
-    ReportVr(i32),
+    ReportVr(VrStatus),
 }
 
 impl<W: Sender> Session<'_, W> {
@@ -65,14 +82,21 @@ impl<W: Sender> Session<'_, W> {
                 )
                 .await?
             }
-            SetVrModule(status) => {
+            SetVrModule(status) | ReportVrModule(status) => {
                 let state = match status {
                     VrStatus::Idle => proto::MODULE_IDLE,
                     VrStatus::Running => proto::VR_RUNNING,
                 };
                 let body = proto::module_status(proto::VR_MODULE, state);
-                self.start_write(VR_MODULE_STATUS, 0, &body, AfterWrite::ReportVr(state))
-                    .await?
+                if matches!(command, SetVrModule(_)) {
+                    self.start_write(VR_MODULE_STATUS, 0, &body, AfterWrite::ReportVr(status))
+                        .await?
+                } else {
+                    // A later snapshot joins the same ordered command lane.
+                    self.vr_module = state;
+                    self.start_write(MODULE_STATUS, 0, &body, AfterWrite::Done)
+                        .await?
+                }
             }
             VrInit { rate, channels } => {
                 self.start_write(
@@ -97,16 +121,14 @@ impl<W: Sender> Session<'_, W> {
         match after {
             AfterWrite::Done => {}
             AfterWrite::Recording(on) => self.mic_recording = on,
-            AfterWrite::ReportVr(state) => {
-                let body = proto::module_status(proto::VR_MODULE, state);
-                self.writes.audio = Some(
-                    self.start_write(MODULE_STATUS, 0, &body, AfterWrite::Done)
-                        .await?,
-                );
-                // Any later snapshot joins the same ordered command lane.
-                // It must reflect this status even while confirmation is pending.
-                self.vr_module = state;
+            AfterWrite::ReportVr(status) => {
+                return self
+                    .audio_command(AudioCommand::ReportVrModule(status))
+                    .await;
             }
+        }
+        if let Some(next) = self.writes.audio_tail.next() {
+            self.audio_command(next).await?;
         }
         Ok(())
     }

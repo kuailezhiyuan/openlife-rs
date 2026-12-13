@@ -10,6 +10,7 @@ pub const fn base() -> Profile {
 pub const fn hu_20772104() -> Profile {
     let mut profile = base();
     profile.channel = Some(CHANNEL_20772104);
+    profile.siri_half_duplex = true;
     // Field captures show DOWN, DOWN, UP. Headswap h725 bounds the duplicate.
     profile.duplicate_down_window = Some(Duration::from_millis(150));
     // Headswap h137: an UPDATE alone cannot wake a dormant cluster.

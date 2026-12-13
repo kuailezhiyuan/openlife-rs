@@ -19,7 +19,7 @@ pub use link::Subscriptions;
 pub use openlife_proto::*;
 pub use outlet::{VideoAdmission, VideoQueueSnapshot};
 pub use ports::Ports;
-pub use session::audio::{AudioCommand, VrStatus};
+pub use session::audio::{AssistantCommand, AudioCommand, VrStatus};
 pub use session::behavior::{
     HostCommand, HostNavigation, KeyframeReason, NavigationStatus, RouteId, SessionAction,
     SessionBehavior, SessionEvent, SessionHandle, StandardBehavior, VideoEncoderState,

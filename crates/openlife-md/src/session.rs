@@ -244,9 +244,10 @@ pub(crate) async fn serve(
     let mut incoming_due = 0;
     let mut host_due = 0;
     let mut inbound_while_waiting = 0;
-    let mut waiting_navigation = None;
+    let mut waiting_host = None;
     let mut host_open = true;
     let mut host_voice = false;
+    let mut assistant_active = false;
     enum Dispatch {
         Incoming(Option<std::io::Result<frame::Chunk>>),
         Host(Option<HostCommand>),
@@ -269,7 +270,7 @@ pub(crate) async fn serve(
         let plugin_deadline = session.behavior.next_deadline().map(Instant::from_std);
         let poll_host = host_open
             && session.up
-            && waiting_navigation.is_none()
+            && (waiting_host.is_none() || modules_due.is_none())
             && session.writes.greeting.is_none()
             && session.writes.audio.is_none()
             && session.writes.module.is_none();
@@ -285,7 +286,7 @@ pub(crate) async fn serve(
         let defer_tick = !poll_host
             && session.up
             && host_due < INPUT_QUOTA
-            && (waiting_navigation.is_some() || !session.host_rx.is_empty());
+            && (waiting_host.is_some() || !session.host_rx.is_empty());
         tokio::select! {
             changed = session.streaming.changed() => {
                 changed.context("screen stream publisher disconnected")?;
@@ -302,7 +303,12 @@ pub(crate) async fn serve(
                     written = Pending::finish(&mut session.writes.tts_end) => Dispatch::PromptEnded(written),
                     _ = wait_until(modules_due) => Dispatch::ModulesDue,
                     arriving = incoming.next(), if (defer_tick || incoming_due < INPUT_QUOTA) && (!poll_host || inbound_while_waiting < INPUT_QUOTA) => Dispatch::Incoming(arriving),
-                    command = session.host_rx.recv(), if poll_host && host_due < INPUT_QUOTA => Dispatch::Host(command),
+                    command = async {
+                        match waiting_host.take() {
+                            Some(command) => Some(command),
+                            None => session.host_rx.recv().await,
+                        }
+                    }, if poll_host && host_due < INPUT_QUOTA => Dispatch::Host(command),
                     _ = wait_until(plugin_deadline), if !defer_tick => Dispatch::Tick,
                 }
             } => match next {
@@ -333,13 +339,10 @@ pub(crate) async fn serve(
                 Dispatch::ModulesDue => {
                     session.initial_modules().await?;
                     session.dispatch(SessionEvent::Ready).await?;
-                    if let Some(nav) = waiting_navigation.take() {
-                        session.dispatch(SessionEvent::Host(nav)).await?;
-                    }
                 }
                 Dispatch::Incoming(Some(Ok(chunk))) => {
                     incoming_due += usize::from(due);
-                    if poll_host && !session.host_rx.is_empty() {
+                    if poll_host && (waiting_host.is_some() || !session.host_rx.is_empty()) {
                         inbound_while_waiting += 1;
                     }
                     session.handle(chunk).await?;
@@ -350,6 +353,23 @@ pub(crate) async fn serve(
                     host_due += usize::from(due);
                     inbound_while_waiting = 0;
                     match command {
+                        // A snapshot repeating VR_RUNNING can restart capture during a reply.
+                        Some(command @ (HostCommand::Navigation(_) | HostCommand::Assistant(_))) if modules_due.is_some() => waiting_host = Some(command),
+                        Some(HostCommand::Assistant(intent)) => {
+                            let ending = matches!(intent, audio::AssistantCommand::End);
+                            let writes = session.behavior.assistant(intent);
+                            if !writes.iter().all(audio::AudioCommand::validate) {
+                                continue;
+                            }
+                            let mut writes = writes.into_iter();
+                            let Some(first) = writes.next() else { continue };
+                            if !assistant_active {
+                                session.close_voice().await?;
+                            }
+                            assistant_active = !ending;
+                            session.writes.audio_tail = writes;
+                            session.audio_command(first).await?;
+                        }
                         Some(HostCommand::Audio(command)) => {
                             if !command.validate() {
                                 continue;
@@ -360,7 +380,6 @@ pub(crate) async fn serve(
                             }
                             session.audio_command(command).await?;
                         }
-                        Some(HostCommand::Navigation(nav)) if modules_due.is_some() => waiting_navigation = Some(nav),
                         Some(HostCommand::Navigation(nav)) => session.dispatch(SessionEvent::Host(nav)).await?,
                         None => host_open = false,
                     }
@@ -415,7 +434,7 @@ pub(crate) async fn serve(
             // The voice channel: what the assistant says, and what the other end
             // of a call says. Written as it arrives, like the three above —
             // there is no idle timeout, because silence in a call is silence.
-            item = recv_feed(&mut feeds.voice), if !host_voice => match item {
+            item = recv_feed(&mut feeds.voice), if !host_voice && !assistant_active && session.writes.audio.is_none() => match item {
                 Some(item) => {
                     session.send_voice(item).await?;
                 }
@@ -559,12 +578,7 @@ fn command_for(key: i32) -> Option<Command> {
     })
 }
 
-/// What the car's `MSG_CMD_MODULE_CONTROL` asks the CarPlay side to do.
-///
-/// The media HID device carries play and pause and nothing else: a phone has no
-/// way to be told to stop a navigation or an assistant. So the song is the one
-/// module with a command behind it, and the rest are `None` — reported by the
-/// caller rather than acted on.
+/// Standard media controls take precedence over profile mappings.
 fn command_for_control(control: proto::ModuleControl) -> Option<Command> {
     match (control.module, control.state) {
         (proto::MUSIC_MODULE, proto::MUSIC_IDLE) => Some(Command::Pause),
@@ -1281,18 +1295,14 @@ impl<W: Sender> Session<'_, W> {
                 self.subscription(message.service_type, &message.body)
                     .await?;
             }
-            // The car taking the audio into its own hands: it asks for one of
-            // the phone's modules to be stopped, paused or resumed. Only the song
-            // has a CarPlay command behind it — the media HID device has play and
-            // pause keys — so a navigation or an assistant the car wants stopped
-            // is reported and left running rather than guessed at.
             HU_MODULE_CONTROL => {
                 let Some(control) = proto::ModuleControl::decode(&message.body) else {
                     tracing::warn!("malformed module control");
                     return Ok(());
                 };
                 self.ports.delegate.event(Event::ModuleControl(control));
-                let command = command_for_control(control);
+                let command =
+                    command_for_control(control).or_else(|| self.behavior.module_command(control));
                 tracing::info!(
                     "carlife.msg.recv service_type={} moduleID={}({}) statusID={}({}) action={}",
                     names::ServiceType(HU_MODULE_CONTROL),

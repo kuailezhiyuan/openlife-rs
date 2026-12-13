@@ -208,3 +208,64 @@ async fn initial_module_report_preserves_a_prompt_started_during_the_greeting_de
     let (result, ()) = tokio::join!(run(device, &settings, None, &ports), peer);
     result.unwrap();
 }
+
+#[tokio::test(start_paused = true)]
+async fn prompt_sharing_navi_waits_for_an_in_flight_route_write() {
+    #[derive(Default)]
+    struct SharedNavi(StandardBehavior);
+
+    impl SessionBehavior for SharedNavi {
+        fn tts_requires_navi(&self) -> bool {
+            true
+        }
+
+        fn on_event(&mut self, now: Deadline, event: SessionEvent) -> Vec<SessionAction> {
+            self.0.on_event(now, event)
+        }
+    }
+
+    let watched = Watched {
+        behavior: Some(Box::new(|| Box::<SharedNavi>::default())),
+        ..Default::default()
+    };
+    let ports = ports(
+        Arc::new(Outlet::new()),
+        &watched,
+        home(),
+        Arc::new(Report::new()),
+        no_location(),
+    );
+    let sink = ports.outlet.sink();
+    let (device, pipe) = tokio::io::duplex(4096);
+    let (tx, mut gates) = tokio::sync::mpsc::channel(1);
+    let settings = Machine::default();
+    let peer = async {
+        let mut car = Car { pipe };
+        let info = gated_info(&mut car, &mut gates).await;
+        confirm_info(&mut car, info).await;
+        watched
+            .handle()
+            .try_send(HostCommand::Navigation(HostNavigation::RouteStarted(
+                RouteId(1),
+            )))
+            .unwrap();
+        assert_eq!(
+            car.expect(MODULE_STATUS).await.body,
+            proto::module_status(proto::NAVI_MODULE, proto::NAVI_RUNNING)
+        );
+        let module = gates.recv().await.unwrap();
+        sink.navi(Navi::Pcm {
+            timestamp_ms: 7,
+            data: vec![3, 4],
+        });
+        car.expect_silence(Duration::from_millis(150)).await;
+        module.send(Ok(())).unwrap();
+        car.expect(NAVI_TTS_INIT).await;
+        assert_eq!(car.expect(NAVI_TTS_DATA).await.body, [3, 4]);
+    };
+    let (result, ()) = tokio::join!(
+        run_transport(Gated(device, tx), &settings, None, &ports),
+        peer
+    );
+    result.unwrap();
+}

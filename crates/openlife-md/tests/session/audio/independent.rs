@@ -264,3 +264,70 @@ async fn pending_greeting_keeps_eof_live_and_never_releases_queued_audio() {
     .await
     .unwrap();
 }
+
+#[tokio::test(start_paused = true)]
+async fn assistant_batch_waits_for_each_write_before_switching_channels_or_reopening() {
+    use crate::{AssistantCommand, AudioCommand, HostCommand::Assistant};
+    struct Speech;
+    impl SessionBehavior for Speech {
+        fn assistant(&mut self, command: AssistantCommand) -> Vec<AudioCommand> {
+            match command {
+                AssistantCommand::Reply => vec![
+                    MicEnd,
+                    VrInit {
+                        rate: 16000,
+                        channels: 1,
+                    },
+                ],
+                AssistantCommand::End => vec![VrStop, ReportVrModule(VrStatus::Idle)],
+                _ => panic!("unexpected intent {command:?}"),
+            }
+        }
+    }
+    let host = Watched {
+        behavior: Some(Box::new(|| Box::new(Speech))),
+        ..Default::default()
+    };
+    let ports = ports(
+        quiet(),
+        &host,
+        home(),
+        Arc::new(Report::new()),
+        no_location(),
+    );
+    let (device, pipe) = tokio::io::duplex(65536);
+    let (tx, mut gates) = mpsc::channel(1);
+    let peer = async {
+        let mut car = Car { pipe };
+        let info = gated_info(&mut car, &mut gates).await;
+        let session = host.handle();
+        session
+            .try_send(Assistant(AssistantCommand::Reply))
+            .unwrap();
+        session.try_send(Assistant(AssistantCommand::End)).unwrap();
+        session.try_send(Audio(MicStart)).unwrap();
+        confirm_info(&mut car, info).await;
+        for service in [
+            MIC_RECORD_END,
+            VR_INIT,
+            VR_STOP,
+            MODULE_STATUS,
+            MIC_RECOG_START,
+        ] {
+            car.expect(service).await;
+            let gate = gates.recv().await.unwrap();
+            car.expect_silence(Duration::from_millis(25)).await;
+            gate.send(Ok(())).unwrap();
+        }
+    };
+    let machine = Machine::default();
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::join!(
+            run_transport(Gated(device, tx), &machine, None, &ports),
+            peer
+        )
+    })
+    .await
+    .unwrap();
+    result.unwrap();
+}

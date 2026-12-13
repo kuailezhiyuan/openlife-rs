@@ -1,6 +1,6 @@
 //! Per-connection control. The session owns the behavior and executes its
 //! actions in order on the same writer that received the event.
-use super::audio::AudioCommand;
+use super::audio::{AssistantCommand, AudioCommand};
 use super::handshake::{HandshakeEvent, HandshakeStep};
 use super::video::{Keyframes, VideoRecovery};
 use crate::{link::Subscriptions, NextTurn, Track, TurnDetail};
@@ -93,9 +93,24 @@ pub trait SessionBehavior: Send {
         Subscriptions::default()
     }
 
+    /// Queue Ch4 INIT behind any pending NAVI module write.
+    fn tts_requires_navi(&self) -> bool {
+        false
+    }
+
     /// Filter commands sent to Input. The delegate still observes the raw event.
     fn accept_input(&mut self, _now: Instant, _event: &crate::InputEvent) -> bool {
         true
+    }
+
+    /// Map additional module controls to input. The delegate still sees the raw control.
+    fn module_command(&self, _control: crate::ModuleControl) -> Option<crate::Command> {
+        None
+    }
+
+    /// Expand one assistant intent into ordered, individually confirmed writes.
+    fn assistant(&mut self, _command: AssistantCommand) -> Vec<AudioCommand> {
+        Vec::new()
     }
 
     /// Maximum VIDEO_DATA access unit size, excluding protocol headers.
@@ -123,6 +138,10 @@ pub struct StandardBehavior {
 }
 
 impl StandardBehavior {
+    pub fn tbt_active(&self) -> bool {
+        self.tbt_active
+    }
+
     pub fn set_video_recovery(&mut self, recovery: Option<VideoRecovery>) {
         self.keyframes.configure(recovery);
     }
@@ -169,11 +188,14 @@ pub enum HostCommand {
     /// The first audio command takes over voice for this connection. Do not
     /// mix it with the outlet voice feed. Music and Ch4 remain independent.
     Audio(AudioCommand),
+    /// Supported profiles take over the voice feed until AssistantCommand::End.
+    /// Finish the turn before submitting ordinary call audio or raw commands.
+    Assistant(AssistantCommand),
 }
 
 /// One bounded FIFO per connection. Success means queued, not written.
-/// Commands wait for MD_INFO, and a navigation command at the head waits
-/// for the initial module list before it or any later command can run.
+/// Commands wait for MD_INFO. Navigation and assistant commands also hold
+/// the FIFO until the initial module list has been sent.
 #[derive(Debug, Clone)]
 pub struct SessionHandle(mpsc::Sender<HostCommand>);
 
