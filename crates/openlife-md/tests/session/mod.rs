@@ -1,4 +1,5 @@
 use super::*;
+mod protocol;
 
 use crate::link::{Delegate, Input, Location};
 use crate::outlet::Outlet;
@@ -31,12 +32,22 @@ fn no_location() -> Arc<dyn Location> {
 /// What a session tells the host, for a test to read back.
 #[derive(Default)]
 struct Watched {
+    events: Mutex<Vec<Event>>,
+    offers: crate::link::Subscriptions,
     sessions: Mutex<Vec<bool>>,
     screens: Mutex<Vec<(u32, u32, u32)>>,
     channels: Mutex<Vec<Option<String>>>,
 }
 
 impl Delegate for Watched {
+    fn event(&self, event: Event) {
+        self.events.lock().unwrap().push(event);
+    }
+
+    fn subscriptions(&self) -> crate::link::Subscriptions {
+        self.offers
+    }
+
     fn session(&self, up: bool) {
         self.sessions.lock().unwrap().push(up);
     }

@@ -1,17 +1,9 @@
-//! The CarLife message bodies, in as much protobuf as they need.
-//!
-//! Every body on every channel is a protobuf message, and the car's own library
-//! ships the `.proto` for each one — they are the source of the field numbers
-//! below, and a copy sits in `../CarLifePort/vendor/carlife/…/protobuf/proto`
-//! for anyone checking one. What is written here is the smallest amount of
-//! protobuf that can carry them: tags, varints and length-delimited fields, no
-//! code generator and no dependency.
-//!
-//! That is affordable because the messages are small and flat. The largest is
-//! `MD_INFO`, which is twenty-three optional strings, and we fill six of them.
-//! Everything else is one to eight scalars. What the encoders are *not* is
-//! forgiving: the car reads these with a generated parser, so a body that does
-//! not decode makes the message disappear rather than fail loudly.
+//! CarLife message bodies, based on the CarLifeVehicleLib protobuf schemas.
+//! Control fields use varints and length-delimited values. Inertial sensors
+//! additionally carry little-endian fixed64 doubles.
+
+mod reader;
+pub(crate) use reader::Reader;
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -40,28 +32,13 @@ impl<'a> Fields<'a> {
     }
 
     pub fn next_field(&mut self) -> Option<Field<'a>> {
-        let tag = take_varint(&mut self.rest)? as u32;
-        let number = tag >> 3;
-        if number == 0 {
-            return None;
-        }
-        match tag & 0x7 {
-            0 => Some(Field::Varint {
-                number,
-                value: take_varint(&mut self.rest)?,
-            }),
-            2 => {
-                let len = take_varint(&mut self.rest)? as usize;
-                if self.rest.len() < len {
-                    return None;
-                }
-                let (value, rest) = self.rest.split_at(len);
-                self.rest = rest;
-                Some(Field::Bytes { number, value })
+        loop {
+            let (number, value) = reader::next(&mut self.rest)?;
+            match value {
+                reader::Value::Int(value) => return Some(Field::Varint { number, value }),
+                reader::Value::Bytes(value) => return Some(Field::Bytes { number, value }),
+                reader::Value::Double(_) | reader::Value::Fixed32 => continue,
             }
-            // Wire types 1 and 5 are fixed-width integers and 3 and 4 are
-            // groups; CarLife uses none of them.
-            _ => None,
         }
     }
 }
@@ -70,6 +47,9 @@ fn take_varint(rest: &mut &[u8]) -> Option<u64> {
     let mut value = 0u64;
     for shift in (0..70).step_by(7) {
         let (byte, tail) = rest.split_first()?;
+        if shift == 63 && *byte > 1 {
+            return None;
+        }
         value |= ((byte & 0x7f) as u64) << shift;
         *rest = tail;
         if byte & 0x80 == 0 {
@@ -136,6 +116,16 @@ pub fn put_int(out: &mut Vec<u8>, number: u32, value: i32) {
     // A negative `int32` is sign-extended to ten bytes, which is what the
     // generated encoders emit and therefore what the car's parser expects.
     put_varint(out, value as i64 as u64);
+}
+
+pub(crate) fn put_uint(out: &mut Vec<u8>, number: u32, value: u64) {
+    tag(out, number, 0);
+    put_varint(out, value);
+}
+
+pub(crate) fn put_double(out: &mut Vec<u8>, number: u32, value: f64) {
+    tag(out, number, 1);
+    out.extend_from_slice(&value.to_le_bytes());
 }
 
 fn put_bool(out: &mut Vec<u8>, number: u32, value: bool) {
@@ -520,6 +510,24 @@ pub fn decode_hu_info(body: &[u8]) -> HuInfo<'_> {
 pub struct ModuleControl {
     pub module: i32,
     pub state: i32,
+}
+
+impl ModuleControl {
+    /// A control command contains one pair, unlike the status list.
+    pub fn encode(self) -> Vec<u8> {
+        let mut out = Vec::new();
+        put_int(&mut out, 1, self.module);
+        put_int(&mut out, 2, self.state);
+        out
+    }
+
+    pub fn decode(body: &[u8]) -> Option<Self> {
+        let fields = Reader::parse(body)?;
+        Some(Self {
+            module: fields.int(1)?,
+            state: fields.int(2)?,
+        })
+    }
 }
 
 pub fn decode_module_control(body: &[u8]) -> ModuleControl {
@@ -1102,7 +1110,10 @@ mod tests {
     fn a_negative_int_is_written_sign_extended_the_way_an_int32_is() {
         let mut out = Vec::new();
         put_int(&mut out, 1, -1);
-        assert_eq!(out, vec![0x08, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01]);
+        assert_eq!(
+            out,
+            vec![0x08, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01]
+        );
     }
 
     #[test]

@@ -14,7 +14,7 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use tokio::sync::{mpsc, watch, Notify};
+use tokio::sync::{broadcast, mpsc, watch, Notify};
 
 use openlife_proto::media::{Media, Navi, Voice};
 use openlife_proto::now_playing::NowPlaying;
@@ -190,6 +190,7 @@ pub struct Outlet {
     navi_rx: Mutex<Option<mpsc::Receiver<Navi>>>,
     voice_tx: mpsc::Sender<Voice>,
     voice_rx: Mutex<Option<mpsc::Receiver<Voice>>>,
+    pub(crate) turn: broadcast::Sender<crate::NextTurn>,
     playing_tx: mpsc::Sender<NowPlaying>,
     playing_rx: Mutex<Option<mpsc::Receiver<NowPlaying>>>,
     /// Whether the phone's screen stream is open, which decides what the car is
@@ -213,6 +214,7 @@ impl Outlet {
             navi_rx: Mutex::new(Some(navi_rx)),
             voice_tx,
             voice_rx: Mutex::new(Some(voice_rx)),
+            turn: broadcast::channel(BACKLOG).0,
             playing_tx,
             playing_rx: Mutex::new(Some(playing_rx)),
             stream_tx,
@@ -227,6 +229,7 @@ impl Outlet {
             media: self.media_tx.clone(),
             navi: self.navi_tx.clone(),
             voice: self.voice_tx.clone(),
+            turn: self.turn.clone(),
             playing: self.playing_tx.clone(),
             stream: self.stream_tx.clone(),
             no_video_reader: AtomicBool::new(false),
@@ -331,6 +334,7 @@ pub struct Sink {
     media: mpsc::Sender<Media>,
     navi: mpsc::Sender<Navi>,
     voice: mpsc::Sender<Voice>,
+    turn: broadcast::Sender<crate::NextTurn>,
     playing: mpsc::Sender<NowPlaying>,
     stream: watch::Sender<bool>,
     /// Each of these is said once. A stream that keeps arriving with nowhere to
@@ -346,6 +350,12 @@ pub struct Sink {
 }
 
 impl Sink {
+    /// Publish one instruction to active navigation subscribers. Returns the
+    /// unsent instruction if there are none. No history is replayed on START.
+    pub fn next_turn(&self, turn: crate::NextTurn) -> Result<(), crate::NextTurn> {
+        self.turn.send(turn).map(|_| ()).map_err(|err| err.0)
+    }
+
     fn send<T>(
         queue: &mpsc::Sender<T>,
         item: T,

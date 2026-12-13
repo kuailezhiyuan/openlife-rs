@@ -18,8 +18,40 @@ pub trait Input: Send + Sync {
     fn press(&self, command: Command) -> BoxFuture<'_, io::Result<()>>;
 }
 
+/// Data sources the host explicitly offers for HU subscriptions. With both
+/// disabled, existing unsolicited now-playing updates remain unchanged.
+#[derive(Default, Clone, Copy, Debug)]
+pub struct Subscriptions {
+    pub navigation: bool,
+    pub media: bool,
+}
+
+/// Observations of incoming protocol messages, before host command mapping.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Event {
+    Input(crate::InputEvent),
+    ModuleControl(crate::ModuleControl),
+    Vehicle {
+        channel: u32,
+        timestamp_ms: Option<u32>,
+        data: crate::VehicleData,
+    },
+    Subscription {
+        service: u32,
+        entries: Vec<crate::Subscription>,
+    },
+}
+
 /// What the host is told as the session runs.
 pub trait Delegate: Send + Sync {
+    /// Called synchronously on the session loop. Existing mapped commands
+    /// still reach Input::press.
+    fn event(&self, _event: Event) {}
+    /// Read once per connection.
+    fn subscriptions(&self) -> Subscriptions {
+        Subscriptions::default()
+    }
+
     /// `true` once the car has been given our device information, `false` when
     /// the session ends for any reason. This is what opens and closes the
     /// CarPlay half.

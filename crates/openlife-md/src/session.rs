@@ -26,7 +26,8 @@ use tokio::time::Instant;
 
 use crate::channels::ChannelEntry;
 use crate::gps;
-use crate::link::Location;
+mod subscriptions;
+use crate::link::{Event, Location};
 use crate::machine::Machine;
 use crate::outlet::{Frame, Video};
 use crate::ports::Ports;
@@ -37,108 +38,14 @@ use openlife_proto::now_playing::{NowPlaying, Track};
 use openlife_proto::press::{Command, TouchContact, PHONE_DROP, PHONE_HOOK_SWITCH, PHONE_MUTE};
 use openlife_proto::{frame, names, proto};
 
-// What the car sends, by name — the numbers are CarLifeVehicleLib's
-// `EPackageHeadType`.
-const HU_PROTOCOL_VERSION: u32 = 0x0001_8001;
-const HU_INFO: u32 = 0x0001_8003;
-const HU_VIDEO_ENCODER_INIT: u32 = 0x0001_8007;
-const HU_VIDEO_ENCODER_START: u32 = 0x0001_8009;
-const HU_VIDEO_ENCODER_PAUSE: u32 = 0x0001_800A;
-const HU_VIDEO_ENCODER_RESET: u32 = 0x0001_800B;
-const HU_VIDEO_ENCODER_FRAME_RATE_CHANGE: u32 = 0x0001_800C;
-const HU_CAR_VELOCITY: u32 = 0x0001_800F;
-const HU_CAR_GPS: u32 = 0x0001_8010;
-const HU_GO_TO_FOREGROUND: u32 = 0x0001_8025;
-const HU_STATISTIC_INFO: u32 = 0x0001_8027;
-const HU_MODULE_CONTROL: u32 = 0x0001_8028;
-const HU_CAR_DATA_SUBSCRIBE_DONE: u32 = 0x0001_8032;
-const HU_DATA_SUBSCRIBE: u32 = 0x0001_8043;
-const HU_DATA_SUBSCRIBE_START: u32 = 0x0001_8045;
-const HU_DATA_SUBSCRIBE_STOP: u32 = 0x0001_8046;
-const HU_AUTHEN_REQUEST: u32 = 0x0001_8048;
-const HU_AUTHEN_RESULT: u32 = 0x0001_804A;
-const HU_FEATURE_CONFIG_RESPONSE: u32 = 0x0001_8052;
-const HU_ERROR_CODE: u32 = 0x0001_8055;
-
-// What we send.
-const GO_TO_DESKTOP: u32 = 0x0001_0021;
-const MATCH_STATUS: u32 = 0x0001_0002;
-const MD_INFO: u32 = 0x0001_0004;
-const VIDEO_ENCODER_INIT_DONE: u32 = 0x0001_0008;
-const VIDEO_ENCODER_FRAME_RATE_CHANGE_DONE: u32 = 0x0001_000D;
-const SCREEN_ON: u32 = 0x0001_0018;
-const FOREGROUND: u32 = 0x0001_001B;
-const MODULE_STATUS: u32 = 0x0001_0026;
-const CAR_DATA_SUBSCRIBE: u32 = 0x0001_0031;
-const CAR_DATA_SUBSCRIBE_START: u32 = 0x0001_0033;
-const MEDIA_INFO: u32 = 0x0001_0035;
-const MEDIA_PROGRESS_BAR: u32 = 0x0001_0036;
-const DATA_SUBSCRIBE_DONE: u32 = 0x0001_0044;
-const MD_AUTHEN_RESPONSE: u32 = 0x0001_0049;
-const MD_AUTHEN_RESULT: u32 = 0x0001_004B;
-const GO_TO_FOREGROUND_RESPONSE: u32 = 0x0001_004C;
-const FEATURE_CONFIG_REQUEST: u32 = 0x0001_0051;
-const VIDEO_DATA: u32 = 0x0002_0001;
-const VIDEO_HEARTBEAT: u32 = 0x0002_0002;
-const MEDIA_INIT: u32 = 0x0003_0001;
-const MEDIA_STOP: u32 = 0x0003_0002;
-const MEDIA_PAUSE: u32 = 0x0003_0003;
-const MEDIA_RESUME_PLAY: u32 = 0x0003_0004;
-const MEDIA_DATA: u32 = 0x0003_0006;
-
-// The navigation prompt has a channel of its own, with the same three messages
-// in the same order. See the guide's §10.4 and CarLifeVehicleLib's
-// `CommonParams.java`.
-const NAVI_TTS_INIT: u32 = 0x0004_0001;
-const NAVI_TTS_END: u32 = 0x0004_0002;
-const NAVI_TTS_DATA: u32 = 0x0004_0003;
-
-// The voice channel is the one the car keeps for speech, and the only audio
-// channel that runs both ways: what the assistant says comes down it, and the
-// microphone goes back up it. See the guide's §10.5 and CarLifeVehicleLib's
-// `EPackageHeadType` — the naming there is not consistent, so the numbers below
-// are the authority rather than the names.
-const VR_INIT: u32 = 0x0005_0002;
-const VR_DATA: u32 = 0x0005_0003;
-const VR_STOP: u32 = 0x0005_0004;
-/// The voice module's state again, carried on the voice channel instead of the
-/// command one. The phone's own app sends this one as well as `MODULE_STATUS`.
-const VR_MODULE_STATUS: u32 = 0x0005_0005;
-const VR_MIC_DATA: u32 = 0x0005_8001;
-/// The car starts recording when it is told to and not before: it has no other
-/// way to know that the phone wants its microphone.
-const MIC_RECORD_END: u32 = 0x0001_0023;
-const MIC_RECOG_START: u32 = 0x0001_0024;
-
-const TOUCH_ACTION: u32 = 0x0006_8001;
-const TOUCH_HARD_KEY: u32 = 0x0006_8008;
+use openlife_proto::service::*;
 
 /// What a touch action means: the values of Android's `MotionEvent`, which is
 /// what the car speaks. Only the release is told apart from the rest — a press
 /// and a drag are the same thing to the phone.
 const TOUCH_UP: i32 = 1;
 
-/// The car's panel keys, `KEYCODE_*` in CarLifeVehicleLib. The last three are not
-/// in that list: they are the reference head unit's own, for the three controls
-/// the protocol has no key of its own for.
-const KEY_HOME: i32 = 0x0000_0001;
-const KEY_PHONE_CALL: i32 = 0x0000_0002;
-const KEY_PHONE_END: i32 = 0x0000_0003;
-const KEY_SELECTOR_NEXT: i32 = 0x0000_0006;
-const KEY_SELECTOR_PREVIOUS: i32 = 0x0000_0007;
-const KEY_BACK: i32 = 0x0000_000E;
-const KEY_SEEK_SUB: i32 = 0x0000_000F;
-const KEY_SEEK_ADD: i32 = 0x0000_0010;
-const KEY_MUTE: i32 = 0x0000_0013;
-const KEY_OK: i32 = 0x0000_0014;
-const KEY_MOVE_LEFT: i32 = 0x0000_0015;
-const KEY_MOVE_RIGHT: i32 = 0x0000_0016;
-const KEY_MOVE_UP: i32 = 0x0000_0017;
-const KEY_MOVE_DOWN: i32 = 0x0000_0018;
-const KEY_MAIN: i32 = 0x0000_001E;
-const KEY_MEDIA_START: i32 = 0x0000_001F;
-const KEY_MEDIA_STOP: i32 = 0x0000_0020;
-const KEY_VR_START: i32 = 0x0000_0021;
+use openlife_proto::input::*;
 
 /// How often the video channel is touched when there is no picture to send. The
 /// reference does the same whenever its own interface is not in the foreground.
@@ -268,6 +175,7 @@ pub(crate) async fn serve(
     tokio::pin!(incoming);
 
     let mut session = Session {
+        subscriptions: subscriptions::State::new(ports.delegate.subscriptions()),
         writer,
         set_clock,
         settings,
@@ -329,6 +237,9 @@ pub(crate) async fn serve(
         let deadline = session.next_tick;
         let prompt_idle = session.nav_deadline;
         tokio::select! {
+            turn = session.subscriptions.next_turn() => {
+                session.send(NEXT_TURN,&turn?.encode()).await?;
+            }
             arriving = incoming.next() => match arriving {
                 Some(Ok(chunk)) => session.handle(chunk).await?,
                 Some(Err(e)) => return Err(e.into()),
@@ -653,6 +564,7 @@ struct Playhead {
 }
 
 struct Session<'a, W: Sender> {
+    subscriptions: subscriptions::State,
     set_clock: Option<fn(u64)>,
     writer: W,
     settings: &'a Machine,
@@ -840,9 +752,7 @@ impl<W: Sender> Session<'_, W> {
             );
             return Ok(());
         };
-        if chunk.channel == frame::VEHICLE
-            && !matches!(message.service_type, HU_CAR_GPS | HU_CAR_VELOCITY)
-        {
+        if chunk.channel == frame::VEHICLE && !is_vehicle_data(message.service_type) {
             self.unknown(&chunk, Some(message.service_type), "unhandled_vehicle_data");
             return Ok(());
         }
@@ -851,6 +761,21 @@ impl<W: Sender> Session<'_, W> {
             return Ok(());
         }
 
+        if is_vehicle_data(message.service_type) {
+            if let Some(data) = crate::VehicleData::decode(message.service_type, &message.body) {
+                self.ports.delegate.event(Event::Vehicle {
+                    channel: chunk.channel,
+                    timestamp_ms: message.timestamp_ms,
+                    data,
+                });
+            } else {
+                tracing::warn!(service = message.service_type, "incomplete vehicle event");
+            }
+            // Legacy location and speed reports also accept partial fixes.
+            if !matches!(message.service_type, HU_CAR_GPS | HU_CAR_VELOCITY) {
+                return Ok(());
+            }
+        }
         match message.service_type {
             HU_PROTOCOL_VERSION => {
                 let (major, minor) = proto::decode_protocol_version(&message.body);
@@ -1311,37 +1236,9 @@ impl<W: Sender> Session<'_, W> {
                 );
                 self.send(GO_TO_FOREGROUND_RESPONSE, &[]).await?;
             }
-            // The car asking whether this device can tell it about a route. The
-            // answer is owed per module, and the car is the one that decides what
-            // to do with it.
-            HU_DATA_SUBSCRIBE => {
-                let asked = proto::decode_data_subscribe(&message.body);
-                tracing::info!(
-                    "carlife.msg.recv service_type={} cnt={}{}",
-                    names::ServiceType(HU_DATA_SUBSCRIBE),
-                    asked.len(),
-                    listed(&asked)
-                );
-                // Nothing here produces subscribed data, so the answer is the
-                // same for every module the car asks about.
-                let answer: Vec<(i32, bool)> =
-                    asked.iter().map(|module| (*module, false)).collect();
-                let body = proto::data_subscribe_done(&answer);
-                self.send(DATA_SUBSCRIBE_DONE, &body).await?;
-            }
-            // And the car asking to be sent it, or to stop being sent it. There
-            // is nothing to send either way, so the message is recorded and the
-            // car is left with whatever it was drawing.
-            HU_DATA_SUBSCRIBE_START | HU_DATA_SUBSCRIBE_STOP => {
-                let asked = proto::decode_data_subscribe(&message.body);
-                let wanted = message.service_type == HU_DATA_SUBSCRIBE_START;
-                tracing::info!(
-                    "carlife.msg.recv service_type={} cnt={}{} action={}",
-                    names::ServiceType(message.service_type),
-                    asked.len(),
-                    listed(&asked),
-                    if wanted { "subscribe" } else { "unsubscribe" }
-                );
+            HU_DATA_SUBSCRIBE | HU_DATA_SUBSCRIBE_START | HU_DATA_SUBSCRIBE_STOP => {
+                self.subscription(message.service_type, &message.body)
+                    .await?;
             }
             // The car taking the audio into its own hands: it asks for one of
             // the phone's modules to be stopped, paused or resumed. Only the song
@@ -1349,7 +1246,11 @@ impl<W: Sender> Session<'_, W> {
             // pause keys — so a navigation or an assistant the car wants stopped
             // is reported and left running rather than guessed at.
             HU_MODULE_CONTROL => {
-                let control = proto::decode_module_control(&message.body);
+                let Some(control) = proto::ModuleControl::decode(&message.body) else {
+                    tracing::warn!("malformed module control");
+                    return Ok(());
+                };
+                self.ports.delegate.event(Event::ModuleControl(control));
                 let command = command_for_control(control);
                 tracing::info!(
                     "carlife.msg.recv service_type={} moduleID={}({}) statusID={}({}) action={}",
@@ -1529,45 +1430,34 @@ impl<W: Sender> Session<'_, W> {
             );
             return;
         };
-        let command = match message.service_type {
-            TOUCH_ACTION => match proto::decode_touch_action(&message.body) {
-                Some(touch) => Some(self.touch(touch)),
-                None => {
-                    tracing::warn!(
-                        "carlife.msg.recv service_type={} action=none reason=missing_fields",
-                        names::ServiceType(TOUCH_ACTION)
-                    );
-                    None
-                }
-            },
-            TOUCH_HARD_KEY => match proto::decode_hard_key(&message.body) {
-                Some(key) => {
-                    let command = command_for(key);
-                    // Every press is a line, mapped or not: a panel key is the
-                    // one thing on the car's side this program decides what to
-                    // do with, and nothing else records that it was pressed.
-                    tracing::info!(
-                        "carlife.msg.recv service_type={} keycode={:#04x}({}) action={}",
-                        names::ServiceType(TOUCH_HARD_KEY),
-                        key,
-                        names::keycode(key),
-                        action_name(command)
-                    );
-                    command
-                }
-                None => {
-                    tracing::warn!(
-                        "carlife.msg.recv service_type={} action=none reason=missing_field",
-                        names::ServiceType(TOUCH_HARD_KEY)
-                    );
-                    None
-                }
-            },
-            other => {
-                self.unknown(&chunk, Some(other), "unhandled");
-                None
-            }
+        let Some(event) = InputEvent::decode(message.service_type, &message.body) else {
+            self.unknown(
+                &chunk,
+                Some(message.service_type),
+                "invalid_or_unknown_input",
+            );
+            return;
         };
+        let command = match &event {
+            // Preserve the legacy primary contact regardless of whether
+            // the sender includes the optional second coordinate pair.
+            InputEvent::Action { touch, .. } if matches!(touch.action, 0..=3) => {
+                Some(self.touch(*touch))
+            }
+            InputEvent::Key(key) => {
+                let command = command_for(*key);
+                tracing::info!(
+                    "carlife.msg.recv service_type={} keycode={:#04x}({}) action={}",
+                    names::ServiceType(TOUCH_HARD_KEY),
+                    key,
+                    names::keycode(*key),
+                    action_name(command)
+                );
+                command
+            }
+            _ => None,
+        };
+        self.ports.delegate.event(Event::Input(event));
         let Some(command) = command else {
             return;
         };
@@ -1607,9 +1497,8 @@ impl<W: Sender> Session<'_, W> {
         self.ports.voice.mic(&message.body);
     }
 
-    /// One touch action, as the report the phone wants: one six-byte slot per
-    /// finger the descriptor declares, and the car sends one finger, so the
-    /// second slot is always empty.
+    /// The original primary-contact report. Delegate::event receives
+    /// every coordinate and the unmodified Android action.
     ///
     /// The release names where the finger was. The car repeats the last position
     /// for it, and that is what the phone needs: it completes a tap only when the
@@ -1617,7 +1506,7 @@ impl<W: Sender> Session<'_, W> {
     /// origin reads as the finger jumping to the top left corner and the tap is
     /// cancelled instead — a button that animates and does nothing.
     fn touch(&mut self, touch: proto::TouchAction) -> Command {
-        if touch.action == TOUCH_UP {
+        if matches!(touch.action, TOUCH_UP | 3) {
             let (x, y) = self.last_touch.unwrap_or((0, 0));
             return Command::Touch([TouchContact { down: false, x, y }, TouchContact::default()]);
         }
@@ -2195,6 +2084,9 @@ impl<W: Sender> Session<'_, W> {
     ///
     /// What `send_playing` calls once the phone's word is folded in.
     async fn write_media(&mut self) -> Result<()> {
+        if !self.subscriptions.media_enabled() {
+            return Ok(());
+        }
         // A song that has been emptied since is not one to tell the panel
         // about: the last one it was told is better than a blank.
         if self.track.is_silent() {
@@ -2234,6 +2126,9 @@ impl<W: Sender> Session<'_, W> {
     /// the reading alone, and told it once — the number does not move, and the
     /// car is not given the same position twice.
     async fn send_progress(&mut self) -> Result<()> {
+        if !self.subscriptions.media_enabled() {
+            return Ok(());
+        }
         let Some(playhead) = self.playhead else {
             return Ok(());
         };
