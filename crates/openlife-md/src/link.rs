@@ -61,8 +61,10 @@ pub trait Delegate: Send + Sync {
         None
     }
 
-    /// Called once per connection before initialization. Retain the handle to
-    /// opt into ordered commands and navigation events. To offer turn-by-turn
+    /// Each call begins a new connection. Replace the previous controller and
+    /// its session state. A disconnect before initialization does not trigger
+    /// `session(false)` but still resolves [crate::NavigationControl::closed].
+    /// Retain the handle to opt into commands and events. To offer turn-by-turn
     /// data, also enable navigation in [Self::subscriptions].
     fn navigation(&self, _control: crate::NavigationControl) {}
 

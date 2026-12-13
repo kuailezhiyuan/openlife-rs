@@ -3,7 +3,7 @@ use crate::{
     link::Subscriptions,
     subscription::{MEDIA, TURN_BY_TURN},
     NavigationCommand::{SendTurn, SetModule},
-    NavigationControl,
+    NavigationCommit, NavigationControl, NavigationResult,
     NavigationResult::{Applied, NotReady, NotSubscribed},
     NavigationStatus::{Idle, Running},
     NavigationSubscription, NextTurn, TurnDetail,
@@ -20,7 +20,9 @@ struct Host {
 
 impl Delegate for Host {
     fn navigation(&self, control: NavigationControl) {
-        assert!(self.control.lock().unwrap().replace(control).is_none());
+        if let Some(previous) = self.control.lock().unwrap().replace(control) {
+            assert!(previous.closed().now_or_never().is_some());
+        }
     }
 
     fn subscriptions(&self) -> Subscriptions {
@@ -98,6 +100,12 @@ fn snapshot(sequence: u64, active: bool) -> NavigationSubscription {
     NavigationSubscription { sequence, active }
 }
 
+fn applied(sequence: u64, active: bool) -> NavigationResult {
+    Applied(NavigationCommit {
+        subscription: snapshot(sequence, active),
+    })
+}
+
 fn turn(remaining_distance: i32) -> NextTurn {
     NextTurn {
         action: 1,
@@ -146,7 +154,7 @@ async fn ready_waits_for_the_whole_initial_module_report() {
             car.expect(MODULE_STATUS).await.body,
             proto::module_status(proto::NAVI_MODULE, proto::NAVI_RUNNING)
         );
-        assert_eq!(running.await.unwrap().unwrap(), Applied);
+        assert_eq!(running.await.unwrap().unwrap(), applied(0, false));
         assert_eq!(
             nav.execute(SendTurn(turn(90))).await.unwrap(),
             NotSubscribed
@@ -175,7 +183,10 @@ async fn only_valid_turn_start_and_stop_advance_the_subscription_even_on_repeats
         start(&mut car).await;
         start(&mut car).await;
         assert_eq!(nav.subscription(), snapshot(2, true));
-        assert_eq!(nav.execute(SendTurn(turn(80))).await.unwrap(), Applied);
+        assert_eq!(
+            nav.execute(SendTurn(turn(80))).await.unwrap(),
+            applied(2, true)
+        );
         assert_eq!(car.expect(NEXT_TURN).await.body, turn(80).encode());
         for sequence in [3, 4] {
             car.send(HU_DATA_SUBSCRIBE_STOP, &module_list(&[TURN_BY_TURN]))
@@ -187,7 +198,10 @@ async fn only_valid_turn_start_and_stop_advance_the_subscription_even_on_repeats
             nav.execute(SendTurn(turn(70))).await.unwrap(),
             NotSubscribed
         );
-        assert_eq!(nav.execute(SetModule(Idle)).await.unwrap(), Applied);
+        assert_eq!(
+            nav.execute(SetModule(Idle)).await.unwrap(),
+            applied(4, false)
+        );
         assert_eq!(
             car.expect(MODULE_STATUS).await.body,
             proto::module_status(proto::NAVI_MODULE, proto::NAVI_IDLE)
@@ -224,9 +238,9 @@ async fn clones_share_one_bounded_fifo_for_module_changes_and_turns() {
             let idle = nav.execute(SetModule(Idle));
             tokio::pin!(idle);
             assert!(futures_util::poll!(&mut idle).is_pending());
-            assert_eq!(idle.await.unwrap(), Applied);
+            assert_eq!(idle.await.unwrap(), applied(1, true));
             for receipt in receipts {
-                assert_eq!(receipt.await.unwrap().unwrap(), Applied);
+                assert_eq!(receipt.await.unwrap().unwrap(), applied(1, true));
             }
             assert_eq!(
                 car.expect(MODULE_STATUS).await.body,
@@ -263,7 +277,10 @@ async fn an_incoming_stop_precedes_a_queued_turn() {
             assert_eq!(queued.await.unwrap().unwrap(), NotSubscribed);
             assert!(!nav.subscription().active);
             start(&mut car).await;
-            assert_eq!(nav.execute(SendTurn(turn(50))).await.unwrap(), Applied);
+            assert_eq!(
+                nav.execute(SendTurn(turn(50))).await.unwrap(),
+                applied(3, true)
+            );
             assert_eq!(car.expect(NEXT_TURN).await.body, turn(50).encode());
         })
         .await;
@@ -299,7 +316,10 @@ async fn reconnect_replaces_the_handle_and_resets_readiness_and_subscription() {
             old.execute(SendTurn(turn(30))).await.unwrap_err().kind(),
             std::io::ErrorKind::BrokenPipe
         );
-        assert_eq!(nav.execute(SendTurn(turn(20))).await.unwrap(), Applied);
+        assert_eq!(
+            nav.execute(SendTurn(turn(20))).await.unwrap(),
+            applied(1, true)
+        );
         assert_eq!(car.expect(NEXT_TURN).await.body, turn(20).encode());
     })
     .await;
@@ -360,7 +380,10 @@ async fn repeated_hu_info_does_not_reset_a_running_module() {
             }
             if round == 0 {
                 car.expect(MODULE_STATUS).await;
-                assert_eq!(nav.execute(SetModule(Running)).await.unwrap(), Applied);
+                assert_eq!(
+                    nav.execute(SetModule(Running)).await.unwrap(),
+                    applied(0, false)
+                );
                 assert_eq!(
                     car.expect(MODULE_STATUS).await.body,
                     proto::module_status(2, 1)
@@ -385,8 +408,105 @@ async fn oversized_turn_returns_an_error_without_losing_the_session() {
                 nav.execute(SendTurn(large)).await.unwrap_err().kind(),
                 std::io::ErrorKind::InvalidInput
             );
-            assert_eq!(nav.execute(SendTurn(turn(80))).await.unwrap(), Applied);
+            assert_eq!(
+                nav.execute(SendTurn(turn(80))).await.unwrap(),
+                applied(1, true)
+            );
             assert_eq!(car.expect(NEXT_TURN).await.body, turn(80).encode());
         })
         .await;
+}
+
+#[tokio::test]
+async fn sustained_input_yields_one_command_per_eight_frames() {
+    use tokio::io::AsyncWriteExt;
+    Host::default()
+        .connect(65536, |mut car, nav| async move {
+            car.introduce("20062100").await;
+            let message = frame::encode(
+                frame::CMD,
+                HU_DATA_SUBSCRIBE_START,
+                0,
+                &module_list(&[TURN_BY_TURN]),
+            );
+            let burst = [
+                frame::outer_head(frame::CMD, message.len()).to_vec(),
+                message,
+            ]
+            .concat()
+            .repeat(1024);
+            // Buffer the whole burst and both commands before yielding to the writer.
+            car.pipe.write_all(&burst).now_or_never().unwrap().unwrap();
+            let idle = nav.try_submit(SetModule(Idle)).unwrap();
+            let running = nav.try_submit(SetModule(Running)).unwrap();
+            assert_eq!(idle.await.unwrap().unwrap(), applied(8, true));
+            assert_eq!(running.await.unwrap().unwrap(), applied(16, true));
+            for state in [proto::NAVI_IDLE, proto::NAVI_RUNNING] {
+                assert_eq!(
+                    car.expect(MODULE_STATUS).await.body,
+                    proto::module_status(proto::NAVI_MODULE, state)
+                );
+            }
+            car.ask(&[TURN_BY_TURN]).await;
+            assert_eq!(nav.subscription(), snapshot(1024, true));
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn delayed_receipt_distinguishes_start_before_and_after_running() {
+    for early in [true, false] {
+        Host::default()
+            .connect(65536, |mut car, nav| async move {
+                car.introduce("20062100").await;
+                start(&mut car).await;
+                assert_eq!(nav.subscription(), snapshot(1, true));
+                let running = nav.try_submit(SetModule(Running)).unwrap();
+                if early {
+                    car.send(HU_DATA_SUBSCRIBE_START, &module_list(&[TURN_BY_TURN]))
+                        .now_or_never()
+                        .unwrap();
+                }
+                car.expect(MODULE_STATUS).await;
+                if !early {
+                    car.send(HU_DATA_SUBSCRIBE_START, &module_list(&[TURN_BY_TURN]))
+                        .await;
+                }
+                // The latest subscription is identical by the time we read either receipt.
+                car.ask(&[TURN_BY_TURN]).await;
+                assert_eq!(nav.subscription(), snapshot(2, true));
+                assert_eq!(
+                    running.await.unwrap().unwrap(),
+                    applied(if early { 2 } else { 1 }, true)
+                );
+            })
+            .await;
+    }
+}
+
+#[tokio::test]
+async fn disconnect_before_hu_info_wakes_closed_and_replaces_the_controller() {
+    let host = Host::default();
+    let old = host
+        .connect(65536, |car, nav| async move {
+            assert!(nav.closed().now_or_never().is_none());
+            drop(car);
+            nav.closed().await;
+            nav
+        })
+        .await;
+    assert!(host.events.lock().unwrap().is_empty());
+    assert!(host.control.lock().unwrap().is_some());
+    host.connect(65536, |mut car, nav| async move {
+        assert!(old.closed().now_or_never().is_some());
+        assert!(nav.closed().now_or_never().is_none());
+        assert_eq!(nav.execute(SetModule(Running)).await.unwrap(), NotReady);
+        car.introduce("20062104").await;
+        assert_eq!(
+            nav.execute(SetModule(Running)).await.unwrap(),
+            applied(0, false)
+        );
+        car.expect(MODULE_STATUS).await;
+    })
+    .await;
 }

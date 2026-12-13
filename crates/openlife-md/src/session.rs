@@ -242,6 +242,8 @@ pub(crate) async fn serve(
     // clock rather than the video one's, and a session whose picture is paused
     // still has a song playing behind the panel.
     let mut progress_at = Instant::now() + PROGRESS_PERIOD;
+    const INBOUND_QUOTA: usize = 8;
+    let mut inbound_while_waiting = 0;
 
     loop {
         let deadline = session.next_tick;
@@ -252,20 +254,28 @@ pub(crate) async fn serve(
                     session.refresh_policy().await?;
                 }
             }
-            // Within this branch drain readable input before dispatching
-            // queued commands: a STOP can follow unrelated frames. Keep the
-            // outer select fair to media, timers and the legacy outlet.
+            // Give buffered STOPs a bounded head start. Count only frames
+            // processed with a command pending, so earlier traffic cannot
+            // consume a new request's quota. Only this loop drains the FIFO.
             next = async {
                 tokio::select! {
                     biased;
-                    arriving = incoming.next() => Either::Left(arriving),
+                    arriving = incoming.next(), if inbound_while_waiting < INBOUND_QUOTA => Either::Left(arriving),
                     Some(request) = session.navigation.recv(), if session.navigation.enabled() => Either::Right(request),
                 }
             } => match next {
-                Either::Left(Some(Ok(chunk))) => session.handle(chunk).await?,
+                Either::Left(Some(Ok(chunk))) => {
+                    if session.navigation.pending() {
+                        inbound_while_waiting += 1;
+                    }
+                    session.handle(chunk).await?;
+                }
                 Either::Left(Some(Err(e))) => return Err(e.into()),
                 Either::Left(None) => return Ok(()),
-                Either::Right(request) => session.navigate(request).await?,
+                Either::Right(request) => {
+                    inbound_while_waiting = 0;
+                    session.navigate(request).await?;
+                }
             },
             turn = session.subscriptions.next_turn() => {
                 session.send(NEXT_TURN,&turn?.encode()).await?;

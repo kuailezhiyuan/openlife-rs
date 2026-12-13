@@ -23,10 +23,17 @@ pub enum NavigationCommand {
     SendTurn(NextTurn),
 }
 
+/// Subscription state captured by the single writer at transport acceptance.
+/// A later START has a higher sequence even if the caller reads the receipt late.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NavigationCommit {
+    pub subscription: NavigationSubscription,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NavigationResult {
     /// Accepted by the transport. This does not imply a peer acknowledgement.
-    Applied,
+    Applied(NavigationCommit),
     /// Initial module status has not yet been written. Retry after NavigationReady.
     NotReady,
     /// No active subscription, or a STOP invalidated this queued turn.
@@ -52,8 +59,8 @@ struct State {
 /// it via [Delegate::navigation](crate::link::Delegate::navigation). Use one
 /// producer for a sequence of dependent commands. The legacy outlet is
 /// independent and has no ordering guarantee relative to this queue.
-/// The session processes readable input before dispatch, so a buffered STOP
-/// invalidates queued turns. A write already in progress cannot be recalled.
+/// Up to eight readable input frames take precedence over a waiting command.
+/// A processed STOP invalidates queued turns. It cannot recall an ongoing write.
 #[derive(Clone, Debug)]
 pub struct NavigationControl {
     tx: mpsc::Sender<Request>,
@@ -70,6 +77,11 @@ pub(super) struct Request {
 }
 
 impl NavigationControl {
+    /// Resolves on disconnect or cancellation, even before initialization.
+    pub async fn closed(&self) {
+        self.tx.closed().await;
+    }
+
     /// Last observed state. A closed connection has no active subscription.
     pub fn subscription(&self) -> NavigationSubscription {
         let mut sub = self.state.borrow().subscription;
@@ -160,8 +172,12 @@ impl Control {
         )
     }
 
+    pub(super) fn pending(&self) -> bool {
+        !self.rx.is_empty()
+    }
+
     pub(super) fn enabled(&self) -> bool {
-        !self.rx.is_closed() || !self.rx.is_empty()
+        !self.rx.is_closed() || self.pending()
     }
 
     pub(super) async fn recv(&mut self) -> Option<Request> {
@@ -185,6 +201,12 @@ impl Control {
             }
         });
         self.state.borrow().subscription
+    }
+
+    fn commit(&self) -> NavigationResult {
+        NavigationResult::Applied(NavigationCommit {
+            subscription: self.state.borrow().subscription,
+        })
     }
 
     fn accepts(&self, previous: State) -> bool {
@@ -214,7 +236,7 @@ impl<W: Sender> Session<'_, W> {
                 )
                 .await?;
                 self.navigation.module_set = true;
-                Ok(NavigationResult::Applied)
+                Ok(self.navigation.commit())
             }
             NavigationCommand::SendTurn(_) if !self.navigation.accepts(state) => {
                 Ok(NavigationResult::NotSubscribed)
@@ -228,7 +250,7 @@ impl<W: Sender> Session<'_, W> {
                     ))
                 } else {
                     self.send(NEXT_TURN, &body).await?;
-                    Ok(NavigationResult::Applied)
+                    Ok(self.navigation.commit())
                 }
             }
         };

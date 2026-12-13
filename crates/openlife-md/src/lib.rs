@@ -20,6 +20,6 @@ pub use openlife_proto::*;
 pub use policy::{Override, Policy, PolicyPatch};
 pub use ports::Ports;
 pub use session::navigation::{
-    NavigationCommand, NavigationControl, NavigationReceipt, NavigationResult, NavigationStatus,
-    NavigationSubscription,
+    NavigationCommand, NavigationCommit, NavigationControl, NavigationReceipt, NavigationResult,
+    NavigationStatus, NavigationSubscription,
 };
