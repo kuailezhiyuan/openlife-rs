@@ -11,7 +11,7 @@
 //! `Video`.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use tokio::sync::{broadcast, mpsc, watch, Notify};
@@ -39,6 +39,24 @@ pub struct Frame {
     pub keyframe: bool,
 }
 
+/// A point-in-time view of the video queue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct VideoQueueSnapshot {
+    /// Pictures waiting to be read, excluding any already being sent.
+    pub queued_frames: usize,
+}
+
+/// The result of submitting one picture to the video queue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum VideoAdmission {
+    /// The picture entered the queue, possibly displacing an older picture.
+    Queued,
+    /// No session held the queue, or the session ended during submission.
+    NoReader,
+}
+
 /// The pictures waiting for the car.
 ///
 /// Bounded by count, and holding the newest it can rather than the oldest: a
@@ -52,8 +70,9 @@ pub struct Frame {
 /// in does not inherit the last one's pictures.
 pub struct Video {
     waiting: Mutex<Waiting>,
-    /// Whether a session holds the queue: one car, one owner.
-    taken: AtomicBool,
+    /// Read before locking so a submission delayed across a reconnect cannot
+    /// reach the next reader. Only changed while holding the queue lock.
+    session: AtomicUsize,
     /// Whether the car has started its encoder, which is the only state in
     /// which it wants pictures. A phone streams as soon as CarPlay is up, and
     /// that is often before a car has said anything — the pictures it sends
@@ -69,6 +88,8 @@ pub struct Video {
 }
 
 struct Waiting {
+    /// Whether a session holds the queue: one car, one owner.
+    taken: bool,
     frames: VecDeque<Frame>,
     /// Pictures dropped for want of room since the program started.
     dropped: u64,
@@ -78,23 +99,36 @@ impl Video {
     fn new() -> Self {
         Self {
             waiting: Mutex::new(Waiting {
+                taken: false,
                 frames: VecDeque::new(),
                 dropped: 0,
             }),
-            taken: AtomicBool::new(false),
+            session: AtomicUsize::new(0),
             encoding: AtomicBool::new(false),
             ready: Notify::new(),
             asks: watch::channel(0).0,
         }
     }
 
+    fn waiting(&self) -> std::sync::MutexGuard<'_, Waiting> {
+        self.waiting.lock().expect("video queue lock poisoned")
+    }
+
+    /// Counts the queued pictures without consuming any of them.
+    pub fn snapshot(&self) -> VideoQueueSnapshot {
+        VideoQueueSnapshot {
+            queued_frames: self.waiting().frames.len(),
+        }
+    }
+
     /// Adds one picture, making room by dropping the oldest one a decoder could
     /// not have started at.
-    fn push(&self, frame: Frame) {
+    fn push(&self, session: usize, frame: Frame) -> VideoAdmission {
         let dropped = {
-            let Ok(mut waiting) = self.waiting.lock() else {
-                return;
-            };
+            let mut waiting = self.waiting();
+            if !waiting.taken || self.session.load(Ordering::Relaxed) != session {
+                return VideoAdmission::NoReader;
+            }
             let dropped = if waiting.frames.len() >= BACKLOG {
                 // The oldest picture that is not a keyframe. A queue holding
                 // nothing else gives up its oldest keyframe, which no stream of
@@ -119,10 +153,18 @@ impl Video {
         self.ready.notify_one();
 
         let Some((count, broke)) = dropped else {
-            return;
+            return VideoAdmission::Queued;
         };
         if broke {
-            self.asks.send_modify(|asks| *asks = asks.wrapping_add(1));
+            // A new reader may have acquired the queue since we released the
+            // lock. Do not wake that connection for the previous one's drop.
+            self.asks.send_if_modified(|asks| {
+                if self.session.load(Ordering::Relaxed) != session {
+                    return false;
+                }
+                *asks = asks.wrapping_add(1);
+                true
+            });
         }
         // Said on every `REPORT_EVERY`-th drop, once the car has asked for
         // pictures: one of them is what says the queue is not keeping up, and
@@ -132,6 +174,7 @@ impl Video {
         if count % REPORT_EVERY == 0 && self.encoding.load(Ordering::Relaxed) {
             tracing::warn!("carlife.outlet_backlog_dropped channel=video dropped={count}");
         }
+        VideoAdmission::Queued
     }
 
     /// Says whether the car has started its encoder: the pictures are wanted
@@ -146,14 +189,12 @@ impl Video {
         }
         // What was counted before the car asked was counted for nobody: a line
         // says how far behind the car is, and that starts at nothing.
-        if let Ok(mut waiting) = self.waiting.lock() {
-            waiting.dropped = 0;
-        }
+        self.waiting().dropped = 0;
     }
 
     /// The next picture, if one is waiting.
     pub fn try_recv(&self) -> Option<Frame> {
-        self.waiting.lock().ok()?.frames.pop_front()
+        self.waiting().frames.pop_front()
     }
 
     /// The next picture, waiting for one if the queue is empty.
@@ -172,13 +213,6 @@ impl Video {
     /// A request for a keyframe, for the session that can make one.
     fn requests(&self) -> watch::Receiver<u64> {
         self.asks.subscribe()
-    }
-
-    /// What the last car left belongs to a car that is no longer there.
-    fn clear(&self) {
-        if let Ok(mut waiting) = self.waiting.lock() {
-            waiting.frames.clear();
-        }
     }
 }
 
@@ -252,16 +286,30 @@ impl Outlet {
     /// empty queue, for the reason `Video` states, and with no encoder running:
     /// it is the car that starts one, and it has not said anything yet.
     pub fn take_video(&self) -> Option<Arc<Video>> {
-        if self.video.taken.swap(true, Ordering::Relaxed) {
+        let mut waiting = self.video.waiting();
+        if waiting.taken {
             return None;
         }
         self.video.encoding(false);
-        self.video.clear();
+        waiting.frames.clear();
+        waiting.taken = true;
+        self.video.session.fetch_add(1, Ordering::Relaxed);
         Some(self.video.clone())
     }
 
+    /// Start watching before the first new frame can publish a drop. A prior
+    /// producer may already have checked its session inside send_if_modified.
+    /// The read guard waits for that publication and prevents another until
+    /// both the new session number and its subscription are in place.
+    pub(crate) fn take_video_with_requests(&self) -> Option<(Arc<Video>, watch::Receiver<u64>)> {
+        let _published = self.video.asks.borrow();
+        let video = self.take_video()?;
+        let requests = video.requests();
+        Some((video, requests))
+    }
+
     pub fn return_video(&self) {
-        self.video.taken.store(false, Ordering::Relaxed);
+        self.video.waiting().taken = false;
     }
 
     /// Says whether the car has started its encoder, which is when it wants
@@ -380,18 +428,25 @@ impl Sink {
 
     /// One access unit, annex-B, and whether a decoder can start at it.
     pub fn video(&self, data: Vec<u8>, keyframe: bool) {
+        self.submit_video(data, keyframe);
+    }
+
+    /// Submits an Annex-B access unit and reports whether it entered the queue.
+    /// Admission does not guarantee delivery to the car.
+    pub fn submit_video(&self, data: Vec<u8>, keyframe: bool) -> VideoAdmission {
+        let session = self.video.session.load(Ordering::Relaxed);
+        let admission = self.video.push(session, Frame { data, keyframe });
         // Nothing holds the queue while no car has a session, which is the
         // normal order now: the phone is asked to start before a car turns up,
         // and its pictures have nowhere to go until a session takes the queue.
         // Queueing them would fill it and report a drop per picture, for a car
         // that is not there; the session asks for a keyframe when it starts.
-        if !self.video.taken.load(Ordering::Relaxed) {
-            if !self.no_video_reader.swap(true, Ordering::Relaxed) {
-                tracing::debug!("carlife.outlet_dropped channel=video reason=no_car");
-            }
-            return;
+        if admission == VideoAdmission::NoReader
+            && !self.no_video_reader.swap(true, Ordering::Relaxed)
+        {
+            tracing::debug!("carlife.outlet_dropped channel=video reason=no_car");
         }
-        self.video.push(Frame { data, keyframe });
+        admission
     }
 
     pub fn media(&self, item: Media) {
@@ -440,170 +495,5 @@ impl Sink {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Queues are handed over one at a time and a session starts on an empty
-    /// one: what the last car left belongs to a car that is no longer there.
-    #[tokio::test]
-    async fn a_session_takes_its_queues_empty() {
-        let outlet = Outlet::new();
-        let sink = outlet.sink();
-
-        let video = outlet.take_video().expect("the video half");
-        assert!(outlet.take_video().is_none(), "one car, one owner");
-
-        sink.video(vec![4], true);
-        assert_eq!(video.recv().await.data, vec![4]);
-
-        sink.video(vec![5], false);
-        outlet.return_video();
-        let video = outlet.take_video().expect("given back");
-        assert!(video.try_recv().is_none(), "the stale frame is gone");
-    }
-
-    /// A full queue gives up the oldest picture that is not a keyframe, because
-    /// what follows that picture can no longer be decoded — which is what the
-    /// request that goes with the drop is for.
-    #[tokio::test]
-    async fn a_full_queue_gives_up_the_oldest_picture_a_decoder_could_not_start_at() {
-        let outlet = Outlet::new();
-        let sink = outlet.sink();
-        let mut asks = outlet.keyframe_requests();
-        let video = outlet.take_video().expect("the video half");
-
-        // A keyframe and the seven pictures that fit beside it.
-        sink.video(vec![0], true);
-        for n in 1..BACKLOG as u8 {
-            sink.video(vec![n], false);
-        }
-        // The one after them has no room: the oldest picture that is not a
-        // keyframe goes, and the keyframe stays.
-        sink.video(vec![BACKLOG as u8], false);
-
-        let mut waiting = Vec::new();
-        while let Some(frame) = video.try_recv() {
-            waiting.push(frame.data[0]);
-        }
-        assert_eq!(waiting, vec![0, 2, 3, 4, 5, 6, 7, 8]);
-        asks.changed().await.expect("a keyframe was asked for");
-    }
-
-    /// The keyframe is the last picture to go: a queue holding nothing else
-    /// gives up its oldest one rather than the one behind it.
-    #[tokio::test]
-    async fn a_queue_of_nothing_but_keyframes_gives_up_the_oldest() {
-        let outlet = Outlet::new();
-        let sink = outlet.sink();
-        let video = outlet.take_video().expect("the video half");
-
-        for n in 0..=BACKLOG as u8 {
-            sink.video(vec![n], true);
-        }
-        assert_eq!(video.recv().await.data, vec![1]);
-    }
-
-    /// A picture nobody is reading is not queued, and is not counted as a drop:
-    /// a phone that started before its car did is the ordinary case now.
-    #[tokio::test]
-    async fn a_picture_no_session_is_reading_is_not_queued() {
-        let outlet = Outlet::new();
-        let sink = outlet.sink();
-        let asks = outlet.keyframe_requests();
-
-        // More than the queue holds: had they gone in, the oldest would have
-        // been given up and a keyframe asked for.
-        for n in 0..=BACKLOG as u8 {
-            sink.video(vec![n], n == 0);
-        }
-        assert!(!asks.has_changed().unwrap_or(false), "nothing was dropped");
-
-        let video = outlet.take_video().expect("the video half");
-        assert!(
-            video.try_recv().is_none(),
-            "nothing was kept for a car that was not there"
-        );
-
-        // A session reading it is a session it is kept for.
-        sink.video(vec![9], true);
-        assert_eq!(video.recv().await.data, vec![9]);
-    }
-
-    /// A drop is reported only once the car has started its encoder. A phone
-    /// streams while CarPlay is still preconnecting and the car has said
-    /// nothing, and the session throws those pictures away: a queue filling
-    /// against a car that is not reading is one line per frame for an ordinary
-    /// start, and says nothing anybody can act on.
-    #[test]
-    fn a_drop_is_reported_once_the_car_wants_pictures_and_not_before() {
-        let outlet = Outlet::new();
-        let sink = outlet.sink();
-        let _video = outlet.take_video().expect("the video half");
-        // A queue's worth, and enough past it to cross the hundredth drop.
-        let overflowing = || {
-            for n in 0..BACKLOG as u64 + REPORT_EVERY {
-                sink.video(vec![0], n == 0);
-            }
-        };
-
-        let said = printed(overflowing);
-        assert!(
-            !said.contains("outlet_backlog_dropped"),
-            "nothing was said for a car that had asked for no picture: {said:?}"
-        );
-
-        // The same stream once the car is reading: the drop is the queue
-        // falling behind, and it starts counting at nothing, not at what was
-        // thrown away before.
-        outlet.encoding(true);
-        let said = printed(overflowing);
-        assert_eq!(
-            said.matches("outlet_backlog_dropped").count(),
-            1,
-            "one line for a hundred drops: {said:?}"
-        );
-        assert!(
-            said.contains("outlet_backlog_dropped channel=video dropped=100"),
-            "{said:?}"
-        );
-    }
-
-    /// The lines the queue prints while `what` runs, as the layer wrote them.
-    fn printed(what: impl FnOnce()) -> String {
-        let seen = Arc::new(Mutex::new(Vec::new()));
-        let sink = seen.clone();
-        let layer = tracing_subscriber::fmt()
-            .with_ansi(false)
-            .with_writer(move || Capture(sink.clone()))
-            .finish();
-        tracing::subscriber::with_default(layer, what);
-        let lines = seen.lock().map(|seen| seen.clone()).unwrap_or_default();
-        String::from_utf8(lines).unwrap_or_default()
-    }
-
-    /// Where the layer writes: one buffer, read back once the lines are in it.
-    struct Capture(Arc<Mutex<Vec<u8>>>);
-
-    impl std::io::Write for Capture {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            if let Ok(mut seen) = self.0.lock() {
-                seen.extend_from_slice(buf);
-            }
-            Ok(buf.len())
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
-    #[tokio::test]
-    async fn the_stream_watch_says_what_the_sink_was_told() {
-        let outlet = Outlet::new();
-        let mut streaming = outlet.streaming();
-        assert!(!*streaming.borrow());
-        outlet.sink().stream(true);
-        streaming.changed().await.expect("a change");
-        assert!(*streaming.borrow());
-    }
-}
+#[path = "../tests/video/outlet.rs"]
+mod tests;

@@ -61,6 +61,14 @@ pub trait Delegate: Send + Sync {
         None
     }
 
+    /// Called once when a connection acquires the video queue, before handshake.
+    /// Keep the handle to observe state. Return [crate::KeyframeHandling::External]
+    /// to schedule requests outside MD. Do not block this synchronous callback.
+    /// Connections without a video reader receive no handle.
+    fn video(&self, _control: crate::VideoControl) -> crate::KeyframeHandling {
+        crate::KeyframeHandling::Builtin
+    }
+
     /// Each call begins a new connection. Replace the previous controller and
     /// its session state. A disconnect before initialization does not trigger
     /// `session(false)` but still resolves [crate::NavigationControl::closed].

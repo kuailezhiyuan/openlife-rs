@@ -2,6 +2,7 @@ use super::*;
 mod navigation;
 mod policy;
 mod protocol;
+mod video;
 
 use crate::link::{Delegate, Input, Location};
 use crate::outlet::Outlet;

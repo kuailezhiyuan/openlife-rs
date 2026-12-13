@@ -28,6 +28,7 @@ use crate::channels::ChannelEntry;
 use crate::gps;
 pub(crate) mod navigation;
 mod subscriptions;
+pub(crate) mod video;
 use crate::link::{Event, Location};
 use crate::machine::Machine;
 use crate::outlet::{Frame, Video};
@@ -39,6 +40,7 @@ use openlife_proto::media::{Media, Navi, Voice};
 use openlife_proto::now_playing::{NowPlaying, Track};
 use openlife_proto::press::{Command, TouchContact, PHONE_DROP, PHONE_HOOK_SWITCH, PHONE_MUTE};
 use openlife_proto::{frame, names, proto};
+use video::{KeyframeReason, VideoEvent};
 
 use openlife_proto::service::*;
 
@@ -68,13 +70,6 @@ const PROBE_QUIET: Duration = Duration::from_secs(2);
 /// How long the probe's write is waited on. A host that is reading the endpoint
 /// takes it in one transfer; one that is not never does.
 const PROBE_WAIT: Duration = Duration::from_secs(1);
-
-/// How often the phone may be asked for a keyframe.
-///
-/// A car that restarts the encoder in quick succession would ask once per
-/// restart, and every one of those is a request the phone answers by encoding a
-/// picture that cannot be delivered either.
-const KEYFRAME_INTERVAL: Duration = Duration::from_secs(2);
 
 /// How long silence on the navigation channel may last before the car is told
 /// the prompt is over.
@@ -143,23 +138,13 @@ pub(crate) async fn serve(
     // session was showing belongs to a car that is no longer here, and the page
     // would otherwise go on showing it.
     ports.report.song_cleared();
-    // Whether the phone has a screen stream open, which decides whether a
-    // keyframe can be asked for at all. It is the sink's own state, watched
-    // rather than copied: the stream opens and closes on the other side of the
-    // bridge.
-    //
-    // The keyframe requests are the video queue's: it drops a picture when it
-    // has no room for one, and what follows that picture cannot be decoded, so
-    // the phone is asked for a new starting point. Watched rather than read
-    // once, because the drops happen on the other side of the bridge too.
+    // Claim the queue and its drop notifications together on each connection.
     let outlet = &ports.outlet;
-    let video = outlet.take_video();
+    let (video, mut keyframes) = outlet.take_video_with_requests().unzip();
     if video.is_none() {
         tracing::warn!("carlife.video_source_taken action=heartbeat_only");
     }
-    let phone_screen = video.as_ref().map(|_| outlet.streaming());
-    let mut keyframes = video.as_ref().map(|_| outlet.keyframe_requests());
-    let mut feeds = Feeds {
+    let feeds = Feeds {
         outlet,
         media: video.as_ref().and_then(|_| outlet.take_media()),
         navi: video.as_ref().and_then(|_| outlet.take_navi()),
@@ -178,7 +163,13 @@ pub(crate) async fn serve(
 
     let (navigation, control) = navigation::Control::new();
     ports.delegate.navigation(control);
+    let video_control = feeds
+        .video
+        .as_ref()
+        .map(|queue| video::Control::new(queue.clone(), outlet.streaming(), ports.delegate));
     let mut session = Session {
+        feeds: Some(feeds),
+        video_control,
         navigation,
         policy_rx: ports.delegate.policy_updates(),
         runtime_policy: PolicyPatch::default(),
@@ -193,7 +184,6 @@ pub(crate) async fn serve(
         screen_in_force: None,
         channel_entry: ChannelEntry::default(),
         started_at: None,
-        keyframe_asked: None,
         media_format: None,
         navi_format: None,
         navi_open: false,
@@ -224,7 +214,6 @@ pub(crate) async fn serve(
         location: ports.location.clone(),
         up: false,
         last_touch: None,
-        phone_screen,
         status: ports.report.clone(),
     };
 
@@ -246,6 +235,7 @@ pub(crate) async fn serve(
     let mut inbound_while_waiting = 0;
 
     loop {
+        let feeds = session.feeds.as_mut().expect("live session owns its feeds");
         let deadline = session.next_tick;
         let prompt_idle = session.nav_deadline;
         tokio::select! {
@@ -290,9 +280,9 @@ pub(crate) async fn serve(
             },
             // A picture the queue had no room for went, so the ones behind it
             // cannot be decoded: the phone is asked to start again. The request
-            // is what turns a burst of drops into one, and it is skipped when
-            // there is no stream to ask on.
-            _ = keyframe_requested(&mut keyframes) => session.request_keyframe().await,
+            // coalesces a burst of drops. The built-in handler skips requests
+            // when there is no stream to ask on.
+            _ = keyframe_requested(&mut keyframes) => session.request_keyframe(KeyframeReason::QueueDrop).await,
             // The phone's sound, on the media channel. Written as it arrives,
             // like the pictures and for the same reason: the phone is what
             // decides when it plays.
@@ -381,9 +371,6 @@ struct Feeds<'a> {
 
 impl Drop for Feeds<'_> {
     fn drop(&mut self) {
-        if self.video.is_some() {
-            self.outlet.return_video();
-        }
         if let Some(rx) = self.media.take() {
             self.outlet.return_media(rx);
         }
@@ -396,6 +383,10 @@ impl Drop for Feeds<'_> {
         if let Some(rx) = self.playing.take() {
             self.outlet.return_playing(rx);
         }
+        // Taking video grants access to all feeds. Release that gate last.
+        if self.video.is_some() {
+            self.outlet.return_video();
+        }
     }
 }
 
@@ -405,10 +396,6 @@ impl<W: Sender> Drop for Session<'_, W> {
         // The car has gone, and its position went with it: a phone still connected
         // to us would otherwise keep using the last place the car was.
         self.take_back_from_phone();
-        if self.up {
-            self.ports.delegate.session(false);
-            tracing::info!("carlife.session_over action=close_carplay");
-        }
         // A session that has ended is not one that is running, and the page has to
         // say so: an encoder left "running" after the car has gone is the one thing
         // on it that would be actively wrong rather than merely stale.
@@ -421,6 +408,17 @@ impl<W: Sender> Drop for Session<'_, W> {
             s.carlife.gps = None;
             s.carlife.speed = None;
         });
+        // Retire observations before another session can reuse this outlet.
+        // Both closed() and session(false) may immediately start a replacement.
+        if let Some(video) = &self.video_control {
+            video.retire();
+        }
+        self.feeds = None;
+        self.video_control = None;
+        if self.up {
+            self.ports.delegate.session(false);
+            tracing::info!("carlife.session_over action=close_carplay");
+        }
     }
 }
 
@@ -618,6 +616,8 @@ struct Session<'a, W: Sender> {
     runtime_policy: PolicyPatch,
     effective_policy: Policy,
     navigation: navigation::Control,
+    feeds: Option<Feeds<'a>>,
+    video_control: Option<video::Control>,
     subscriptions: subscriptions::State,
     set_clock: Option<fn(u64)>,
     writer: W,
@@ -645,9 +645,6 @@ struct Session<'a, W: Sender> {
     /// When the encoder started, which is what the video channel's timestamps
     /// are measured from.
     started_at: Option<Instant>,
-    /// When the phone was last asked for a keyframe. Nothing is asked for while
-    /// this is younger than `KEYFRAME_INTERVAL`.
-    keyframe_asked: Option<Instant>,
     /// The format the car has been told the media channel's samples are in, once
     /// it has been told. A stream that opens with the same one is not worth a
     /// second message: nothing about it has changed.
@@ -734,13 +731,6 @@ struct Session<'a, W: Sender> {
     /// Where the finger was the last time the car said. A release has to name it
     /// — see `touch`.
     last_touch: Option<(u16, u16)>,
-    /// Whether the phone's screen stream is open. `None` where there is no phone
-    /// to wait for — a session fed from a file, or from nowhere.
-    ///
-    /// It is what decides whether a keyframe can be asked for at all: with no
-    /// stream open there is nothing to ask, and a stream that opens later begins
-    /// with a keyframe of its own.
-    phone_screen: Option<watch::Receiver<bool>>,
     /// Where the status page reads this session from. Reported to and never
     /// read back: see `crate::web::status`.
     status: Arc<Report>,
@@ -1227,6 +1217,9 @@ impl<W: Sender> Session<'_, W> {
                 // had no room for is one it wanted and did not get: the queue is
                 // allowed to say so. Before this it is not — see `Video`.
                 self.ports.outlet.encoding(true);
+                if let Some(video) = &mut self.video_control {
+                    video.encoder(VideoEvent::Started);
+                }
                 // The start itself is what the car hears next, so the first
                 // heartbeat is only owed if no picture arrives within a period.
                 self.channel_touched = Some(now);
@@ -1240,8 +1233,8 @@ impl<W: Sender> Session<'_, W> {
                 // with no picture behind it. A keyframe is asked for so the
                 // first thing it draws is a whole one. A session's first start
                 // is not that case and costs nothing here: the phone has no
-                // stream open yet, which is what `request_keyframe` checks.
-                self.request_keyframe().await;
+                // stream open yet, which the built-in handler checks.
+                self.request_keyframe(KeyframeReason::EncoderStart).await;
             }
             HU_VIDEO_ENCODER_PAUSE | HU_VIDEO_ENCODER_RESET => {
                 tracing::info!(
@@ -1253,6 +1246,13 @@ impl<W: Sender> Session<'_, W> {
                 // A paused car is not one to report a drop to: the pictures
                 // arriving now are thrown away by `send_video` all the same.
                 self.ports.outlet.encoding(false);
+                if let Some(video) = &mut self.video_control {
+                    video.encoder(if message.service_type == HU_VIDEO_ENCODER_PAUSE {
+                        VideoEvent::Paused
+                    } else {
+                        VideoEvent::Reset
+                    });
+                }
             }
             HU_VIDEO_ENCODER_FRAME_RATE_CHANGE => {
                 let asked = proto::decode_frame_rate(&message.body).unwrap_or(0);
@@ -1684,37 +1684,9 @@ impl<W: Sender> Session<'_, W> {
         self.send_frame(VIDEO_DATA, timestamp_ms, &frame.data).await
     }
 
-    /// Asks the phone to encode a keyframe now.
-    ///
-    /// Nothing is asked while the phone has no screen stream open: a session's
-    /// first start is the car asking before CarPlay has connected, and there is
-    /// no encoder behind that request. A stream that opens afterwards begins
-    /// with a keyframe of its own, so the request is not owed then either.
-    ///
-    /// The CarLife protocol has no message that means this, so it goes out on
-    /// the CarPlay side's event channel, where a CarPlay session's own commands
-    /// travel. Two calls inside `KEYFRAME_INTERVAL` are one request: a car that
-    /// restarts the encoder twice asks twice otherwise, and the second answer is
-    /// another picture nobody needs.
-    async fn request_keyframe(&mut self) {
-        let open = self
-            .phone_screen
-            .as_ref()
-            .is_some_and(|screen| *screen.borrow());
-        if !open {
-            tracing::debug!("carlife.video.keyframe_request_skipped reason=no_stream");
-            return;
-        }
-        let now = Instant::now();
-        if self
-            .keyframe_asked
-            .is_some_and(|asked| now.duration_since(asked) < KEYFRAME_INTERVAL)
-        {
-            return;
-        }
-        self.keyframe_asked = Some(now);
-        if let Err(e) = self.ports.input.press(Command::KeyFrame).await {
-            tracing::warn!("carlife.video.keyframe_request_failed err={e}");
+    async fn request_keyframe(&mut self, reason: KeyframeReason) {
+        if let Some(video) = &mut self.video_control {
+            video.request(reason, self.ports.input.as_ref()).await;
         }
     }
 
@@ -2304,7 +2276,8 @@ impl<W: Sender> Session<'_, W> {
             Err(e) if channel == frame::VIDEO && e.kind() == std::io::ErrorKind::WouldBlock => {
                 tracing::warn!("carlife.video.queue_full service={service_type:#010x} err={e}");
                 if service_type == VIDEO_DATA {
-                    self.request_keyframe().await;
+                    self.request_keyframe(KeyframeReason::TransportBackpressure)
+                        .await;
                 }
                 Ok(())
             }

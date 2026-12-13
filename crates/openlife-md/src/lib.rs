@@ -17,9 +17,11 @@ pub mod session;
 #[cfg(all(target_os = "linux", feature = "functionfs"))]
 pub use functionfs::Md;
 pub use openlife_proto::*;
+pub use outlet::{VideoAdmission, VideoQueueSnapshot};
 pub use policy::{Override, Policy, PolicyPatch};
 pub use ports::Ports;
 pub use session::navigation::{
     NavigationCommand, NavigationCommit, NavigationControl, NavigationPermit, NavigationReceipt,
     NavigationResult, NavigationStatus, NavigationSubscription,
 };
+pub use session::video::{KeyframeHandling, KeyframeReason, VideoControl, VideoEvent, VideoState};
