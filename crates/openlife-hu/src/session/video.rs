@@ -1,6 +1,8 @@
-use super::{Phase, Writer};
+use super::{After, Phase, Session};
+use crate::{Command, Event};
 use anyhow::{ensure, Context, Result};
-use openlife_proto::{proto, service::*, transport::Sender, VideoEncoderInfo};
+use openlife_proto::{proto, service::*, VideoEncoderInfo};
+use tokio::time::Instant;
 
 pub(super) fn check_video(video: VideoEncoderInfo) -> Result<()> {
     ensure!(
@@ -10,32 +12,59 @@ pub(super) fn check_video(video: VideoEncoderInfo) -> Result<()> {
     Ok(())
 }
 
-pub(super) async fn init(writer: &mut Writer<impl Sender>, video: VideoEncoderInfo) -> Result<()> {
-    writer
-        .send(HU_VIDEO_ENCODER_INIT, &proto::video_encoder_info(video))
-        .await
-}
-
-pub(super) async fn start(
-    writer: &mut Writer<impl Sender>,
-    body: &[u8],
-) -> Result<VideoEncoderInfo> {
-    let video = proto::checked_video_encoder_info(body).context("invalid video format")?;
-    check_video(video)?;
-    writer.send(HU_VIDEO_ENCODER_START, &[]).await?;
-    Ok(video)
-}
-
-impl Phase {
-    pub(super) async fn pause(&mut self, writer: &mut Writer<impl Sender>) -> Result<()> {
-        writer.send(HU_VIDEO_ENCODER_PAUSE, &[]).await?;
-        *self = Phase::Paused;
-        Ok(())
+impl<F: FnMut(Event)> Session<'_, F> {
+    pub(super) fn start(&mut self, body: &[u8]) -> Result<()> {
+        let Phase::Init(mobile) = std::mem::replace(&mut self.phase, Phase::Playing) else {
+            anyhow::bail!("unexpected VIDEO_ENCODER_INIT_DONE")
+        };
+        self.phase = Phase::Starting(mobile);
+        let video = proto::checked_video_encoder_info(body).context("invalid video format")?;
+        check_video(video)?;
+        self.writes
+            .send(HU_VIDEO_ENCODER_START, &[], After::Ready(video))
     }
 
-    pub(super) async fn resume(&mut self, writer: &mut Writer<impl Sender>) -> Result<()> {
-        writer.send(HU_VIDEO_ENCODER_START, &[]).await?;
-        *self = Phase::Playing;
+    pub(super) fn command(&mut self, command: Command) -> Result<()> {
+        match command {
+            Command::Input(event) => {
+                self.writes
+                    .send(event.service_type(), &event.encode(), After::Sent)
+            }
+            Command::Pause if matches!(self.phase, Phase::Playing) => {
+                self.writes.send(HU_VIDEO_ENCODER_PAUSE, &[], After::Pause)
+            }
+            Command::Resume if matches!(self.phase, Phase::Paused) => {
+                self.phase = Phase::Resuming;
+                self.writes.send(HU_VIDEO_ENCODER_START, &[], After::Resume)
+            }
+            Command::Pause | Command::Resume => Ok(()),
+        }
+    }
+
+    pub(super) fn written(&mut self, after: After) -> Result<()> {
+        match after {
+            After::Sent => (),
+            After::Reject(reason) => anyhow::bail!(reason),
+            After::Ready(video) => {
+                let Phase::Starting(mobile) = std::mem::replace(&mut self.phase, Phase::Playing)
+                else {
+                    anyhow::bail!("unexpected VIDEO_ENCODER_INIT_DONE")
+                };
+                self.heartbeat.reset();
+                self.deadline = Instant::now() + self.config.timeout;
+                (self.emit)(Event::Ready { mobile, video });
+            }
+            After::Pause => self.phase = Phase::Paused,
+            After::Resume => {
+                self.phase = Phase::Playing;
+                self.deadline = Instant::now() + self.config.timeout;
+            }
+        }
+        if matches!(self.phase, Phase::Playing) {
+            for event in self.early_video.drain(..) {
+                (self.emit)(event);
+            }
+        }
         Ok(())
     }
 }

@@ -12,15 +12,15 @@ use tokio::{
 };
 
 // Queue admission alone leaves the last frame unwritten on shutdown.
-struct Queued(DuplexStream);
-struct Confirmed(Multiplexed<tokio::io::WriteHalf<DuplexStream>>);
+struct Queued(DuplexStream, Option<u32>);
+struct Confirmed(Multiplexed<tokio::io::WriteHalf<DuplexStream>>, Option<u32>);
 
 impl Transport for Queued {
     type Rx = <Multiplexed<DuplexStream> as Transport>::Rx;
     type Tx = Confirmed;
     fn split(self) -> (Self::Rx, Self::Tx) {
         let (rx, tx) = Multiplexed(self.0).split();
-        (rx, Confirmed(tx))
+        (rx, Confirmed(tx, self.1))
     }
 }
 impl Sender for Confirmed {
@@ -33,9 +33,20 @@ impl Sender for Confirmed {
         self.0.send(chunk).await
     }
     async fn send_confirmed(&mut self, chunk: Chunk) -> std::io::Result<()> {
+        if self.1
+            == Some(
+                frame::decode(chunk.channel, &chunk.body)
+                    .unwrap()
+                    .service_type,
+            )
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        }
         self.0.send_confirmed(chunk).await
     }
 }
+
+const STREAM_CAPACITY: usize = 4096;
 
 struct Peer {
     io: DuplexStream,
@@ -50,7 +61,11 @@ impl Peer {
     }
 
     async fn with_usb_retry(resume_usb: bool) -> Self {
-        let (io, hu) = duplex(4096);
+        Self::configured(resume_usb, STREAM_CAPACITY, None).await
+    }
+
+    async fn configured(resume_usb: bool, capacity: usize, delay: Option<u32>) -> Self {
+        let (io, hu) = duplex(capacity);
         let (commands, rx) = mpsc::channel(4);
         let (tx, events) = mpsc::unbounded_channel();
         let config = Config {
@@ -58,7 +73,7 @@ impl Peer {
             features: &[("test", 1)],
             ..Default::default()
         };
-        let task = tokio::spawn(run(Queued(hu), config, rx, move |event| {
+        let task = tokio::spawn(run(Queued(hu, delay), config, rx, move |event| {
             tx.send(event).unwrap()
         }));
         let mut peer = Self {
@@ -302,6 +317,48 @@ async fn requires_mobile_authentication_result() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn blocked_input_keeps_video_flowing_and_finishes_on_shutdown() {
+    let mut peer = Peer::start().await;
+    peer.play().await;
+    // Fill the outgoing stream so the final key cannot finish until the peer reads.
+    let key_len =
+        frame::OUTER_HEAD + frame::head_len(frame::TOUCH) + InputEvent::Key(14).encode().len();
+    let keys = std::iter::repeat_n(14, STREAM_CAPACITY / key_len).chain([15]);
+    for key in keys.clone() {
+        peer.commands
+            .send(Command::Input(InputEvent::Key(key)))
+            .await
+            .unwrap();
+    }
+    // Wait until the session has taken the last command before sending video.
+    drop(
+        peer.commands
+            .reserve_many(peer.commands.max_capacity())
+            .await
+            .unwrap(),
+    );
+    for index in 0..12 {
+        peer.send(VIDEO_DATA, &[index]).await;
+    }
+    for index in 0..12 {
+        let event = tokio::time::timeout(std::time::Duration::from_millis(500), peer.events.recv())
+            .await
+            .expect("video stalled behind input");
+        assert!(matches!(event, Some(Event::Video { data, .. }) if data == [index]));
+    }
+    drop(peer.commands);
+    for key in keys {
+        let chunk = frame::read_chunk(&mut peer.io).await.unwrap().unwrap();
+        let msg = frame::decode(chunk.channel, &chunk.body).unwrap();
+        assert_eq!(
+            InputEvent::decode(msg.service_type, &msg.body),
+            Some(InputEvent::Key(key))
+        );
+    }
+    peer.task.await.unwrap().unwrap();
+}
+
+#[tokio::test(start_paused = true)]
 async fn writes_last_input_before_shutdown() {
     let mut peer = Peer::start().await;
     peer.play().await;
@@ -367,6 +424,62 @@ async fn queued_input_waits_for_start_and_duplicate_controls_are_idempotent() {
     peer.expect(HU_VIDEO_ENCODER_PAUSE).await;
     peer.expect(HU_VIDEO_ENCODER_START).await;
     peer.expect(VIDEO_HEARTBEAT).await;
+    drop(peer.commands);
+    peer.task.await.unwrap().unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn rejection_drains_a_busy_duplex_stream() {
+    let mut peer = Peer::configured(false, 8, None).await;
+    peer.challenge().await;
+    peer.send(MD_AUTHEN_RESULT, &proto::authen_result(true))
+        .await;
+    peer.send(MD_AUTHEN_RESPONSE, &proto::authen_response("wrong"))
+        .await;
+    peer.send(MEDIA_DATA, &[0; 64]).await;
+    assert_eq!(
+        proto::decode_authen_result(&peer.expect(HU_AUTHEN_RESULT).await),
+        Some(false)
+    );
+    peer.fails("invalid MD challenge").await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn playback_deadline_does_not_interrupt_pause() {
+    let mut peer = Peer::configured(false, STREAM_CAPACITY, Some(HU_VIDEO_ENCODER_PAUSE)).await;
+    peer.play().await;
+    for _ in 0..9 {
+        peer.expect(VIDEO_HEARTBEAT).await;
+    }
+    tokio::time::advance(std::time::Duration::from_millis(900)).await;
+    peer.commands.send(Command::Pause).await.unwrap();
+    peer.expect(HU_VIDEO_ENCODER_PAUSE).await;
+    drop(peer.commands);
+    peer.task.await.unwrap().unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn video_burst_waits_for_ready() {
+    let mut peer = Peer::configured(false, STREAM_CAPACITY, Some(HU_VIDEO_ENCODER_START)).await;
+    peer.init().await;
+    peer.send(
+        VIDEO_ENCODER_INIT_DONE,
+        &proto::video_encoder_info(Config::default().video),
+    )
+    .await;
+    for index in 0..12 {
+        peer.send(VIDEO_DATA, &[index]).await;
+    }
+    peer.expect(HU_VIDEO_ENCODER_START).await;
+    assert!(matches!(
+        peer.events.recv().await,
+        Some(Event::Ready { .. })
+    ));
+    for index in 0..12 {
+        assert!(
+            matches!(peer.events.recv().await, Some(Event::Video { data, .. }) if data == [index])
+        );
+    }
     drop(peer.commands);
     peer.task.await.unwrap().unwrap();
 }

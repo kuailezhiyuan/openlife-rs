@@ -12,6 +12,7 @@ rusb = { version = "0.9.4", optional = true }
 tracing = { workspace = true, optional = true }
 openlife-proto.workspace = true
 anyhow.workspace = true
+futures-util.workspace = true
 rand.workspace = true
 tokio = { workspace = true, features = ["macros", "sync", "time"] }
 

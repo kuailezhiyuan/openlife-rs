@@ -304,6 +304,7 @@ name = "openlife-hu"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "futures-util",
  "openlife-md",
  "openlife-proto",
  "openlife-tcp",

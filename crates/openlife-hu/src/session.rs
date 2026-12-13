@@ -5,18 +5,39 @@ mod writes;
 
 use crate::{Command, Config, Event};
 use anyhow::{ensure, Context, Result};
+use futures_util::{stream, StreamExt};
 use openlife_proto::{
     frame, proto,
     service::*,
-    transport::{Receiver, Sender, Transport},
-    Message,
+    transport::{Receiver, Transport},
+    Chunk, VideoEncoderInfo,
 };
-use std::time::Duration;
+use std::{collections::VecDeque, time::Duration};
 use tokio::{
     sync::mpsc,
     time::{self, Instant},
 };
-use writes::Writer;
+use writes::Writes;
+
+const MAX_EARLY_VIDEO: usize = 8;
+
+struct Session<'a, F> {
+    phase: Phase,
+    emit: F,
+    deadline: Instant,
+    config: Config<'a>,
+    writes: Writes,
+    heartbeat: time::Interval,
+    early_video: VecDeque<Event>,
+}
+
+enum After {
+    Sent,
+    Ready(VideoEncoderInfo),
+    Pause,
+    Resume,
+    Reject(&'static str),
+}
 
 /// The transport must support confirmed writes.
 /// Commands are processed after Ready. Closing the queue then ends the session.
@@ -25,122 +46,117 @@ use writes::Writer;
 pub async fn run<T: Transport>(
     transport: T,
     config: Config<'_>,
-    commands: mpsc::Receiver<Command>,
+    mut commands: mpsc::Receiver<Command>,
     emit: impl FnMut(Event),
 ) -> Result<()> {
     video::check_video(config.video)?;
-    let (mut rx, tx) = transport.split();
-    // Both futures run on this task. Audio must keep flowing even when a
-    // control write is waiting for the phone to read a shared stream.
-    let emit = std::sync::Mutex::new(emit);
-    let deliver = |event| emit.lock().unwrap()(event);
-    let (frames, incoming) = mpsc::channel(8);
-    let reader = async move {
-        while let Some(frame) = rx.recv().await.transpose() {
-            let message = frame.and_then(|chunk| {
-                frame::validate_inner(chunk.channel, &chunk.body)?;
-                frame::decode(chunk.channel, &chunk.body).ok_or_else(|| {
-                    std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid MD frame")
-                })
-            });
-            let message = match message {
-                Ok(msg) if audio::is_audio(msg.service_type) => {
-                    deliver(Event::Audio(msg));
-                    continue;
-                }
-                other => other,
-            };
-            let failed = message.is_err();
-            frames
-                .send(message)
-                .await
-                .expect("session owns the receiver");
-            if failed {
-                return;
-            }
-        }
+    let (reader, mut tx) = transport.split();
+    let mut retry = config.resume_usb;
+    let retry_at = Instant::now() + Duration::from_secs(2);
+    let mut heartbeat = time::interval(Duration::from_secs(1));
+    heartbeat.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
+    let timeout = config.timeout;
+    let mut session = Session {
+        phase: Phase::Version,
+        deadline: Instant::now() + timeout,
+        config,
+        emit,
+        writes: Writes::default(),
+        heartbeat,
+        early_video: VecDeque::new(),
     };
-    let session = session(tx, incoming, config, commands, deliver);
-    tokio::pin!(session);
-    tokio::select! {
-        result = &mut session => result,
-        () = reader => session.await,
+    session.version()?;
+    // Keep partial reads alive across ticks and writes, including on a shared USB stream.
+    let incoming = stream::try_unfold(reader, |mut reader| async move {
+        reader.recv().await.map(|chunk| chunk.map(|c| (c, reader)))
+    });
+    tokio::pin!(incoming);
+    let mut eof = false;
+    loop {
+        let next = session.writes.next();
+        if eof && next.is_none() {
+            ensure!(session.phase.ready(), "MD disconnected during handshake");
+            return Ok(());
+        }
+        let idle = next.is_none();
+        let pending = async {
+            next.expect("only polled with an outstanding write")
+                .confirm(&mut tx, timeout)
+                .await
+        };
+        tokio::pin!(pending);
+        // Submission itself can block on a serial transport. Keep polling both halves
+        // without cancelling a partial write when the phone sends more frames.
+        loop {
+            tokio::select! {
+                result = &mut pending, if !idle => session.written(result?)?,
+                _ = time::sleep_until(session.deadline), if idle && !matches!(session.phase, Phase::Paused) => {
+                    anyhow::bail!("HU session timed out during {}", session.phase.name())
+                }
+                _ = time::sleep_until(retry_at), if idle && retry && matches!(session.phase, Phase::Version) => {
+                    retry = false;
+                    eprintln!("No USB version reply after 2s, retrying with PAUSE then VERSION");
+                    session.writes.send(HU_VIDEO_ENCODER_PAUSE, &[], After::Sent)?;
+                    session.version()?;
+                }
+                chunk = incoming.next(), if !eof && session.early_video.len() < MAX_EARLY_VIDEO => {
+                    match chunk.transpose().context("receive MD frame")? {
+                        // Drain the peer until our rejection is written, without dispatching further events.
+                        Some(_) if matches!(session.phase, Phase::Rejecting) => {}
+                        Some(chunk) => session.handle(chunk)?,
+                        None => eof = true,
+                    }
+                    if !idle { continue; }
+                }
+                _ = session.heartbeat.tick(), if idle && session.phase.ready() => {
+                    session.writes.send(VIDEO_HEARTBEAT, &[], After::Sent)?;
+                }
+                command = commands.recv(), if idle && session.phase.ready() => match command {
+                    None => return Ok(()),
+                    Some(command) => session.command(command)?,
+                }
+            }
+            break;
+        }
     }
 }
 
-async fn session(
-    tx: impl Sender,
-    mut incoming: mpsc::Receiver<std::io::Result<Message>>,
-    config: Config<'_>,
-    mut commands: mpsc::Receiver<Command>,
-    mut emit: impl FnMut(Event),
-) -> Result<()> {
-    let mut writer = Writer {
-        tx,
-        timeout: config.timeout,
-    };
-    handshake::version(&mut writer, config.version).await?;
-    let mut phase = Phase::Version;
-    let mut retry = config.resume_usb;
-    let retry_at = Instant::now() + Duration::from_secs(2);
-    let mut deadline = Instant::now() + config.timeout;
-    let mut heartbeat = time::interval(Duration::from_secs(1));
-    heartbeat.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
-    loop {
-        let message = loop {
-            tokio::select! {
-                _ = time::sleep_until(deadline), if !matches!(phase, Phase::Paused) => anyhow::bail!("HU session timed out during {}", phase.name()),
-                _ = time::sleep_until(retry_at), if retry && matches!(phase, Phase::Version) => {
-                    retry = false;
-                    eprintln!("No USB version reply after 2s, retrying with PAUSE then VERSION");
-                    writer.send(HU_VIDEO_ENCODER_PAUSE, &[]).await?;
-                    handshake::version(&mut writer, config.version).await?;
-                }
-                chunk = incoming.recv() => break chunk.transpose().context("receive MD frame")?,
-                _ = heartbeat.tick(), if phase.ready() => writer.send(VIDEO_HEARTBEAT, &[]).await?,
-                command = commands.recv(), if phase.ready() => match command {
-                    None => return Ok(()),
-                    Some(Command::Input(event)) => writer.input(event).await?,
-                    Some(Command::Pause) if matches!(phase, Phase::Playing) => phase.pause(&mut writer).await?,
-                    Some(Command::Resume) if matches!(phase, Phase::Paused) => {
-                        phase.resume(&mut writer).await?;
-                        deadline = Instant::now() + config.timeout;
-                    }
-                    Some(Command::Pause | Command::Resume) => {}
-                }
-            }
-        };
-        let Some(msg) = message else {
-            ensure!(phase.ready(), "MD disconnected during handshake");
-            return Ok(());
-        };
-        let body = &msg.body;
+impl<F: FnMut(Event)> Session<'_, F> {
+    fn handle(&mut self, chunk: Chunk) -> Result<()> {
+        frame::validate_inner(chunk.channel, &chunk.body).context("receive MD frame")?;
+        let msg = frame::decode(chunk.channel, &chunk.body).context("invalid MD frame")?;
         match msg.service_type {
-            VIDEO_ENCODER_INIT_DONE => {
-                let Phase::Init(mobile) = phase else {
-                    anyhow::bail!("unexpected VIDEO_ENCODER_INIT_DONE")
-                };
-                let video = video::start(&mut writer, body).await?;
-                phase = Phase::Playing;
-                heartbeat.reset();
-                deadline = Instant::now() + config.timeout;
-                emit(Event::Ready { mobile, video });
-            }
-            VIDEO_DATA | VIDEO_HEARTBEAT if matches!(phase, Phase::Playing) => {
-                deadline = Instant::now() + config.timeout;
-                if msg.service_type == VIDEO_DATA && !body.is_empty() {
-                    emit(Event::Video {
+            service if audio::is_audio(service) => (self.emit)(Event::Audio(msg)),
+            VIDEO_ENCODER_INIT_DONE => self.start(&msg.body)?,
+            VIDEO_DATA | VIDEO_HEARTBEAT
+                if matches!(
+                    self.phase,
+                    Phase::Playing | Phase::Starting(_) | Phase::Resuming
+                ) =>
+            {
+                if matches!(self.phase, Phase::Playing) {
+                    self.deadline = Instant::now() + self.config.timeout;
+                }
+                if msg.service_type == VIDEO_DATA && !msg.body.is_empty() {
+                    let event = Event::Video {
                         timestamp_ms: msg.timestamp_ms.unwrap(),
                         data: msg.body,
-                    });
+                    };
+                    if matches!(self.phase, Phase::Playing) {
+                        (self.emit)(event);
+                    } else {
+                        self.early_video.push_back(event);
+                    }
                 }
             }
-            _ => phase = handshake::receive(phase, &mut writer, &config, msg).await?,
+            _ => self.handshake(msg)?,
         }
+        Ok(())
     }
 }
 
 enum Phase {
+    Rejecting,
     Version,
     Identity,
     Challenge {
@@ -149,6 +165,8 @@ enum Phase {
         legal: bool,
     },
     Init(proto::MobileIdentity),
+    Starting(proto::MobileIdentity),
+    Resuming,
     Playing,
     Paused,
 }
@@ -159,10 +177,12 @@ impl Phase {
     }
     fn name(&self) -> &'static str {
         match self {
+            Self::Rejecting => "authentication rejection",
             Self::Version => "version negotiation",
             Self::Identity => "MD_INFO",
             Self::Challenge { .. } => "authentication",
-            Self::Init(_) => "video initialization",
+            Self::Init(_) | Self::Starting(_) => "video initialization",
+            Self::Resuming => "video resume",
             Self::Playing => "video playback",
             Self::Paused => "pause",
         }
