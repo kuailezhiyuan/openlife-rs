@@ -38,6 +38,7 @@ async fn main() -> Result<()> {
                 connection,
                 Config {
                     version: (2, 0),
+                    resume_usb: true,
                     ..Config::default()
                 },
             )

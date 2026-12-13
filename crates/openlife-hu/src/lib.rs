@@ -22,6 +22,8 @@ pub struct Config<'a> {
     pub statistics: StatisticInfo<'a>,
     pub features: &'a [(&'a str, i32)],
     pub video: VideoEncoderInfo,
+    /// Retry VERSION once after PAUSE on a persistent USB session.
+    pub resume_usb: bool,
     pub timeout: Duration,
 }
 
@@ -43,6 +45,7 @@ impl Default for Config<'_> {
                 height: 720,
                 frame_rate: 30,
             },
+            resume_usb: false,
             timeout: Duration::from_secs(10),
         }
     }
@@ -141,6 +144,8 @@ async fn session(
         .send(HU_PROTOCOL_VERSION, &proto::protocol_version(major, minor))
         .await?;
     let mut phase = Phase::Version;
+    let mut retry = config.resume_usb;
+    let retry_at = Instant::now() + Duration::from_secs(2);
     let mut deadline = Instant::now() + config.timeout;
     let mut heartbeat = time::interval(Duration::from_secs(1));
     heartbeat.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
@@ -148,6 +153,12 @@ async fn session(
         let message = loop {
             tokio::select! {
                 _ = time::sleep_until(deadline), if !matches!(phase, Phase::Paused) => anyhow::bail!("HU session timed out during {}", phase.name()),
+                _ = time::sleep_until(retry_at), if retry && matches!(phase, Phase::Version) => {
+                    retry = false;
+                    eprintln!("No USB version reply after 2s, retrying with PAUSE then VERSION");
+                    writer.send(HU_VIDEO_ENCODER_PAUSE, &[]).await?;
+                    writer.send(HU_PROTOCOL_VERSION, &proto::protocol_version(major, minor)).await?;
+                }
                 chunk = incoming.recv() => break chunk.transpose().context("receive MD frame")?,
                 _ = heartbeat.tick(), if phase.ready() => writer.send(VIDEO_HEARTBEAT, &[]).await?,
                 command = commands.recv(), if phase.ready() => match command {

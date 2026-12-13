@@ -1,6 +1,6 @@
 # Plaintext head unit
 
-The phone (MD) listens on all seven TCP ports. The head unit (HU) connects to
+On TCP, the phone (MD) listens on all seven ports. The head unit (HU) connects to
 it. Use a trusted network. Anyone can send a discovery beacon, and the v2 MD5
 exchange uses public identity fields. Neither establishes trust or encrypts media.
 
@@ -18,6 +18,31 @@ Discovery waits ten seconds for an exact `CarlifeHost` datagram on IPv4 UDP
 7999 and uses the first sender's IP. OpenLife's TCP listeners alone do not
 advertise. Use `--host` with those listeners. The example ends on disconnect
 or output failure. A slow player can fill the eight-frame queue and end capture.
+
+## USB receiver
+
+Enable `usb` to use the libusb host backend. With a single USB-connected
+ADB box, select its serial before switching to accessory mode. ADB can drop
+briefly during re-enumeration. The receiver itself does not invoke ADB.
+
+```sh
+cargo run --locked -p openlife-hu --features usb --example receiver -- --usb "$(adb -d get-serialno)" | ffplay -loglevel warning -fflags nobuffer -flags low_delay -probesize 32 -f h264 -i -
+```
+
+For a device already in accessory mode, omit the serial if it is the only
+accessory. This also works with the OpenLife FunctionFS gadget.
+
+```sh
+cargo run --locked -p openlife-hu --features usb --example receiver -- --usb > video.h264
+cargo test --locked -p openlife-hu --features usb --all-targets
+```
+
+Only an explicit serial enables the AOA switch from `1d6b:0104`. The host
+claims the `ff/ff/00` interface of `18d1:2d00` or `18d1:2d01` and leaves the
+ADB interface alone. Stopping the host leaves the box in accessory mode.
+The USB example requests plaintext 2.0. A persistent box may retain the last
+session after the player exits. With `Config::resume_usb` enabled, a missing
+version reply triggers one PAUSE and VERSION retry after two seconds.
 
 ## Embed the HU
 

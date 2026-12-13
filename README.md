@@ -103,7 +103,7 @@ After `closed().await`, the outlet feeds are available for reconnection.
 - `openlife-md` runs the mobile-device protocol and re-exports the shared API.
 - `openlife-usb` provides Linux FunctionFS and accessory transports.
 - `openlife-tcp` provides the listener and connector for either peer.
-- `openlife-hu` runs a [plaintext head unit](docs/hu-md-interop.md) over TCP or a duplex stream.
+- `openlife-hu` runs a [plaintext head unit](docs/hu-md-interop.md) over TCP, a duplex stream or [USB](docs/hu-md-interop.md#usb-receiver) with the `usb` feature.
 
 ## Verify on Linux
 

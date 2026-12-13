@@ -46,10 +46,15 @@ struct Peer {
 
 impl Peer {
     async fn start() -> Self {
+        Self::with_usb_retry(false).await
+    }
+
+    async fn with_usb_retry(resume_usb: bool) -> Self {
         let (io, hu) = duplex(4096);
         let (commands, rx) = mpsc::channel(4);
         let (tx, events) = mpsc::unbounded_channel();
         let config = Config {
+            resume_usb,
             features: &[("test", 1)],
             ..Default::default()
         };
@@ -323,4 +328,18 @@ async fn reports_partial_frame_after_queued_audio() {
     peer.io.shutdown().await.unwrap();
     assert!(matches!(peer.events.recv().await, Some(Event::Audio(msg)) if msg.body == [1, 2]));
     peer.fails("receive MD frame").await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn usb_restarts_a_persistent_session_once() {
+    let mut peer = Peer::with_usb_retry(true).await;
+    assert!(peer.expect(HU_VIDEO_ENCODER_PAUSE).await.is_empty());
+    assert_eq!(
+        peer.expect(HU_PROTOCOL_VERSION).await,
+        proto::protocol_version(4, 2)
+    );
+    peer.play().await;
+    peer.expect(VIDEO_HEARTBEAT).await;
+    drop(peer.commands);
+    peer.task.await.unwrap().unwrap();
 }

@@ -31,9 +31,14 @@ fn find(serial: Option<&str>, allow_switch: bool) -> Result<Option<(Handle, bool
         }
         let handle = device.open().context("open USB device")?;
         if let Some(expected) = serial {
-            if desc.serial_number_string_index().is_none()
-                || handle.read_serial_number_string_ascii(&desc)? != expected
-            {
+            if desc.serial_number_string_index().is_none() {
+                continue;
+            }
+            let language = *handle
+                .read_languages(CONTROL)?
+                .first()
+                .context("USB device has no descriptor language")?;
+            if handle.read_serial_number_string(language, &desc, CONTROL)? != expected {
                 continue;
             }
         }
@@ -82,11 +87,38 @@ fn open(serial: Option<&str>) -> Result<(Handle, u8, u8)> {
     }
     let (number, setting, input, output) =
         selected.context("missing ff/ff/00 accessory interface")?;
-    handle
-        .claim_interface(number)
-        .context("claim USB accessory interface")?;
+    let deadline = Instant::now() + Duration::from_millis(1200);
+    loop {
+        match handle.claim_interface(number) {
+            Ok(()) => break,
+            Err(e @ rusb::Error::Busy) if Instant::now() < deadline => {
+                tracing::debug!("waiting for previous USB interface {number} to close: {e}");
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(e) => return Err(e).context("claim USB accessory interface"),
+        }
+    }
     if setting != 0 {
         handle.set_alternate_setting(number, setting)?;
+    }
+    if !baseline && handle.device().device_descriptor()?.product_id() == 0x2d01 {
+        // A prior host can exit mid-frame while the composite gadget stays up.
+        let mut buf = vec![0; 65536];
+        let deadline = Instant::now() + CONTROL;
+        loop {
+            match handle.read_bulk(input, &mut buf, Duration::from_millis(40)) {
+                Ok(n) => tracing::debug!("discarded {n} stale USB bytes before VERSION"),
+                Err(e @ rusb::Error::Timeout) => {
+                    tracing::trace!("USB input idle before VERSION: {e}");
+                    break;
+                }
+                Err(e) => return Err(e).context("drain previous USB session"),
+            }
+            ensure!(
+                Instant::now() < deadline,
+                "previous USB session still streaming"
+            );
+        }
     }
     Ok((handle, input, output))
 }
