@@ -1,4 +1,7 @@
 //! Plaintext CarLife head unit. The caller owns rendering and audio playback.
+#[cfg(feature = "usb")]
+pub mod usb;
+
 use anyhow::{ensure, Context, Result};
 use openlife_proto::{
     auth, frame, proto,

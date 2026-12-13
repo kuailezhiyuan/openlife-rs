@@ -22,6 +22,28 @@ async fn discover(socket: UdpSocket) -> io::Result<IpAddr> {
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|arg| arg == "--usb") {
+        #[cfg(not(feature = "usb"))]
+        bail!("build receiver with --features usb");
+        #[cfg(feature = "usb")]
+        {
+            let serial = match &args[1..] {
+                [] => None,
+                [serial] if !serial.is_empty() => Some(serial.as_str()),
+                _ => bail!("usage: receiver --usb [SERIAL]"),
+            };
+            let connection = openlife_hu::usb::connect(serial).await?;
+            eprintln!("USB accessory connected");
+            return receive(
+                connection,
+                Config {
+                    version: (2, 0),
+                    ..Config::default()
+                },
+            )
+            .await;
+        }
+    }
     let host = match args.as_slice() {
         [flag, ip] if flag == "--host" => ip.parse()?,
         [flag] if flag == "--discover" => {
@@ -30,7 +52,7 @@ async fn main() -> Result<()> {
                 .await
                 .context("no CarlifeHost beacon on UDP 7999")??
         }
-        _ => bail!("usage: receiver (--host IP | --discover) > video.h264"),
+        _ => bail!("usage: receiver (--host IP | --discover | --usb [SERIAL]) > video.h264"),
     };
     eprintln!("Connecting to {host}");
     let connection = openlife_tcp::connect(
@@ -38,6 +60,13 @@ async fn main() -> Result<()> {
         Duration::from_secs(5),
     )
     .await?;
+    receive(connection, Config::default()).await
+}
+
+async fn receive(
+    connection: impl openlife_proto::transport::Transport,
+    config: Config<'_>,
+) -> Result<()> {
     let (commands, rx) = tokio::sync::mpsc::channel(1);
     let (frames, mut output) = mpsc::channel::<Vec<u8>>(8);
     let writer = thread::spawn(move || -> io::Result<()> {
@@ -50,7 +79,7 @@ async fn main() -> Result<()> {
     });
     let mut output_error = None;
     let mut commands = Some(commands);
-    let session = openlife_hu::run(connection, Config::default(), rx, |event| match event {
+    let session = openlife_hu::run(connection, config, rx, |event| match event {
         Event::Ready { video, .. } => eprintln!(
             "{}x{} @ {} fps",
             video.width, video.height, video.frame_rate
