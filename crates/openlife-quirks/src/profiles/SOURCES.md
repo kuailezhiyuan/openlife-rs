@@ -38,6 +38,14 @@ The author reports START arriving 14–670 ms after activation in Honda logs
 and allows 1,500 ms for a fresh subscription. The observation comes from
 a different Honda channel.
 
+[HeadSwap c531d545, case h137](https://github.com/YegorkaPomidorka/headswap/blob/c531d54507fc512badfcce82034ef62d53f6cf6b/android/app/src/main/java/com/yegorkapomidorka/headswap/aa/AaBridge.kt#L1253-L1277)
+reports missing arrows when speech kept NAVI running across a new route.
+The bridge records each rise and permits one reuse before SHOW within
+[5,000 ms](https://github.com/YegorkaPomidorka/headswap/blob/c531d54507fc512badfcce82034ef62d53f6cf6b/android/app/src/main/java/com/yegorkapomidorka/headswap/aa/AaBridge.kt#L3691).
+It acquires NAVI [before TTS INIT](https://github.com/YegorkaPomidorka/headswap/blob/c531d54507fc512badfcce82034ef62d53f6cf6b/android/app/src/main/java/com/yegorkapomidorka/headswap/aa/AaBridge.kt#L1776-L1784)
+and tracks [route and prompt ownership separately](https://github.com/YegorkaPomidorka/headswap/blob/c531d54507fc512badfcce82034ef62d53f6cf6b/android/app/src/main/java/com/yegorkapomidorka/headswap/aa/AaBridge.kt#L2314-L2365).
+OpenLife uses these protocol observations in its Rust state machine.
+
 [Carlife_on_box subscription handling](https://github.com/SadykovIV/Carlife_on_box/blob/d9397d90a1f32670f034eb07cdbe28d887a179d8/tools/boot_native/md/src/org/carlife/hulab/NativeServiceState.java#L29)
 replays the route on START and clears its display flag on STOP.
 Its [replay logic](https://github.com/SadykovIV/Carlife_on_box/blob/d9397d90a1f32670f034eb07cdbe28d887a179d8/tools/boot_native/md/src/org/carlife/hulab/NativeServiceState.java#L139-L146)
@@ -45,7 +53,13 @@ sends HIDE for an absent route only when that flag is still set.
 
 **OpenLife behavior for 20772104**
 
-- When NAVI is already running, a new route sends IDLE then RUNNING.
+- The route and Ch4 prompt share one writer. A prompt waits for the local
+  RUNNING write before INIT. The P2L hold lasts 300 ms from the completed
+  END write, in addition to MD's 700 ms silence timeout when no explicit end
+  arrives. Releasing either hold alone keeps NAVI running for the other.
+- A new route immediately consumes an unused rise younger than 5,000 ms.
+  SHOW also consumes a rise. Otherwise a running module receives IDLE then
+  RUNNING even during speech. Reuse preserves the original TBT wait.
 - With an old active TBT subscription, a fresh START releases the latest
   maneuver as SHOW. At 1,499 ms it is still held. At 1,500 ms it is released
   only if the subscription remains active. STOP cancels the fallback.

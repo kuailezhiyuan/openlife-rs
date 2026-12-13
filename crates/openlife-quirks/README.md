@@ -8,11 +8,10 @@ evidence behind each built-in channel and setting.
 
 ## Profile API in 0.1.0
 
-`Profile` gained an optional `navigation` field and is now `#[non_exhaustive]`.
-Replace external struct literals with `Profile::new(id, name)` and the
-`with_rules`, `with_policy` and `with_navigation` builders. A new profile is
-manual-only, with no overrides. Existing JSON without `navigation` still
-round-trips without that field.
+`Profile` is `#[non_exhaustive]`. Start with `Profile::new(id, name)` and add
+rules and settings with the builders. The optional `navigation` field controls
+HUD behavior. `navi_module` enables sharing with Ch4 prompts. Existing JSON
+without either setting round-trips without adding it.
 
 ```rust
 use openlife_quirks::{Matcher, Profile, Rule, policies::navigation::NavigationPolicy};
@@ -22,14 +21,26 @@ matcher.register(Profile::new("demo", "Demo")
     .with_rules(vec![Rule::Exact("demo-channel".into())])).unwrap();
 
 let policy = matcher.matched(Some("20772104"))
-    .and_then(|profile| profile.navigation)
-    .map(NavigationPolicy::new);
+    .map(NavigationPolicy::from_profile);
 ```
 
 Only `honda-20772104` enables navigation retriggering and a 1,500 ms wait
 for a fresh START while the old subscription remains active. For Mazda and
 unmatched channels the driver forwards ordinary route and turn commands
-without retriggering, delaying, or synthesizing a SHOW for a standalone UPDATE.
+without retriggering or synthesizing a SHOW for a standalone UPDATE.
+Ch4 playback on these channels leaves NAVI alone.
+
+On Honda, the route and the prompt each hold NAVI. The driver waits for
+Running to finish writing before releasing the first PCM for INIT. An explicit
+end, format change or 700 ms of silence closes the player. After END finishes
+writing, the prompt keeps its hold for `tts_hangover_ms` (300 ms). A new
+prompt cancels that release. The last holder to leave returns NAVI to Idle.
+
+A new route can reuse a Running transition once, before SHOW and strictly
+within `fresh_rearm_window_ms` (5,000 ms). Reuse consumes the transition
+immediately and keeps the original START sequence and deadline. An older or
+already consumed transition requires Idle followed by Running even during
+speech. Set the window to zero to force this sequence whenever NAVI is running.
 
 ## Tokio driver
 
@@ -45,6 +56,10 @@ let task = tokio::spawn(driver.run());
 - Forward `Delegate::event` to `nav.on_event(&event)` and `Delegate::channel_id`
   to `nav.channel_id(channel)`. Handle send errors in the callback and observe
   the task result outside the MD loop. Never wait for the task in a callback.
+- Forward `Delegate::tts(event)` to `nav.on_tts(event)` and return its result.
+  Without this callback MD plays prompts directly. Keep this driver as the
+  sole writer of NAVI. `NavigationInput::ModuleChanged` reports an observation.
+  It does not acquire a hold or establish a fresh transition.
 - Use `matcher.set_manual(Some("honda-20772104"))` before creating the driver
   to pin a profile. Otherwise the connection starts in direct mode and later
   channel reports update the policy in place. Actions already sent are final.
@@ -56,10 +71,11 @@ let task = tokio::spawn(driver.run());
   while coalescing updates. It processes up to 16 queued inputs per batch
   before advancing the timer or submitting the latest command through the
   permit. Only one command can be awaiting a receipt at a time.
-- The timer starts when the driver processes the successful Running receipt.
-  It uses the same Tokio clock for events and deadlines. The receipt carries
-  a subscription sequence, so delayed consumption does not change which START
-  qualifies. Scheduling latency can extend the wire-to-wire interval.
+- The driver requires confirmed module writes even before the channel is known.
+  A late Honda match can make Ch4 depend on a previous route command. TCP and
+  USB support these writes. The receipt records the subscription sequence at
+  admission and the time of local completion. A START between those events counts.
+  Completion gives no information about playback on the head unit.
 - MD disconnect or dropping all handle clones stops the driver. Commands
   already accepted into the MD queue cannot be recalled.
 
@@ -74,9 +90,10 @@ See [the duplex host](tests/navigation_session.rs) for complete callback wiring.
   via `Event::from_md`. Raw subscription messages, including media, are excluded.
 - Execute at most one returned command at a time. Feed the result back exactly
   once. Continue forwarding incoming events while waiting. For an applied
-  command, use the host's commit time. The MD receipt identifies the subscription
-  at acceptance but carries no timestamp. Delaying feedback without recording
-  that time can delay the timeout.
+  module command, use the timestamp from `NavigationPermit::send_module_confirmed`.
+- With sharing enabled, deliver `Event::TtsStarting` on the first PCM and
+  release INIT when `tts_ready()` is true. Deliver `Event::TtsEndWritten` at
+  the END completion time. Keep processing route and subscription events throughout.
 - After `QueueFull` or `NotReady`, send `Ready` when submission can resume.
   Only `Tick` releases an expired wait. Schedule it at the absolute `next_deadline()` and reschedule after each event.
 - With the Honda profile, a new TBT START after route end replays HIDE.

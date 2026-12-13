@@ -617,3 +617,193 @@ fn switching_source_during_an_older_routes_show_clears_only_an_applied_turn() {
         p.step(10, start(4), [show(90)]);
     }
 }
+
+impl Driver {
+    fn shared() -> Self {
+        let matcher = Matcher::default();
+        let profile = matcher.matched(Some("20772104")).unwrap();
+        Self(NavigationPolicy::from_profile(profile))
+    }
+}
+
+#[test]
+fn first_prompt_waits_for_running_and_replaces_an_unexpired_tail() {
+    let mut p = Driver::shared();
+    p.step(0, TtsStarting, [SetModule(Running)]);
+    assert!(!p.0.tts_ready());
+    p.step(1, QueueFull, []);
+    assert!(!p.0.tts_ready());
+    p.step(20, Ready, [SetModule(Running)]);
+    p.step(30, applied(0, false), []);
+    assert!(p.0.tts_ready());
+    p.step(40, TtsEndWritten, []);
+    p.deadline(Some(340));
+    p.step(339, TtsStarting, []);
+    p.deadline(None);
+    p.step(340, Tick, []);
+    p.step(400, TtsEndWritten, []);
+    p.step(699, Tick, []);
+    p.step(700, Tick, [SetModule(Idle)]);
+    p.step(701, TtsStarting, []);
+    assert!(!p.0.tts_ready());
+    p.step(702, applied(0, false), [SetModule(Running)]);
+    p.step(703, applied(0, false), []);
+    assert!(p.0.tts_ready());
+}
+
+#[test]
+fn fresh_prompt_edge_keeps_the_original_subscription_clock_and_can_only_be_used_once() {
+    let mut p = Driver::shared();
+    p.step(0, start(1), []);
+    p.step(5, TtsStarting, [SetModule(Running)]);
+    p.step(10, applied(1, true), []);
+    p.step(1000, RouteStarted(A), []);
+    p.step(1010, TurnChanged(A, turn(UPDATE, 300)), []);
+    p.deadline(Some(1510));
+    p.step(1509, Tick, []);
+    p.step(1510, Tick, [show(300)]);
+    p.step(1511, applied(1, true), []);
+    p.step(1520, RouteStarted(B), [SetModule(Idle)]);
+    p.step(1530, applied(1, true), [SetModule(Running)]);
+    p.step(1540, applied(1, true), []);
+    assert!(p.0.tts_ready());
+}
+
+#[test]
+fn rearm_age_uses_the_rise_not_the_latest_prompt_and_zero_forces_both_edges() {
+    for (age, window, reusable) in [(4999, 5000, true), (5000, 5000, false), (10, 0, false)] {
+        let mut profile = Matcher::default()
+            .matched(Some("20772104"))
+            .unwrap()
+            .clone();
+        profile.navi_module.as_mut().unwrap().fresh_rearm_window_ms = window;
+        let mut p = Driver(NavigationPolicy::from_profile(&profile));
+        p.step(0, TtsStarting, [SetModule(Running)]);
+        p.step(100, applied(0, false), []);
+        p.step(101, TtsEndWritten, []);
+        p.step(102, TtsStarting, []);
+        let at = 100 + age;
+        if reusable {
+            p.step(at, RouteStarted(A), []);
+            // A second route cannot reuse even before A's first SHOW.
+            p.step(at, RouteStarted(B), [SetModule(Idle)]);
+        } else {
+            p.step(at, RouteStarted(A), [SetModule(Idle)]);
+        }
+        p.step(at, applied(0, false), [SetModule(Running)]);
+    }
+}
+
+#[test]
+fn prompt_rise_can_receive_start_before_receipt_and_stop_cancels_fallback() {
+    let mut p = Driver::shared();
+    p.step(0, start(1), []);
+    p.step(1, TtsStarting, [SetModule(Running)]);
+    p.step(2, RouteStarted(A), []);
+    p.step(3, TurnChanged(A, turn(SHOW, 80)), []);
+    p.step(4, start(2), []);
+    p.step(5, applied(1, true), [show(80)]);
+    p.step(6, applied(2, true), []);
+    p.step(7, RouteStarted(B), [SetModule(Idle)]);
+    p.step(8, applied(2, true), [SetModule(Running)]);
+    p.step(9, applied(2, true), []);
+    p.step(10, TurnChanged(B, turn(UPDATE, 20)), []);
+    p.step(11, Subscription(snapshot(3, false)), []);
+    p.deadline(None);
+    p.step(1600, Tick, []);
+    p.step(1601, start(4), [show(20)]);
+}
+
+#[test]
+fn route_end_hides_the_arrow_but_keeps_the_prompt_even_after_a_source_switch() {
+    let mut p = Driver::shared();
+    p.step(0, RouteStarted(A), [SetModule(Running)]);
+    p.step(1, applied(0, false), []);
+    p.step(2, start(1), []);
+    p.step(3, TurnChanged(A, turn(SHOW, 12)), [show(12)]);
+    p.step(4, applied(1, true), []);
+    p.step(5, TtsStarting, []);
+    p.hide(6, RouteEnded(A));
+    p.step(7, applied(1, true), []);
+    p.step(8, SourceChanged, []);
+    p.step(9, TtsEndWritten, []);
+    p.step(308, Tick, []);
+    p.step(309, Tick, [SetModule(Idle)]);
+}
+
+#[test]
+fn route_owns_module_after_tail_and_unshown_route_edge_is_reusable() {
+    let mut p = Driver::shared();
+    p.step(0, RouteStarted(A), [SetModule(Running)]);
+    p.step(1, applied(0, false), []);
+    p.step(2, TtsStarting, []);
+    p.step(3, TtsEndWritten, []);
+    p.step(303, Tick, []);
+    p.step(304, RouteStarted(B), []);
+    p.step(305, RouteEnded(B), [SetModule(Idle)]);
+    p.step(306, applied(0, false), []);
+    p.step(307, TtsStarting, [SetModule(Running)]);
+    p.step(308, applied(0, false), []);
+    p.step(309, TtsEndWritten, []);
+    p.step(310, Disconnected, []);
+    p.deadline(None);
+    p.step(311, RouteStarted(A), [SetModule(Running)]);
+}
+
+#[test]
+fn applied_show_consumes_a_route_rise_even_if_a_prompt_started_later() {
+    let mut p = Driver::shared();
+    p.step(0, RouteStarted(A), [SetModule(Running)]);
+    p.step(1, applied(0, false), []);
+    p.step(2, start(1), []);
+    p.step(3, TurnChanged(A, turn(SHOW, 12)), [show(12)]);
+    p.step(4, TtsStarting, []);
+    p.step(5, RouteStarted(B), []);
+    p.step(6, applied(1, true), [SetModule(Idle)]);
+    p.step(7, applied(1, true), [SetModule(Running)]);
+}
+
+#[test]
+fn shared_module_configuration_is_optional_and_round_trips() {
+    let matcher = Matcher::default();
+    let honda = matcher.matched(Some("20772104")).unwrap();
+    let json = serde_json::to_value(honda).unwrap();
+    assert_eq!(json["navi_module"]["tts_hangover_ms"], 300);
+    assert_eq!(json["navi_module"]["fresh_rearm_window_ms"], 5000);
+    assert_eq!(
+        serde_json::from_value::<openlife_quirks::Profile>(json).unwrap(),
+        *honda
+    );
+    let mazda = matcher.matched(Some("20622111")).unwrap();
+    assert!(mazda.navi_module.is_none());
+    let mut p = Driver(NavigationPolicy::from_profile(mazda));
+    p.step(0, TtsStarting, []);
+    assert!(p.0.tts_ready());
+    p.step(1, TtsEndWritten, []);
+    p.deadline(None);
+}
+
+#[test]
+fn hide_in_flight_does_not_give_two_new_routes_the_same_edge() {
+    let mut p = Driver::shared();
+    p.step(0, start(1), []);
+    p.step(1, RouteStarted(A), [SetModule(Running)]);
+    p.step(2, applied(1, true), []);
+    p.step(3, TurnChanged(A, turn(UPDATE, 200)), []);
+    p.hide(4, TurnHidden(A));
+    p.step(5, RouteStarted(B), []);
+    p.step(6, RouteStarted(RouteId(3)), []);
+    p.step(7, applied(1, true), [SetModule(Idle)]);
+    p.step(8, applied(1, true), [SetModule(Running)]);
+}
+
+#[test]
+fn source_change_alone_does_not_consume_an_unused_prompt_rise() {
+    let mut p = Driver::shared();
+    p.step(0, TtsStarting, [SetModule(Running)]);
+    p.step(1, applied(0, false), []);
+    p.step(2, SourceChanged, []);
+    p.step(3, RouteStarted(B), []);
+    p.step(4, start(1), []);
+    p.step(5, TurnChanged(B, turn(UPDATE, 200)), [show(200)]);
+}

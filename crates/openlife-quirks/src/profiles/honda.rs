@@ -1,4 +1,4 @@
-use crate::{NavigationConfig, Profile, Rule, VideoRecoveryConfig};
+use crate::{NaviModuleConfig, NavigationConfig, Profile, Rule, VideoRecoveryConfig};
 use openlife_md::{Override, PolicyPatch};
 
 // Channel and regression references are in SOURCES.md.
@@ -18,6 +18,11 @@ pub(super) fn profile() -> Profile {
         .with_navigation(NavigationConfig {
             retrigger_on_new_route: true,
             stale_subscription_timeout_ms: 1_500,
+        })
+        // HeadSwap c531d545 AaBridge.rearmNavi (h137), plus the P2L tail.
+        .with_navi_module(NaviModuleConfig {
+            tts_hangover_ms: 300,
+            fresh_rearm_window_ms: 5_000,
         })
         // HeadSwap c531d545 ADR 0005 (refresh) and Carlife_on_box d9397d90
         // VideoQueueTest (retry). See SOURCES.md for the different mechanisms.

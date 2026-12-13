@@ -1,6 +1,7 @@
 //! One HUD controller per connection. The host owns the clock, submission
 //! and subscription event stream. No command is assumed to have succeeded.
-use crate::NavigationConfig;
+use super::navi_module::NaviModule;
+use crate::{NavigationConfig, Profile};
 pub use openlife_md::NavigationCommand as Action;
 use openlife_md::{
     link, NavigationResult,
@@ -23,6 +24,10 @@ pub enum Event {
     TurnChanged(RouteId, NextTurn),
     TurnHidden(RouteId),
     RouteEnded(RouteId),
+    /// First PCM is ready. Hold INIT until tts_ready() returns true.
+    TtsStarting,
+    /// The complete Ch4 END was written at the supplied event time.
+    TtsEndWritten,
     /// A module transition made outside this controller.
     ModuleChanged(NavigationStatus),
     Subscription(NavigationSubscription),
@@ -96,8 +101,7 @@ impl Hud {
 pub struct NavigationPolicy {
     config: Option<NavigationConfig>,
     route: Option<RouteId>,
-    announced: Option<RouteId>,
-    module: NavigationStatus,
+    module: NaviModule,
     subscription: NavigationSubscription,
     deadline: Option<Duration>,
     hud: Hud,
@@ -107,16 +111,28 @@ pub struct NavigationPolicy {
 }
 
 impl NavigationPolicy {
+    /// HUD only. Use [Self::from_profile] to include Ch4 ownership.
     pub fn new(config: NavigationConfig) -> Self {
-        Self::for_profile(Some(config))
+        Self::build(Some(config), NaviModule::new(None))
     }
 
-    pub(crate) fn for_profile(config: Option<NavigationConfig>) -> Self {
+    /// Load both the HUD settings and the optional shared module policy.
+    pub fn from_profile(profile: &Profile) -> Self {
+        Self::build(profile.navigation, NaviModule::new(profile.navi_module))
+    }
+
+    pub(crate) fn for_profile(profile: Option<&Profile>) -> Self {
+        match profile {
+            Some(profile) => Self::from_profile(profile),
+            None => Self::build(None, NaviModule::new(None)),
+        }
+    }
+
+    fn build(config: Option<NavigationConfig>, module: NaviModule) -> Self {
         Self {
             config,
             route: None,
-            announced: None,
-            module: Idle,
+            module,
             subscription: NavigationSubscription::default(),
             deadline: None,
             hud: Hud::default(),
@@ -128,7 +144,9 @@ impl NavigationPolicy {
 
     /// A late channel match changes future decisions without replaying the
     /// handshake or losing the connection's current subscription.
-    pub(crate) fn configure(&mut self, config: Option<NavigationConfig>) {
+    pub(crate) fn configure(&mut self, profile: Option<&Profile>) {
+        self.module.config = profile.and_then(|p| p.navi_module);
+        let config = profile.and_then(|p| p.navigation);
         if self.config != config {
             if self.config.is_none()
                 && self.route.is_some()
@@ -154,6 +172,24 @@ impl NavigationPolicy {
     /// Absolute deadline on the host's monotonic timeline. Deliver Tick then.
     pub fn next_deadline(&self) -> Option<Duration> {
         self.deadline
+            .into_iter()
+            .chain(self.module.next_deadline())
+            .min()
+    }
+
+    /// A module change in flight can still turn Running into Idle.
+    pub fn tts_ready(&self) -> bool {
+        !self.module.held_by_tts()
+            || (self.module.running()
+                && !matches!(self.pending, Some(Pending::Module(..)))
+                && self.module_intent().is_none())
+    }
+
+    fn module_intent(&self) -> Option<NavigationStatus> {
+        self.module.intent(
+            self.route,
+            self.config.is_some_and(|c| c.retrigger_on_new_route),
+        )
     }
 
     /// Returns at most one action. Return exactly one Result or QueueFull for
@@ -173,7 +209,10 @@ impl NavigationPolicy {
         match event {
             Event::RouteStarted(id) if self.route != Some(id) => {
                 self.route = Some(id);
-                self.deadline = None;
+                // Reuse also preserves the original START sequence and timeout.
+                if self.module.config.is_none() {
+                    self.deadline = None;
+                }
                 // A replacement phone can start its route before the old
                 // module's Idle receipt. Its first SHOW must follow the clear.
                 self.hud = Hud {
@@ -217,11 +256,14 @@ impl NavigationPolicy {
                     self.hud.hide_pending = Some(Clear::Source);
                 }
             }
-            Event::Disconnected => *self = Self::for_profile(self.config),
+            Event::Disconnected => {
+                *self = Self::build(self.config, NaviModule::new(self.module.config))
+            }
+            Event::TtsStarting => self.module.start_prompt(),
+            Event::TtsEndWritten => self.module.end_prompt(now),
             Event::ModuleChanged(status) => {
-                self.module = status;
+                self.module.observe(status);
                 if status == Idle {
-                    self.announced = None;
                     self.deadline = None;
                     self.hud.needs_show |= self.config.is_some();
                 }
@@ -231,6 +273,7 @@ impl NavigationPolicy {
             Event::QueueFull => self.retry(),
             Event::Ready => self.ready = true,
             Event::Tick => {
+                self.module.tick(now);
                 if self.deadline.is_some_and(|at| now >= at) {
                     self.deadline = None;
                     self.hud.needs_show = true;
@@ -242,6 +285,18 @@ impl NavigationPolicy {
             | Event::TurnHidden(_)
             | Event::RouteEnded(_) => return,
         }
+        // HIDE and UPDATE cannot consume a rise. Decide at route arrival,
+        // even when one of those writes is still outstanding.
+        if !matches!(
+            self.pending,
+            Some(Pending::Module(..) | Pending::Turn { show: true, .. })
+        ) {
+            if let Some(route) = self.route {
+                if self.config.is_some_and(|c| c.retrigger_on_new_route) {
+                    self.module.try_reuse(now, route);
+                }
+            }
+        }
         if !self.subscription.active && self.config.is_none() && self.pending.is_none() {
             // Direct mode retains the snapshot for a late profile match only.
             self.hud.dirty = false;
@@ -252,7 +307,11 @@ impl NavigationPolicy {
 
     fn end_route(&mut self) {
         self.route = None;
-        self.deadline = None;
+        // With sharing enabled the timeout belongs to the rise. An Idle
+        // intent can still be displaced before the writer submits it.
+        if self.module.config.is_none() {
+            self.deadline = None;
+        }
         self.hud.hide();
     }
 
@@ -313,6 +372,9 @@ impl NavigationPolicy {
                 show,
                 clear_on_commit,
             } => {
+                if show {
+                    self.module.consume();
+                }
                 self.hud.visible = true;
                 self.hud.latest_displayed = self.route == Some(route) && !self.hud.dirty;
                 if clear_on_commit {
@@ -340,11 +402,11 @@ impl NavigationPolicy {
                 }
             }
             Pending::Module(status, route) => {
-                self.module = status;
-                self.announced = if status == Running { route } else { None };
+                self.module.applied(now, status, route);
+                self.deadline = None;
                 let Some(config) = self.config else { return };
                 if status == Running
-                    && self.route == route
+                    && (self.route == route || self.module.config.is_some())
                     && commit.subscription.active
                     && self.subscription.sequence == commit.subscription.sequence
                 {
@@ -364,14 +426,7 @@ impl NavigationPolicy {
         if !self.ready || self.pending.is_some() {
             return None;
         }
-        if self.route != self.announced {
-            let status = if self.route.is_none()
-                || (self.module == Running && self.config.is_some_and(|c| c.retrigger_on_new_route))
-            {
-                Idle
-            } else {
-                Running
-            };
+        if let Some(status) = self.module_intent() {
             return Some(Pending::Module(status, self.route));
         }
         if !self.subscription.active {

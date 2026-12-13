@@ -15,10 +15,19 @@ pub enum Rule {
 /// Static settings only. Each connection owns its own navigation state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NavigationConfig {
-    /// If the module is already running, announce Idle before a new route.
+    /// Rearm a running module for a new route unless an unused rise is reusable.
     pub retrigger_on_new_route: bool,
     /// Maximum wait for a fresh START while an old subscription remains active.
     pub stale_subscription_timeout_ms: u64,
+}
+
+/// Sharing a single NAVI module between HUD routes and Ch4 prompts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NaviModuleConfig {
+    /// Time to retain the prompt's claim after TTS_END has been written.
+    pub tts_hangover_ms: u64,
+    /// Reuse an unconsumed rise strictly younger than this. Zero disables reuse.
+    pub fresh_rearm_window_ms: u64,
 }
 
 /// Timing for optional, source-driven keyframe recovery. Both intervals must
@@ -54,6 +63,9 @@ pub struct Profile {
     /// None leaves navigation entirely under host control.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub navigation: Option<NavigationConfig>,
+    /// None keeps Ch4 independent of the navigation module.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub navi_module: Option<NaviModuleConfig>,
     /// The host must explicitly install a scheduler to use these timings.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub video_recovery: Option<VideoRecoveryConfig>,
@@ -68,6 +80,7 @@ impl Profile {
             rules: Vec::new(),
             policy: PolicyPatch::new(),
             navigation: None,
+            navi_module: None,
             video_recovery: None,
         }
     }
@@ -84,6 +97,11 @@ impl Profile {
 
     pub fn with_video_recovery(mut self, config: VideoRecoveryConfig) -> Self {
         self.video_recovery = Some(config);
+        self
+    }
+
+    pub fn with_navi_module(mut self, config: NaviModuleConfig) -> Self {
+        self.navi_module = Some(config);
         self
     }
 

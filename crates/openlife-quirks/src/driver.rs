@@ -3,7 +3,10 @@ use crate::{
     policies::navigation::{Event, NavigationPolicy, RouteId},
     Matcher,
 };
-use openlife_md::{link, NavigationControl, NavigationReceipt, NavigationStatus, NextTurn};
+use openlife_md::{
+    link, NavigationCommand, NavigationControl, NavigationModuleReceipt, NavigationReceipt,
+    NavigationStatus, NextTurn, TtsEvent, TtsMode,
+};
 use std::io;
 use tokio::{
     sync::mpsc,
@@ -18,6 +21,7 @@ pub enum NavigationInput {
     TurnHidden(RouteId),
     RouteEnded(RouteId),
     SourceChanged,
+    /// Observe an existing HU state. Never send module commands alongside the driver.
     ModuleChanged(NavigationStatus),
 }
 
@@ -38,6 +42,7 @@ impl From<NavigationInput> for Event {
 enum Message {
     Event(Event),
     Channel(Option<String>),
+    Tts(TtsEvent),
 }
 
 /// Nonblocking input for one driver. Drop every clone to stop the driver.
@@ -56,6 +61,12 @@ impl NavigationHandle {
             self.post(Message::Event(event))?;
         }
         Ok(())
+    }
+
+    /// Forward [link::Delegate::tts] here. Use the same mailbox as channel
+    /// selection and route events so the first prompt sees the right profile.
+    pub fn on_tts(&self, event: TtsEvent) -> io::Result<()> {
+        self.post(Message::Tts(event))
     }
 
     /// Forward [link::Delegate::channel_id] here when statistics arrive.
@@ -88,7 +99,10 @@ impl NavigationHandle {
 ///
 /// Enable navigation in [link::Delegate::subscriptions]. Forward events via
 /// [NavigationHandle::on_event] and statistics via [NavigationHandle::channel_id].
-/// Supervise the task outside those synchronous callbacks.
+/// Forward Ch4 events via [NavigationHandle::on_tts] to enable shared
+/// ownership. Supervise the task outside those synchronous callbacks.
+/// All module transitions require transport support for confirmed writes,
+/// including transitions before the channel is known.
 pub struct NavigationDriver {
     control: NavigationControl,
     matcher: Matcher,
@@ -117,8 +131,10 @@ impl NavigationDriver {
             matcher,
             mut inbox,
         } = self;
-        let config = matcher.matched(None).and_then(|p| p.navigation);
-        let mut policy = NavigationPolicy::for_profile(config);
+        let mut profile = matcher.matched(None);
+        let mut policy = NavigationPolicy::for_profile(profile);
+        let mut prompt = None;
+        let mut module_receipt: Option<NavigationModuleReceipt> = None;
         let origin = Instant::now();
         let mut reservation = None;
         let mut receipt: Option<NavigationReceipt> = None;
@@ -145,6 +161,11 @@ impl NavigationDriver {
             tokio::select! {
                 biased;
                 _ = control.closed() => break,
+                result = async { module_receipt.as_mut().unwrap().await }, if module_receipt.is_some() => {
+                    module_receipt = None;
+                    let Ok((at, result)) = result else { break };
+                    policy.update(at.duration_since(origin), Event::Result(result));
+                }
                 result = async { receipt.as_mut().unwrap().await }, if receipt.is_some() => {
                     receipt = None;
                     match result {
@@ -180,11 +201,24 @@ impl NavigationDriver {
                 match message {
                     Message::Event(event) => policy.update(origin.elapsed(), event),
                     Message::Channel(channel) => {
-                        policy.configure(
-                            matcher
-                                .matched(channel.as_deref())
-                                .and_then(|p| p.navigation),
+                        profile = matcher.matched(channel.as_deref());
+                        policy.configure(profile);
+                    }
+                    Message::Tts(TtsEvent::Starting(reply)) => {
+                        let mode = if profile.is_some_and(|p| p.navi_module.is_some()) {
+                            policy.update(origin.elapsed(), Event::TtsStarting);
+                            TtsMode::Confirmed
+                        } else {
+                            TtsMode::Direct
+                        };
+                        assert!(
+                            prompt.replace((reply, mode)).is_none(),
+                            "one Ch4 player per connection"
                         );
+                    }
+                    Message::Tts(TtsEvent::InitWritten(_)) => {} // Already held before INIT.
+                    Message::Tts(TtsEvent::EndWritten(at)) => {
+                        policy.update(at.duration_since(origin), Event::TtsEndWritten);
                     }
                 }
             }
@@ -192,10 +226,26 @@ impl NavigationDriver {
             if policy.next_deadline().is_some_and(|at| now >= at) {
                 policy.update(now, Event::Tick);
             }
+            if policy.tts_ready() {
+                if let Some((reply, mode)) = prompt.take() {
+                    if reply.send(mode).is_err() {
+                        // The MD session owns the sole start receiver.
+                        break;
+                    }
+                }
+            }
             if let Some(slot) = permit {
                 if let Some(action) = policy.dispatch() {
-                    receipt = match slot.send(action) {
-                        Ok(rx) => Some(rx),
+                    let sent = match action {
+                        // A later channel match may make Ch4 depend on a
+                        // transition submitted before statistics arrived.
+                        NavigationCommand::SetModule(status) => slot
+                            .send_module_confirmed(status)
+                            .map(|rx| module_receipt = Some(rx)),
+                        other => slot.send(other).map(|rx| receipt = Some(rx)),
+                    };
+                    match sent {
+                        Ok(()) => (),
                         Err(error) if error.kind() == io::ErrorKind::BrokenPipe => break,
                         Err(error) => return Err(error),
                     };

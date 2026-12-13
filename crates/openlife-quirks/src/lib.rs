@@ -11,4 +11,6 @@ mod profiles;
 
 pub use driver::{NavigationDriver, NavigationHandle, NavigationInput};
 pub use matcher::{MatchError, Matcher};
-pub use profile::{NavigationConfig, Profile, ProfileId, Rule, VideoRecoveryConfig};
+pub use profile::{
+    NaviModuleConfig, NavigationConfig, Profile, ProfileId, Rule, VideoRecoveryConfig,
+};

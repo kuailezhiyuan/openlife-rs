@@ -4,12 +4,13 @@ use openlife_md::{
     frame,
     link::{Delegate, Event, Input, Location, Subscriptions, Voice},
     machine::{Machine, ScreenOverride},
+    media::Navi,
     outlet::Sink,
     proto::{self, NAVI_IDLE, NAVI_RUNNING},
     service::*,
     session,
-    transport::{Multiplexed, Sender, Transport},
-    Command, NavigationControl, NextTurn, NowPlaying, Ports, Track, TurnDetail,
+    transport::{Multiplexed, Sender, Transport, WriteCompletion},
+    Command, NavigationControl, NextTurn, NowPlaying, Ports, Track, TtsEvent, TurnDetail,
 };
 use openlife_quirks::{
     policies::navigation::RouteId,
@@ -39,7 +40,7 @@ const UPDATE: i32 = 2;
 
 // Record transport acceptance, not the time at which the peer happens to read.
 type Writes = Arc<Mutex<Vec<(u32, Instant)>>>;
-struct Timed<T>(T, Writes);
+struct Timed<T>(T, Writes, Option<u32>);
 
 impl<T: Transport> Transport for Timed<T> {
     type Rx = T::Rx;
@@ -47,11 +48,35 @@ impl<T: Transport> Transport for Timed<T> {
 
     fn split(self) -> (Self::Rx, Self::Tx) {
         let (rx, tx) = self.0.split();
-        (rx, Timed(tx, self.1))
+        (rx, Timed(tx, self.1, self.2))
     }
 }
 
 impl<T: Sender> Sender for Timed<T> {
+    async fn start_confirmed(&mut self, chunk: frame::Chunk) -> io::Result<WriteCompletion> {
+        let service = frame::decode(chunk.channel, &chunk.body)
+            .unwrap()
+            .service_type;
+        self.send_confirmed(chunk).await?;
+        let delay = self.2 == Some(service);
+        let at = Instant::now() + Duration::from_millis(800);
+        Ok(Box::pin(async move {
+            if delay {
+                tokio::time::sleep_until(at).await;
+            }
+            Ok(())
+        }))
+    }
+
+    async fn send_confirmed(&mut self, chunk: frame::Chunk) -> io::Result<()> {
+        let service = frame::decode(chunk.channel, &chunk.body)
+            .unwrap()
+            .service_type;
+        self.0.send_confirmed(chunk).await?;
+        self.1.lock().unwrap().push((service, Instant::now()));
+        Ok(())
+    }
+
     async fn send(&mut self, chunk: frame::Chunk) -> io::Result<()> {
         let service = frame::decode(chunk.channel, &chunk.body)
             .unwrap()
@@ -74,6 +99,7 @@ struct Connection {
 struct Host {
     matcher: Matcher,
     writes: Writes,
+    delayed: Option<u32>,
     active: Mutex<Option<Connection>>,
 }
 
@@ -98,6 +124,10 @@ impl Delegate for Host {
 
     fn event(&self, event: Event) {
         self.nav().on_event(&event).unwrap();
+    }
+
+    fn tts(&self, event: TtsEvent) -> io::Result<()> {
+        self.nav().on_tts(event)
     }
 
     fn channel_id(&self, channel: Option<&str>) {
@@ -155,10 +185,10 @@ impl Host {
             })
             .await;
         };
-        timeout(Duration::from_secs(5), async {
+        timeout(Duration::from_secs(10), async {
             // Install the connection through the delegate before polling the peer.
             let (result, ()) = tokio::join!(biased;
-                session::run_transport(Timed(Multiplexed(device), self.writes.clone()), &settings, None, &ports), peer
+                session::run_transport(Timed(Multiplexed(device), self.writes.clone(), self.delayed), &settings, None, &ports), peer
             );
             result.unwrap();
             // The host still owns a handle. Even pre-handshake EOF must stop the driver.
@@ -205,7 +235,7 @@ impl Car {
         let now = Instant::now();
         let chunk = frame::read_chunk(&mut self.pipe).await.unwrap().unwrap();
         assert_eq!(Instant::now(), now, "late frame {id:#x}");
-        assert_eq!(chunk.channel, frame::CMD);
+        assert_eq!(chunk.channel, id >> 16);
         let msg = frame::decode(chunk.channel, &chunk.body).unwrap();
         assert_eq!(msg.service_type, id);
         msg.body
@@ -464,7 +494,7 @@ async fn full_queue(case: Pressure) {
     let (device, pipe) = tokio::io::duplex(65536);
     let md = session::run_transport(Multiplexed(device), &settings, None, &ports);
     tokio::pin!(md);
-    timeout(Duration::from_secs(5), async {
+    timeout(Duration::from_secs(10), async {
         let mut car = tokio::select! {
             biased;
             result = &mut md => panic!("session ended before handshake: {result:?}"),
@@ -700,6 +730,239 @@ async fn late_match_restores_a_new_maneuver_on_the_same_route() {
             car.query().await;
             car.statistics(HONDA).await;
             car.maneuver(SHOW, 90).await;
+        })
+        .await;
+}
+
+impl Car {
+    fn pcm(&self) {
+        self.sink.navi(Navi::Pcm {
+            timestamp_ms: 20,
+            data: vec![1, 2],
+        });
+    }
+
+    async fn speech(&mut self) {
+        assert_eq!(
+            self.expect(NAVI_TTS_INIT).await,
+            proto::media_init(16_000, 1)
+        );
+        assert_eq!(self.expect(NAVI_TTS_DATA).await, [1, 2]);
+    }
+
+    async fn end_prompt(&mut self) {
+        self.sink.navi(Navi::Ended);
+        self.expect(NAVI_TTS_END).await;
+        self.query().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn honda_waits_for_module_completion_before_init_but_keeps_processing_start() {
+    Arc::new(Host {
+        delayed: Some(MODULE_STATUS),
+        ..Host::default()
+    })
+    .connect(|mut car| async move {
+        car.handshake(HONDA).await;
+        car.sink.navi(Navi::Format {
+            rate: 16_000,
+            channels: 1,
+        });
+        car.query().await;
+        car.pcm();
+        car.module(NAVI_RUNNING).await;
+        car.send(HU_DATA_SUBSCRIBE_START, TBT).await;
+        car.query().await;
+        advance(Duration::from_millis(799)).await;
+        car.query().await;
+        advance(Duration::from_millis(1)).await;
+        car.speech().await;
+        car.input(RouteStarted(A));
+        car.input(TurnChanged(A, turn(UPDATE, 450)));
+        car.maneuver(SHOW, 450).await;
+        car.end_prompt().await;
+        advance(Duration::from_millis(300)).await;
+        car.query().await;
+        car.input(RouteEnded(A));
+        car.module(NAVI_IDLE).await;
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn honda_prompt_timeout_and_tail_are_separate_and_end_must_finish_first() {
+    Arc::new(Host {
+        delayed: Some(NAVI_TTS_END),
+        ..Host::default()
+    })
+    .connect(|mut car| async move {
+        car.handshake(HONDA).await;
+        car.pcm();
+        car.module(NAVI_RUNNING).await;
+        car.speech().await;
+        advance(Duration::from_millis(699)).await;
+        car.query().await;
+        advance(Duration::from_millis(1)).await;
+        car.expect(NAVI_TTS_END).await;
+        advance(Duration::from_millis(799)).await;
+        car.query().await;
+        advance(Duration::from_millis(1)).await;
+        car.query().await;
+        advance(Duration::from_millis(299)).await;
+        car.query().await;
+        advance(Duration::from_millis(1)).await;
+        car.module(NAVI_IDLE).await;
+        car.sink.navi(Navi::Ended);
+        car.query().await;
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn opening_prompt_tail_does_not_delay_hud_and_route_end_does_not_cut_speech() {
+    Arc::<Host>::default()
+        .connect(|mut car| async move {
+            car.handshake(HONDA).await;
+            car.pcm();
+            car.module(NAVI_RUNNING).await;
+            car.speech().await;
+            car.send(HU_DATA_SUBSCRIBE_START, TBT).await;
+            car.end_prompt().await;
+            advance(Duration::from_millis(250)).await;
+            car.input(RouteStarted(A));
+            car.input(TurnChanged(A, turn(UPDATE, 500)));
+            car.maneuver(SHOW, 500).await;
+            car.pcm();
+            car.speech().await;
+            car.input(RouteEnded(A));
+            car.hide().await;
+            advance(Duration::from_millis(100)).await;
+            car.query().await;
+            car.end_prompt().await;
+            advance(Duration::from_millis(300)).await;
+            car.module(NAVI_IDLE).await;
+        })
+        .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn long_prompt_cannot_starve_a_new_route_or_a_replacement_after_show() {
+    Arc::<Host>::default()
+        .connect(|mut car| async move {
+            car.handshake(HONDA).await;
+            car.pcm();
+            car.module(NAVI_RUNNING).await;
+            car.speech().await;
+            for _ in 0..10 {
+                advance(Duration::from_millis(500)).await;
+                car.pcm();
+                car.expect(NAVI_TTS_DATA).await;
+            }
+            for route in [A, B] {
+                car.input(RouteStarted(route));
+                car.input(TurnChanged(route, turn(UPDATE, 200)));
+                car.module(NAVI_IDLE).await;
+                car.module(NAVI_RUNNING).await;
+                car.send(HU_DATA_SUBSCRIBE_START, TBT).await;
+                car.maneuver(SHOW, 200).await;
+                car.pcm();
+                car.expect(NAVI_TTS_DATA).await;
+            }
+            car.end_prompt().await;
+            advance(Duration::from_millis(300)).await;
+            car.query().await;
+            car.input(RouteEnded(B));
+            car.module(NAVI_IDLE).await;
+            car.hide().await;
+        })
+        .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn format_change_closes_one_player_and_the_next_cancels_its_tail() {
+    Arc::<Host>::default()
+        .connect(|mut car| async move {
+            car.handshake(HONDA).await;
+            car.pcm();
+            car.module(NAVI_RUNNING).await;
+            car.speech().await;
+            car.sink.navi(Navi::Format {
+                rate: 24_000,
+                channels: 1,
+            });
+            car.expect(NAVI_TTS_END).await;
+            car.pcm();
+            assert_eq!(
+                car.expect(NAVI_TTS_INIT).await,
+                proto::media_init(24_000, 1)
+            );
+            car.expect(NAVI_TTS_DATA).await;
+            advance(Duration::from_millis(300)).await;
+            car.query().await;
+            car.end_prompt().await;
+            advance(Duration::from_millis(300)).await;
+            car.module(NAVI_IDLE).await;
+        })
+        .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn mazda_and_unknown_profiles_keep_ch4_independent() {
+    for channel in [MAZDA, "unknown"] {
+        let host = Arc::<Host>::default();
+        host.connect(|mut car| async move {
+            car.handshake(channel).await;
+            car.pcm();
+            car.speech().await;
+            car.end_prompt().await;
+            advance(Duration::from_millis(1000)).await;
+            car.query().await;
+        })
+        .await;
+        assert_eq!(
+            host.writes.lock().unwrap().len(),
+            1,
+            "initial snapshot only"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn late_honda_match_waits_for_the_existing_route_write_before_speech() {
+    Arc::new(Host {
+        delayed: Some(MODULE_STATUS),
+        ..Host::default()
+    })
+    .connect(|mut car| async move {
+        car.introduce().await;
+        car.input(RouteStarted(A));
+        car.module(NAVI_RUNNING).await;
+        car.statistics(HONDA).await;
+        car.pcm();
+        car.query().await;
+        advance(Duration::from_millis(799)).await;
+        car.query().await;
+        advance(Duration::from_millis(1)).await;
+        car.speech().await;
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn ending_and_replacing_a_route_in_one_batch_preserves_the_rise_deadline() {
+    Arc::<Host>::default()
+        .connect(|mut car| async move {
+            car.waiting().await;
+            advance(Duration::from_millis(1000)).await;
+            car.input(RouteEnded(A));
+            car.input(RouteStarted(B));
+            car.input(TurnChanged(B, turn(UPDATE, 123)));
+            car.query().await;
+            advance(Duration::from_millis(499)).await;
+            car.query().await;
+            advance(Duration::from_millis(1)).await;
+            car.maneuver(SHOW, 123).await;
         })
         .await;
 }
