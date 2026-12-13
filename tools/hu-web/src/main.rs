@@ -201,7 +201,12 @@ fn pcm(formats: &mut [(u32, u8); 3], msg: openlife_proto::Message) -> Result<Opt
             *format = (rate as u32, channels as u8);
             return Ok(None);
         }
-        MEDIA_STOP | NAVI_TTS_END | VR_STOP => *format = (0, 0),
+        NAVI_TTS_END => {
+            // The last prompt samples may still be scheduled in Web Audio.
+            *format = (0, 0);
+            return Ok(None);
+        }
+        MEDIA_STOP | VR_STOP => *format = (0, 0),
         MEDIA_PAUSE => return Ok(Some(vec![lane, 0, 0, 0, 0, 0])),
         MEDIA_DATA | NAVI_TTS_DATA | VR_DATA => {
             ensure!(format.0 != 0, "PCM without format on {lane}")

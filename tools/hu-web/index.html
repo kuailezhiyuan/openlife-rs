@@ -119,7 +119,13 @@ function release(id) {
   if (canvas.hasPointerCapture(id)) canvas.releasePointerCapture(id);
 }
 function cancel() {
-  for (const id of fingers.keys()) release(id);
+  if (fingers.size && (mode === 'action' || mode === 'action3')) {
+    send(3);
+    for (const id of fingers.keys()) {
+      fingers.delete(id);
+      if (canvas.hasPointerCapture(id)) canvas.releasePointerCapture(id);
+    }
+  } else for (const id of fingers.keys()) release(id);
   clearTimeout(press?.timer); clearTimeout(tap?.timer);
   press = tap = null;
 }
@@ -170,7 +176,7 @@ canvas.onpointermove = canvas.onpointerup = e => {
 
 function disconnect(message = '已断开连接') {
   cancel();
-  playing = false;
+  playing = false; version.disabled = false;
   socket?.close(); socket = null;
   if (decoder && decoder.state !== 'closed') decoder.close();
   codec = sps = pps = gain = null;
@@ -195,6 +201,7 @@ function connect() {
     ws = socket = new WebSocket(`ws://${location.host}/ws?version=${version.value}`);
     ws.binaryType = 'arraybuffer';
     $('connect').textContent = '断开';
+    version.disabled = true;
     $('state').textContent = '连接中…';
     audio = new AudioContext();
     audio.resume().catch(fail);
@@ -215,6 +222,7 @@ function connect() {
         if (typeof data === 'string') {
           const msg = JSON.parse(data);
           if (msg.error) throw Error(msg.error);
+          version.disabled = false;
           const [w,h,fps] = msg.ready;
           canvas.width = w; canvas.height = h;
           canvas.style.setProperty('--ratio', w/h);

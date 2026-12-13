@@ -52,6 +52,8 @@ fn independent_audio_lanes_and_stop() {
         send(NAVI_TTS_DATA, vec![1, 2]).unwrap().unwrap(),
         [4, 0, 0, 62, 128, 1, 1, 2]
     );
+    assert!(send(NAVI_TTS_END, vec![]).unwrap().is_none());
+    assert!(send(NAVI_TTS_DATA, vec![1, 2]).is_err());
     assert_eq!(
         send(MEDIA_STOP, vec![]).unwrap().unwrap(),
         [3, 0, 0, 0, 0, 0]
