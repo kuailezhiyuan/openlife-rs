@@ -135,21 +135,47 @@ impl Panel {
     }
 }
 
+#[test]
+fn a_running_stream_has_28_pcm_slots_and_returns_an_empty_queue_on_reconnect() {
+    let outlet = Outlet::new();
+    let sink = outlet.sink();
+    let mut rx = outlet.take_media().unwrap();
+    for timestamp_ms in 0..32 {
+        sink.media(Media::Pcm {
+            timestamp_ms,
+            data: vec![0; 4096],
+        });
+    }
+    sink.media(Media::Ended);
+    sink.media(Media::Format {
+        rate: 48_000,
+        channels: 2,
+    });
+    for n in 0..28 {
+        assert!(matches!(rx.try_recv(), Ok(Media::Pcm { timestamp_ms, .. }) if timestamp_ms == n));
+    }
+    assert!(matches!(rx.try_recv(), Ok(Media::Ended)));
+    assert!(matches!(rx.try_recv(), Ok(Media::Format { .. })));
+    sink.media(Media::Ended);
+    outlet.return_media(rx);
+    assert!(outlet.take_media().unwrap().is_empty());
+}
+
 #[tokio::test(start_paused = true)]
 async fn media_backlog_preserves_stop_and_the_next_format_in_order() {
     let host = Watched::default();
     let ports = media_ports(&host);
-    for (packets, next_rate) in [(7, 48_000), (32, 44_100)] {
+    for (packets, accepted, next_rate) in [(18, 18, 48_000), (32, 27, 44_100)] {
         connect(&ports, |mut panel| async move {
             panel.car.introduce(OTHER).await;
-            // Format plus seven packets (14,336 i16 samples) fills the normal backlog.
+            // The initial Format shares the 28 normal slots with the PCM burst.
             panel.sink.media(Media::Format {
                 rate: 48_000,
                 channels: 2,
             });
             for n in 0..packets {
                 panel.sink.media(Media::Pcm {
-                    timestamp_ms: n,
+                    timestamp_ms: n * 1024 / 48,
                     data: vec![n as u8; 4096],
                 });
             }
@@ -160,8 +186,10 @@ async fn media_backlog_preserves_stop_and_the_next_format_in_order() {
             });
 
             panel.expect_music_start(48_000).await;
-            for n in 0..7 {
-                assert_eq!(panel.car.expect(MEDIA_DATA).await.body, vec![n; 4096]);
+            for n in 0..accepted {
+                let pcm = panel.car.expect(MEDIA_DATA).await;
+                assert_eq!(pcm.timestamp_ms, Some(n * 1024 / 48));
+                assert_eq!(pcm.body, vec![n as u8; 4096]);
             }
             panel.car.expect(MEDIA_STOP).await;
             panel.expect_music_start(next_rate).await;
@@ -173,6 +201,197 @@ async fn media_backlog_preserves_stop_and_the_next_format_in_order() {
         })
         .await;
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn control_and_speech_precede_alternating_music_and_video_on_each_connection() {
+    let host = Watched::default();
+    let ports = media_ports(&host);
+    for extra_input in [0, 2] {
+        connect(&ports, async |mut panel| {
+            let car = &mut panel.car;
+            car.handshake(asked()).await;
+            car.start_the_encoder().await;
+            car.expect(VIDEO_HEARTBEAT).await;
+
+            // Queue all lanes without yielding to the writer.
+            // Two extra HU messages bring the handshake's six inputs to eight.
+            for _ in 0..extra_input {
+                car.send(HU_DATA_SUBSCRIBE_START, &module_list(&[MEDIA]))
+                    .await;
+            }
+            for n in 0..5 {
+                panel.sink.media(Media::Pcm {
+                    timestamp_ms: n,
+                    data: vec![n as u8, 0],
+                });
+                if n < 3 {
+                    panel.sink.video(vec![n as u8], n == 0);
+                }
+            }
+            panel.sink.navi(Navi::Pcm {
+                timestamp_ms: 0,
+                data: vec![9, 0],
+            });
+            panel.sink.navi(Navi::Ended);
+            host.handle()
+                .try_send(HostCommand::Navigation(HostNavigation::RouteStarted(
+                    RouteId(1),
+                )))
+                .unwrap();
+            car.expect(MODULE_STATUS).await;
+            car.expect(NAVI_TTS_INIT).await;
+            car.expect(NAVI_TTS_DATA).await;
+            car.expect(NAVI_TTS_END).await;
+            for n in 0..5 {
+                assert_eq!(car.expect(MEDIA_DATA).await.body, [n, 0]);
+                if n < 3 {
+                    assert_eq!(car.expect(VIDEO_DATA).await.body, [n]);
+                }
+            }
+        })
+        .await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_prompt_and_an_open_call_both_make_progress_before_music() {
+    let host = Watched::default();
+    connect(&media_ports(&host), async |mut panel| {
+        let car = &mut panel.car;
+        car.introduce(OTHER).await;
+        panel.sink.voice(Voice::Format {
+            rate: 16_000,
+            channels: 1,
+        });
+        for service in [MIC_RECOG_START, VR_MODULE_STATUS, MODULE_STATUS, VR_INIT] {
+            car.expect(service).await;
+        }
+        for timestamp_ms in [0, 20, 40] {
+            panel.sink.navi(Navi::Pcm {
+                timestamp_ms,
+                data: vec![1, 2],
+            });
+            panel.sink.voice(Voice::Pcm {
+                timestamp_ms,
+                data: vec![3, 4],
+            });
+        }
+        panel.sink.voice(Voice::Ended);
+        panel.sink.media(Media::Ended);
+        car.expect(NAVI_TTS_INIT).await;
+        for t in [0, 20, 40] {
+            assert_eq!(car.expect(NAVI_TTS_DATA).await.timestamp_ms, Some(t));
+            assert_eq!(car.expect(VR_DATA).await.timestamp_ms, Some(t));
+        }
+        for service in [
+            VR_STOP,
+            MIC_RECORD_END,
+            VR_MODULE_STATUS,
+            MODULE_STATUS,
+            MEDIA_STOP,
+        ] {
+            car.expect(service).await;
+        }
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn music_waiting_behind_an_unconfirmed_write_can_expire_without_blocking_control() {
+    use super::transport::{confirm_info, gated_info, Gated};
+    struct Expiring;
+    impl SessionBehavior for Expiring {
+        fn media_max_age(&self) -> Option<Duration> {
+            Some(Duration::from_millis(300))
+        }
+    }
+    let host = Watched {
+        behavior: Some(Box::new(|| Box::new(Expiring))),
+        ..Default::default()
+    };
+    let ports = media_ports(&host);
+    let sink = ports.outlet.sink();
+    let (device, pipe) = tokio::io::duplex(65536);
+    let (tx, mut gates) = tokio::sync::mpsc::channel(1);
+    let peer = async move {
+        let mut car = Car { pipe };
+        let info = gated_info(&mut car, &mut gates).await;
+        confirm_info(&mut car, info).await;
+        let enqueue = |n| {
+            sink.media(Media::Pcm {
+                timestamp_ms: n,
+                data: vec![n as u8, 0],
+            })
+        };
+        enqueue(1);
+        enqueue(2);
+        assert_eq!(car.expect(MEDIA_DATA).await.body, [1, 0]);
+        let first = gates.try_recv().unwrap();
+        car.ask(&[MEDIA]).await;
+        tokio::time::advance(Duration::from_millis(301)).await;
+        enqueue(3);
+        sink.media(Media::Ended);
+        first.send(Ok(())).unwrap();
+        assert_eq!(car.expect(MEDIA_DATA).await.body, [3, 0]);
+        gates.try_recv().unwrap().send(Ok(())).unwrap();
+        car.expect(MEDIA_STOP).await;
+    };
+    let machine = Machine::default();
+    let (result, ()) = tokio::join!(
+        run_transport(Gated(device, tx), &machine, None, &ports),
+        peer
+    );
+    result.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn assistant_reply_queued_during_a_large_idr_precedes_more_video_and_music() {
+    use crate::AssistantCommand::{Data, End, Reply};
+    use tokio::io::AsyncReadExt;
+    let host = Watched::default();
+    let ports = media_ports(&host);
+    connect(&ports, async |mut panel| {
+        let car = &mut panel.car;
+        car.handshake(asked()).await;
+        car.start_the_encoder().await;
+        car.expect(VIDEO_HEARTBEAT).await;
+        // A complete IDR cannot fit in the 64 KiB link. Once the writer
+        // starts it, new commands must wait until the last byte is sent.
+        let idr = vec![42; 128 * 1024];
+        panel.sink.video(idr.clone(), true);
+        assert_eq!(car.pipe.read_u32().await.unwrap(), frame::VIDEO);
+        let mut body = vec![0; car.pipe.read_u32().await.unwrap() as usize];
+        panel.sink.video(vec![2], false);
+        panel.sink.video(vec![3], false);
+        panel.sink.media(Media::Pcm {
+            timestamp_ms: 0,
+            data: vec![4, 5],
+        });
+        for command in [
+            Reply,
+            Data {
+                timestamp_ms: 20,
+                data: vec![7, 8],
+            },
+            End,
+        ] {
+            host.handle()
+                .try_send(HostCommand::Assistant(command))
+                .unwrap();
+        }
+        car.pipe.read_exact(&mut body).await.unwrap();
+        assert_eq!(frame::decode(frame::VIDEO, &body).unwrap().body, idr);
+        car.expect(MODULE_STATUS).await;
+        car.expect(VR_INIT).await;
+        assert_eq!(car.expect(VR_DATA).await.body, [7, 8]);
+        car.expect(VR_STOP).await;
+        car.expect(MODULE_STATUS).await;
+        assert_eq!(car.expect(MEDIA_DATA).await.body, [4, 5]);
+        assert_eq!(car.expect(VIDEO_DATA).await.body, [2]);
+        assert_eq!(car.expect(VIDEO_DATA).await.body, [3]);
+    })
+    .await;
 }
 
 #[tokio::test(start_paused = true)]

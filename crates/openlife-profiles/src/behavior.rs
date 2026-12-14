@@ -237,6 +237,10 @@ impl SessionBehavior for ProfileBehavior {
         !(self.profile.channel == Some(honda::CHANNEL_20772104) && self.bluetooth_music)
     }
 
+    fn media_max_age(&self) -> Option<Duration> {
+        self.profile.media_max_age
+    }
+
     fn vr_running_reported(&mut self, now: Instant) {
         self.last_vr_report = Some(now);
     }

@@ -124,6 +124,11 @@ pub trait SessionBehavior: Send {
         true
     }
 
+    /// Maximum time a music PCM packet may wait before dispatch. Format and Ended never expire.
+    fn media_max_age(&self) -> Option<Duration> {
+        None
+    }
+
     /// Expand one assistant intent into ordered, individually confirmed writes.
     fn assistant(&mut self, _command: AssistantCommand) -> Vec<AudioCommand> {
         Vec::new()

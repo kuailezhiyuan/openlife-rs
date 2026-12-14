@@ -14,6 +14,9 @@ pub const fn base() -> Profile {
 pub const fn hu_20772104() -> Profile {
     let mut profile = base();
     profile.channel = Some(CHANNEL_20772104);
+    // HeadSwap StreamTransport.kt STALE_MEDIA_MS and P2L@5b79a9d queue.rs::purge_stale
+    // expire music PCM after 300 ms. Enabling this option only for 20772104 is local.
+    profile.media_max_age = Some(Duration::from_millis(300));
     // Box NativeServiceState.applicationMicrophone raises VR before MIC_START.
     // docs/CARLIFE_SERVICES_STATUS.md records VR PCM disabling the Honda mic.
     // The Siri handoff from capture to Ch5 playback is a local adaptation.
