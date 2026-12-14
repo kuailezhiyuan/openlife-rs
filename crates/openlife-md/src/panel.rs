@@ -1,4 +1,4 @@
-//! CatPlay P2L touch adapter, based on Carlife_on_box d9397d90 TouchFrame.java
+//! CarLife touch decoding based on Carlife_on_box d9397d90 TouchFrame.java
 //! and the official HU f9522db3 CarlifeTouch{Action,SinglePoint}Proto.proto.
 use crate::{session::clamped, Command, InputEvent, Point, PointAction, TouchContact};
 use anyhow::{bail, ensure, Context, Result};

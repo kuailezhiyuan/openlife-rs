@@ -361,9 +361,12 @@ pub(crate) async fn serve(
                             if !writes.iter().all(audio::AudioCommand::validate) {
                                 continue;
                             }
-                            if writes.is_empty() { continue; }
-                            assistant_active = !ending;
-                            session.start_audio(writes).await?;
+                            if ending || !writes.is_empty() {
+                                assistant_active = !ending;
+                            }
+                            if !writes.is_empty() {
+                                session.start_audio(writes).await?;
+                            }
                         }
                         Some(HostCommand::Audio(command)) => {
                             if !command.validate() {

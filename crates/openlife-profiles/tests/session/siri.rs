@@ -213,8 +213,6 @@ async fn ch5_fast_reply_without_recorder_fences_implicit_mic_and_reopens_capture
                 data: vec![22; 640],
             },
             Listen,
-            End,
-            End,
         ] {
             session.try_send(Assistant(intent)).unwrap();
         }
@@ -223,11 +221,41 @@ async fn ch5_fast_reply_without_recorder_fences_implicit_mic_and_reopens_capture
         assert_eq!(expect(&mut hu, VR_DATA).await, [22; 640]);
         stop(&mut hu).await;
         start(&mut hu).await;
+        sync_input(&mut hu).await;
+        assert_eq!(*host.releases.lock().unwrap(), 0);
+        session.try_send(Assistant(End)).unwrap();
+        session.try_send(Assistant(End)).unwrap();
         assert!(expect(&mut hu, MIC_RECORD_END).await.is_empty());
         status(&mut hu, 0).await;
         mic_block(&mut hu, &[9, 10]).await;
         assert_eq!(*host.releases.lock().unwrap(), 1);
         assert!(host.mic.lock().unwrap().is_empty());
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn late_honda_identification_applies_to_the_next_assistant_turn() {
+    replay_audio(false, |mut hu, session, _| async move {
+        expect(&mut hu, MODULE_STATUS).await;
+        session.try_send(Assistant(Listen)).unwrap();
+        start(&mut hu).await;
+        identify(&mut hu, "20772104").await;
+
+        session.try_send(Assistant(Reply)).unwrap();
+        reply(&mut hu).await;
+        session.try_send(Assistant(Listen)).unwrap();
+        expect(&mut hu, VR_STOP).await;
+        expect(&mut hu, MIC_RECOG_START).await;
+        session.try_send(Assistant(End)).unwrap();
+        expect(&mut hu, MIC_RECORD_END).await;
+        status(&mut hu, 0).await;
+
+        session.try_send(Assistant(Reply)).unwrap();
+        status(&mut hu, 1).await;
+        reply(&mut hu).await;
+        session.try_send(Assistant(End)).unwrap();
+        stop(&mut hu).await;
     })
     .await;
 }

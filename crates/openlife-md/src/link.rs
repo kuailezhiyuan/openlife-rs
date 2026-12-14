@@ -108,8 +108,9 @@ pub trait Delegate: Send + Sync {
     /// Clear session state on `session(false)` without waiting for a final snapshot.
     fn state_changed(&self, _state: SessionState) {}
 
-    /// The final standalone VR_IDLE completed its local write. Intermediate
-    /// idle reports during a listen/reply switch do not release the voice path.
+    /// Called once after a final VR_IDLE in an audio batch is written locally.
+    /// A standalone idle report counts even without a preceding VR_RUNNING.
+    /// Intermediate reports and handshake snapshots do not trigger this callback.
     fn voice_released(&self) {}
 
     /// `true` once the car has been given our device information, `false` when

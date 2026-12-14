@@ -14,9 +14,19 @@ pub struct ProfileBehavior {
     subscriptions: Subscriptions,
     held: Option<(Point, Instant)>,
     hud: HudState,
+    speech: Speech,
     last_vr_report: Option<Instant>,
     last_voice_key: Option<Instant>,
     bluetooth_music: bool,
+}
+
+// A late channel ID must not change the sequence halfway through a turn.
+#[derive(Clone, Copy)]
+enum Speech {
+    Waiting,
+    Standard,
+    Listening,
+    Replying,
 }
 
 #[derive(Default)]
@@ -160,6 +170,7 @@ impl ProfileBehavior {
             subscriptions,
             held: None,
             hud: HudState::default(),
+            speech: Speech::Waiting,
             last_vr_report: None,
             last_voice_key: None,
             bluetooth_music: false,
@@ -248,20 +259,37 @@ impl SessionBehavior for ProfileBehavior {
     }
 
     fn assistant(&mut self, command: AssistantCommand) -> Vec<AudioCommand> {
+        use AssistantCommand::*;
         use AudioCommand::*;
+        use Speech::*;
         use VrStatus::*;
-        let mut writes = self.standard.assistant(command);
-        if self.profile.siri_half_duplex {
-            // Carlife_on_box@d9397d90 NativeServiceState.applicationMicrophone ordering.
-            match writes.as_slice() {
-                [VrStop, MicStart] => {
-                    writes.splice(1..1, [ReportVrModule(Idle), ReportVrModule(Running)]);
-                }
-                // A direct reply also closes possible implicit capture on this HU.
-                [ReportVrModule(Running), VrInit { .. }] => writes.insert(1, MicEnd),
-                _ => {}
+
+        let running = ReportVrModule(Running);
+        let idle = ReportVrModule(Idle);
+        let init = VrInit {
+            rate: 16_000,
+            channels: 1,
+        };
+        let (next, writes) = match (self.speech, command) {
+            (Waiting, intent @ (Listen | Reply)) if !self.profile.siri_half_duplex => {
+                (Standard, self.standard.assistant(intent))
             }
-        }
+            (Standard, End) => (Waiting, self.standard.assistant(End)),
+            (Standard, intent) => (Standard, self.standard.assistant(intent)),
+            // Carlife_on_box@d9397d90 NativeServiceState.applicationMicrophone raises VR before capture.
+            (Waiting, Listen) => (Listening, vec![running, MicStart]),
+            (Replying, Listen) => (Listening, vec![VrStop, idle, running, MicStart]),
+            // Locally close possible implicit capture even on a direct reply.
+            (Waiting, Reply) => (Replying, vec![running, MicEnd, init]),
+            (Listening, Reply) => (Replying, vec![MicEnd, init]),
+            (Replying, Data { timestamp_ms, data }) => {
+                (Replying, vec![VrData { timestamp_ms, data }])
+            }
+            (Listening, End) => (Waiting, vec![MicEnd, idle]),
+            (Replying, End) => (Waiting, vec![VrStop, idle]),
+            _ => return Vec::new(),
+        };
+        self.speech = next;
         writes
     }
 

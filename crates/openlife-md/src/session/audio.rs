@@ -3,6 +3,8 @@ use super::{Result, Sender, Session};
 use crate::{frame, proto, service::*};
 
 /// Explicit assistant intent from the host. A wake key alone never selects a direction.
+/// The standard assistant alternates capture and playback. Use the voice outlet
+/// for calls that need both directions at once.
 #[derive(Debug, PartialEq, Eq)]
 pub enum AssistantCommand {
     Listen,
