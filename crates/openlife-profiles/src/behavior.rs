@@ -14,19 +14,9 @@ pub struct ProfileBehavior {
     subscriptions: Subscriptions,
     held: Option<(Point, Instant)>,
     hud: HudState,
-    speech: Speech,
     last_vr_report: Option<Instant>,
     last_voice_key: Option<Instant>,
     bluetooth_music: bool,
-}
-
-// Local Siri phases follow the recorder ordering in Carlife_on_box@d9397d90
-// NativeServiceState.applicationMicrophone. Each phase finishes writing before the next.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Speech {
-    Waiting,
-    Listen,
-    Reply,
 }
 
 #[derive(Default)]
@@ -170,7 +160,6 @@ impl ProfileBehavior {
             subscriptions,
             held: None,
             hud: HudState::default(),
-            speech: Speech::Waiting,
             last_vr_report: None,
             last_voice_key: None,
             bluetooth_music: false,
@@ -259,53 +248,21 @@ impl SessionBehavior for ProfileBehavior {
     }
 
     fn assistant(&mut self, command: AssistantCommand) -> Vec<AudioCommand> {
-        use AssistantCommand::*;
         use AudioCommand::*;
         use VrStatus::*;
-        if !self.profile.siri_half_duplex && command != End {
-            return Vec::new();
+        let mut writes = self.standard.assistant(command);
+        if self.profile.siri_half_duplex {
+            // Carlife_on_box@d9397d90 NativeServiceState.applicationMicrophone ordering.
+            match writes.as_slice() {
+                [VrStop, MicStart] => {
+                    writes.splice(1..1, [ReportVrModule(Idle), ReportVrModule(Running)]);
+                }
+                // A direct reply also closes possible implicit capture on this HU.
+                [ReportVrModule(Running), VrInit { .. }] => writes.insert(1, MicEnd),
+                _ => {}
+            }
         }
-        let running = ReportVrModule(Running);
-        let idle = ReportVrModule(Idle);
-        match command {
-            Listen if self.speech != Speech::Listen => {
-                let mut writes = if self.speech == Speech::Reply {
-                    vec![VrStop, idle]
-                } else {
-                    Vec::new()
-                };
-                writes.extend([running, MicStart]);
-                self.speech = Speech::Listen;
-                writes
-            }
-            Reply if self.speech != Speech::Reply => {
-                // Local Siri rule. Even a direct reply closes possible capture after VR_RUNNING.
-                let init = VrInit {
-                    rate: 16_000,
-                    channels: 1,
-                };
-                let writes = if self.speech == Speech::Listen {
-                    vec![MicEnd, init]
-                } else {
-                    vec![running, MicEnd, init]
-                };
-                self.speech = Speech::Reply;
-                writes
-            }
-            Data { timestamp_ms, data } if self.speech == Speech::Reply => {
-                vec![VrData { timestamp_ms, data }]
-            }
-            End => {
-                let writes = match self.speech {
-                    Speech::Listen => vec![MicEnd, idle],
-                    Speech::Reply => vec![VrStop, idle],
-                    Speech::Waiting => Vec::new(),
-                };
-                self.speech = Speech::Waiting;
-                writes
-            }
-            _ => Vec::new(),
-        }
+        writes
     }
 
     fn tts_requires_navi(&self) -> bool {

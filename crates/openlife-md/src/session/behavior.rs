@@ -1,6 +1,6 @@
 //! Per-connection control. The session owns the behavior and executes its
 //! actions in order on the same writer that received the event.
-use super::audio::{AssistantCommand, AudioCommand};
+use super::audio::{AssistantCommand, AudioCommand, VrStatus};
 use super::handshake::{HandshakeEvent, HandshakeStep};
 use super::video::{Keyframes, VideoRecovery};
 use crate::{link::Subscriptions, NextTurn, Track, TurnDetail};
@@ -171,6 +171,15 @@ pub trait SessionBehavior: Send {
 pub struct StandardBehavior {
     keyframes: Keyframes,
     tbt_active: bool,
+    speech: AssistantPhase,
+}
+
+#[derive(Default, PartialEq, Eq)]
+enum AssistantPhase {
+    #[default]
+    Waiting,
+    Listening,
+    Replying,
 }
 
 impl StandardBehavior {
@@ -184,6 +193,50 @@ impl StandardBehavior {
 }
 
 impl SessionBehavior for StandardBehavior {
+    fn assistant(&mut self, command: AssistantCommand) -> Vec<AudioCommand> {
+        use AssistantCommand::*;
+        use AudioCommand::*;
+        use VrStatus::*;
+
+        match command {
+            Listen if self.speech != AssistantPhase::Listening => {
+                let writes = if self.speech == AssistantPhase::Replying {
+                    vec![VrStop, MicStart]
+                } else {
+                    vec![ReportVrModule(Running), MicStart]
+                };
+                self.speech = AssistantPhase::Listening;
+                writes
+            }
+            Reply if self.speech != AssistantPhase::Replying => {
+                let mut writes = if self.speech == AssistantPhase::Listening {
+                    vec![MicEnd]
+                } else {
+                    vec![ReportVrModule(Running)]
+                };
+                writes.push(VrInit {
+                    rate: 16_000,
+                    channels: 1,
+                });
+                self.speech = AssistantPhase::Replying;
+                writes
+            }
+            Data { timestamp_ms, data } if self.speech == AssistantPhase::Replying => {
+                vec![VrData { timestamp_ms, data }]
+            }
+            End => {
+                let writes = match self.speech {
+                    AssistantPhase::Listening => vec![MicEnd, ReportVrModule(Idle)],
+                    AssistantPhase::Replying => vec![VrStop, ReportVrModule(Idle)],
+                    AssistantPhase::Waiting => Vec::new(),
+                };
+                self.speech = AssistantPhase::Waiting;
+                writes
+            }
+            _ => Vec::new(),
+        }
+    }
+
     fn next_deadline(&self) -> Option<Instant> {
         self.keyframes.next_deadline()
     }
@@ -224,7 +277,7 @@ pub enum HostCommand {
     /// The first audio command takes over voice for this connection. Do not
     /// mix it with the outlet voice feed. Music and Ch4 remain independent.
     Audio(AudioCommand),
-    /// Supported profiles take over the voice feed until AssistantCommand::End.
+    /// The standard behavior takes over the voice feed until AssistantCommand::End.
     /// Finish the turn before submitting ordinary call audio or raw commands.
     Assistant(AssistantCommand),
 }

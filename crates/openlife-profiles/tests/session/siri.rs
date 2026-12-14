@@ -226,19 +226,26 @@ async fn ch5_fast_reply_without_recorder_fences_implicit_mic_and_reopens_capture
         assert!(expect(&mut hu, MIC_RECORD_END).await.is_empty());
         status(&mut hu, 0).await;
         mic_block(&mut hu, &[9, 10]).await;
+        assert_eq!(*host.releases.lock().unwrap(), 1);
         assert!(host.mic.lock().unwrap().is_empty());
     })
     .await;
 }
 
 #[tokio::test(start_paused = true)]
-async fn generic_ignores_assistant_intents_and_raw_audio_stays_independent_on_both_profiles() {
+async fn generic_assistant_and_raw_audio_stay_independent() {
     for channel in ["20772104", "20772105"] {
         replay(channel, |mut hu, session, host| async move {
             if channel == "20772105" {
-                for intent in [Listen, Reply, End] {
+                for intent in [Reply, Listen, Reply, End] {
                     session.try_send(Assistant(intent)).unwrap();
                 }
+                status(&mut hu, 1).await;
+                assert_eq!(expect(&mut hu, VR_INIT).await, proto::media_init(16000, 1));
+                expect(&mut hu, VR_STOP).await;
+                expect(&mut hu, MIC_RECOG_START).await;
+                reply(&mut hu).await;
+                stop(&mut hu).await;
             }
             session.try_send(Audio(AudioCommand::MicStart)).unwrap();
             session

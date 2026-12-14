@@ -4,6 +4,7 @@ mod close;
 mod handshake;
 mod media;
 mod navigation;
+mod panel;
 mod protocol;
 mod tts;
 mod video;

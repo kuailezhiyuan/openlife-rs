@@ -331,3 +331,126 @@ async fn assistant_batch_waits_for_each_write_before_switching_channels_or_reope
     .unwrap();
     result.unwrap();
 }
+
+#[tokio::test(start_paused = true)]
+async fn state_tracks_confirmed_capture_and_prompt_end_without_releasing_voice_early() {
+    use crate::{AssistantCommand::*, HostCommand::Assistant, SessionState};
+    let host = &Host::default();
+    let (tx, mut gates) = mpsc::channel(1);
+    let sink = host.outlet.sink();
+    host.connect_with(
+        65536,
+        |pipe| Gated(pipe, tx),
+        |mut car, session, _| async move {
+            let info = gated_info(&mut car, &mut gates).await;
+            confirm_info(&mut car, info).await;
+            car.start_the_encoder().await;
+            car.start_the_encoder().await;
+            let video = SessionState {
+                video_active: true,
+                ..Default::default()
+            };
+            assert_eq!(*host.states.lock().unwrap(), [video]);
+            session.try_send(Assistant(Listen)).unwrap();
+            car.expect(MODULE_STATUS).await;
+            gates.recv().await.unwrap().send(Ok(())).unwrap();
+            car.expect(MIC_RECOG_START).await;
+            let mic = gates.recv().await.unwrap();
+            assert_eq!(*host.states.lock().unwrap(), [video]);
+            mic.send(Ok(())).unwrap();
+            car.ask(&[0]).await;
+            let listening = SessionState {
+                microphone_active: true,
+                ..video
+            };
+            sink.navi(Navi::Pcm {
+                timestamp_ms: 0,
+                data: vec![0, 1],
+            });
+            sink.navi(Navi::Ended);
+            car.expect(NAVI_TTS_INIT).await;
+            car.expect(NAVI_TTS_DATA).await;
+            car.expect(NAVI_TTS_END).await;
+            let prompt = gates.recv().await.unwrap();
+            let speaking = SessionState {
+                prompt_active: true,
+                ..listening
+            };
+            assert_eq!(*host.states.lock().unwrap(), [video, listening, speaking]);
+            prompt.send(Ok(())).unwrap();
+            session.try_send(Assistant(End)).unwrap();
+            car.expect(MIC_RECORD_END).await;
+            gates.recv().await.unwrap().send(Ok(())).unwrap();
+            car.expect(MODULE_STATUS).await;
+            let idle = gates.recv().await.unwrap();
+            assert_eq!(*host.releases.lock().unwrap(), 0);
+            assert_eq!(
+                *host.states.lock().unwrap(),
+                [video, listening, speaking, listening, video]
+            );
+            idle.send(Ok(())).unwrap();
+            car.send(HU_VIDEO_ENCODER_PAUSE, &[]).await;
+            car.ask(&[0]).await;
+            assert_eq!(*host.releases.lock().unwrap(), 1);
+            assert_eq!(
+                host.states.lock().unwrap().last(),
+                Some(&SessionState::default())
+            );
+        },
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn failed_call_idle_write_never_releases_voice() {
+    let host = &Host::default();
+    let (tx, mut gates) = mpsc::channel(1);
+    let sink = host.outlet.sink();
+    let result = host
+        .connect_with(
+            65536,
+            |pipe| Gated(pipe, tx),
+            |mut car, session, _| async move {
+                let info = gated_info(&mut car, &mut gates).await;
+                confirm_info(&mut car, info).await;
+                sink.voice(Voice::Format {
+                    rate: 16000,
+                    channels: 1,
+                });
+                sink.voice(Voice::Ended);
+                for service in [
+                    MIC_RECOG_START,
+                    VR_MODULE_STATUS,
+                    MODULE_STATUS,
+                    VR_INIT,
+                    VR_STOP,
+                    MIC_RECORD_END,
+                    VR_MODULE_STATUS,
+                ] {
+                    car.expect(service).await;
+                    gates.recv().await.unwrap().send(Ok(())).unwrap();
+                }
+                car.expect(MODULE_STATUS).await;
+                gates
+                    .recv()
+                    .await
+                    .unwrap()
+                    .send(Err(io::Error::other("idle failed")))
+                    .unwrap();
+                session.closed().await;
+            },
+        )
+        .await;
+    assert!(format!("{:#}", result.unwrap_err()).contains("idle failed"));
+    assert_eq!(*host.releases.lock().unwrap(), 0);
+    assert_eq!(
+        host.states
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|s| s.microphone_active)
+            .collect::<Vec<_>>(),
+        [true, false]
+    );
+}

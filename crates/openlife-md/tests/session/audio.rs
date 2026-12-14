@@ -12,6 +12,8 @@ struct Host {
     audio: Mutex<Option<SessionHandle>>,
     outlet: Arc<Outlet>,
     pre_submit: bool,
+    states: Mutex<Vec<crate::SessionState>>,
+    releases: Mutex<usize>,
 }
 
 impl Delegate for Host {
@@ -27,6 +29,12 @@ impl Delegate for Host {
         *self.audio.lock().unwrap() = Some(session);
     }
 
+    fn state_changed(&self, state: crate::SessionState) {
+        self.states.lock().unwrap().push(state);
+    }
+    fn voice_released(&self) {
+        *self.releases.lock().unwrap() += 1;
+    }
     fn session(&self, up: bool) {
         if !up {
             assert!(self.control().closed().now_or_never().is_some());

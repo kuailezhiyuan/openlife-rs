@@ -124,6 +124,7 @@ struct AudioHost {
     outlet: Arc<openlife_md::outlet::Outlet>,
     bluetooth: bool,
     events: Mutex<Vec<Event>>,
+    releases: Mutex<usize>,
     report: Arc<openlife_md::report::Report>,
     presses: Mutex<Vec<Command>>,
     mic: Mutex<Vec<u8>>,
@@ -139,6 +140,9 @@ impl Delegate for AudioHost {
     }
     fn connected(&self, session: SessionHandle) {
         self.connected.send(session).unwrap();
+    }
+    fn voice_released(&self) {
+        *self.releases.lock().unwrap() += 1;
     }
     fn event(&self, event: Event) {
         self.events.lock().unwrap().push(event);
@@ -203,6 +207,7 @@ async fn replay_audio<F: Future<Output = ()>>(
         outlet: Default::default(),
         bluetooth,
         events: Mutex::default(),
+        releases: Mutex::default(),
         report: Default::default(),
         presses: Mutex::default(),
         mic: Mutex::default(),

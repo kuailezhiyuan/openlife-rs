@@ -66,6 +66,7 @@ pub(super) enum AfterWrite {
     Done,
     Recording(bool),
     ReportVr(VrStatus),
+    VoiceReleased,
 }
 
 impl<W: Sender> Session<'_, W> {
@@ -101,9 +102,12 @@ impl<W: Sender> Session<'_, W> {
                     self.start_write(VR_MODULE_STATUS, 0, &body, AfterWrite::ReportVr(status))
                         .await?
                 } else {
-                    let write = self
-                        .start_write(MODULE_STATUS, 0, &body, AfterWrite::Done)
-                        .await?;
+                    let after = if status == VrStatus::Idle && self.writes.audio_tail.len() == 0 {
+                        AfterWrite::VoiceReleased
+                    } else {
+                        AfterWrite::Done
+                    };
+                    let write = self.start_write(MODULE_STATUS, 0, &body, after).await?;
                     self.vr_reported(state);
                     write
                 }
@@ -130,7 +134,13 @@ impl<W: Sender> Session<'_, W> {
     pub(super) async fn audio_written(&mut self, after: AfterWrite) -> Result<()> {
         match after {
             AfterWrite::Done => {}
-            AfterWrite::Recording(on) => self.mic_recording = on,
+            AfterWrite::Recording(on) => {
+                self.mic_recording = on;
+                self.notify_state_changed();
+            }
+            AfterWrite::VoiceReleased => {
+                self.ports.delegate.voice_released();
+            }
             AfterWrite::ReportVr(status) => {
                 return self
                     .audio_command(AudioCommand::ReportVrModule(status))
