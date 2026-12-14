@@ -49,6 +49,55 @@ fn delayed_prompt(events: Arc<Mutex<Vec<SessionEvent>>>) -> Watched {
 }
 
 #[tokio::test(start_paused = true)]
+async fn prompt_backlog_preserves_end_and_next_format_without_waiting_for_idle() {
+    let watched = Watched::default();
+    let ports = ports(
+        Arc::new(Outlet::new()),
+        &watched,
+        home(),
+        Arc::new(Report::new()),
+        no_location(),
+    );
+    let sink = ports.outlet.sink();
+    let (device, pipe) = tokio::io::duplex(65536);
+    let settings = Machine::default();
+    let peer = async move {
+        let mut car = Car { pipe };
+        car.introduce("20062100").await;
+        sink.navi(Navi::Format {
+            rate: 16_000,
+            channels: 1,
+        });
+        // Fill the backlog with Format + seven packets, then overflow it mid-stream.
+        for (rate, packets, accepted) in [(16_000, 7, 7), (24_000, 32, 8)] {
+            for n in 0..packets {
+                sink.navi(Navi::Pcm {
+                    timestamp_ms: n * 20,
+                    data: vec![n as u8, 0],
+                });
+            }
+            sink.navi(Navi::Ended);
+            sink.navi(Navi::Format {
+                rate: 24_000,
+                channels: 1,
+            });
+            assert_eq!(
+                car.expect(NAVI_TTS_INIT).await.body,
+                proto::media_init(rate, 1)
+            );
+            for n in 0..accepted {
+                assert_eq!(car.expect(NAVI_TTS_DATA).await.body, [n, 0]);
+            }
+            let last_data = Instant::now();
+            car.expect(NAVI_TTS_END).await;
+            assert_eq!(last_data.elapsed(), Duration::ZERO);
+        }
+    };
+    let (result, ()) = tokio::join!(run(device, &settings, None, &ports), peer);
+    result.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
 async fn delayed_init_holds_the_first_pcm_and_explicit_end_or_silence_closes_once() {
     let events = Arc::new(Mutex::new(Vec::new()));
     let watched = delayed_prompt(events.clone());

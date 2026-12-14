@@ -15,7 +15,25 @@ use openlife_proto::press::Command;
 /// so a key pressed in the car arrives at the phone by the road any other key
 /// would.
 pub trait Input: Send + Sync {
+    /// Keyframe requests always use this method.
     fn press(&self, command: Command) -> BoxFuture<'_, io::Result<()>>;
+
+    /// Called once per accepted panel input. Override to receive all pointer IDs,
+    /// phases and voice key releases. The default forwards representable commands
+    /// to `press` using the two legacy touch slots (IDs 0 and 1).
+    fn panel_input(&self, input: crate::PanelInput) -> BoxFuture<'_, io::Result<()>> {
+        use crate::PanelInput;
+        let command = match input {
+            PanelInput::Command(command) => Some(command),
+            PanelInput::VoiceKey(true) => Some(Command::Siri),
+            PanelInput::VoiceKey(false) => None,
+            PanelInput::Touch(touch) => touch.command(),
+        };
+        match command {
+            Some(command) => self.press(command),
+            None => Box::pin(async { Ok(()) }),
+        }
+    }
 }
 
 /// Data sources the host explicitly offers for HU subscriptions. With both
@@ -40,6 +58,17 @@ pub enum Event {
         service: u32,
         entries: Vec<crate::Subscription>,
     },
+}
+
+/// Session-level facts a host may use to arbitrate its other media paths.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SessionState {
+    /// The HU wants video, even when waiting for a fresh keyframe.
+    pub video_active: bool,
+    /// Capture enabled after the local microphone control write completes.
+    pub microphone_active: bool,
+    /// From the first buffered prompt sample through the local end write.
+    pub prompt_active: bool,
 }
 
 /// What the host is told as the session runs.
@@ -74,6 +103,15 @@ pub trait Delegate: Send + Sync {
 
     /// Synchronous observation, including raw input filtered by the behavior.
     fn event(&self, _event: Event) {}
+
+    /// Called synchronously on change from an initially idle state. Return promptly.
+    /// Clear session state on `session(false)` without waiting for a final snapshot.
+    fn state_changed(&self, _state: SessionState) {}
+
+    /// Called once after a final VR_IDLE in an audio batch is written locally.
+    /// A standalone idle report counts even without a preceding VR_RUNNING.
+    /// Intermediate reports and handshake snapshots do not trigger this callback.
+    fn voice_released(&self) {}
 
     /// `true` once the car has been given our device information, `false` when
     /// the session ends for any reason. This is what opens and closes the

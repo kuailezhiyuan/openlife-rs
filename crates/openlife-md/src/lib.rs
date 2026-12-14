@@ -10,14 +10,16 @@ pub mod report;
 #[cfg(all(target_os = "linux", feature = "functionfs"))]
 mod functionfs;
 mod gps;
+mod panel;
 mod ports;
 pub mod session;
 
 #[cfg(all(target_os = "linux", feature = "functionfs"))]
 pub use functionfs::Md;
-pub use link::Subscriptions;
+pub use link::{SessionState, Subscriptions};
 pub use openlife_proto::*;
 pub use outlet::{VideoAdmission, VideoQueueLimits, VideoQueueSnapshot};
+pub use panel::{Contact, PanelInput, TouchEvent, TouchPhase};
 pub use ports::Ports;
 pub use session::audio::{AssistantCommand, AudioCommand, VrStatus};
 pub use session::behavior::{

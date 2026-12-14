@@ -50,6 +50,50 @@ fn change(distance: i32) -> SessionEvent {
     Host(TurnChanged(ROUTE, turn(2, distance, "人民路")))
 }
 
+fn end_turn() -> openlife_md::SessionAction {
+    SendNextTurn(NextTurn {
+        action: 3,
+        next_turn: 24,
+        road_name: "目的地".into(),
+        total_distance: 0,
+        remaining_distance: 0,
+        detail: TurnDetail::TimeSeconds(0),
+    })
+}
+
+#[test]
+fn route_end_cancels_pending_reshow_and_cannot_replay_after_resubscription() {
+    let now = Instant::now();
+    for end in [Host(RouteEnded(ROUTE)), Host(SourceChanged)] {
+        let mut b = ready(now);
+        b.on_event(now, change(400));
+        let idle = now + Duration::from_secs(10);
+        b.on_event(idle, change(200));
+        let due = b.next_deadline().unwrap();
+        assert_eq!(b.on_event(idle, TtsStarting), [EmitTtsInit]);
+        assert_eq!(b.on_event(idle, end), [end_turn()]);
+        assert_eq!(b.next_deadline(), None);
+        assert!(b.on_event(idle, Host(SourceChanged)).is_empty());
+        assert!(b.on_event(due, TICK).is_empty());
+        assert!(b.on_event(due, TbtSubscription(true)).is_empty());
+        assert_eq!(b.on_event(due, TtsEnded), [SetNaviModule(Idle)]);
+    }
+}
+
+#[test]
+fn hidden_or_unsubscribed_turn_does_not_get_another_end() {
+    let now = Instant::now();
+    for event in [Host(TurnHidden(ROUTE)), TbtSubscription(false)] {
+        let mut b = ready(now);
+        b.on_event(now, change(100));
+        b.on_event(now, event);
+        assert_eq!(
+            b.on_event(now, Host(RouteEnded(ROUTE))),
+            [SetNaviModule(Idle)]
+        );
+    }
+}
+
 #[test]
 fn fit_cluster_text_only_for_honda_show_and_update() {
     let now = Instant::now();
@@ -353,12 +397,15 @@ fn only_an_unused_raise_younger_than_five_seconds_can_be_reused() {
         } else {
             assert_eq!(output, show);
         }
-        assert!(b.on_event(at, Host(RouteEnded(ROUTE))).is_empty());
+        assert_eq!(b.on_event(at, Host(RouteEnded(ROUTE))), [end_turn()]);
         assert!(b.on_event(at, Host(RouteStarted(ROUTE))).is_empty());
         assert_eq!(b.on_event(at, change(200)), rearm);
         assert_eq!(b.on_event(at, TbtSubscription(true)), show);
         assert!(b.on_event(at, TtsEnded).is_empty());
-        assert_eq!(b.on_event(at, Host(SourceChanged)), [SetNaviModule(Idle)]);
+        assert_eq!(
+            b.on_event(at, Host(SourceChanged)),
+            [end_turn(), SetNaviModule(Idle)]
+        );
     }
 }
 

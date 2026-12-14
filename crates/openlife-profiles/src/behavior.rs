@@ -2,7 +2,7 @@ use crate::{honda, resolve, Hud, Profile};
 use openlife_md::{
     proto, AssistantCommand, AudioCommand, Command, HostNavigation, InputEvent, ModuleControl,
     NavigationStatus, NextTurn, Point, RouteId, SessionAction, SessionBehavior, SessionEvent,
-    StandardBehavior, Subscriptions, VrStatus,
+    StandardBehavior, Subscriptions, TurnDetail, VrStatus,
 };
 use std::time::{Duration, Instant};
 
@@ -20,13 +20,13 @@ pub struct ProfileBehavior {
     bluetooth_music: bool,
 }
 
-// Local Siri phases follow the recorder ordering in Carlife_on_box@d9397d90
-// NativeServiceState.applicationMicrophone. Each phase finishes writing before the next.
-#[derive(Clone, Copy, PartialEq, Eq)]
+// A late channel ID must not change the sequence halfway through a turn.
+#[derive(Clone, Copy)]
 enum Speech {
     Waiting,
-    Listen,
-    Reply,
+    Standard,
+    Listening,
+    Replying,
 }
 
 #[derive(Default)]
@@ -261,51 +261,36 @@ impl SessionBehavior for ProfileBehavior {
     fn assistant(&mut self, command: AssistantCommand) -> Vec<AudioCommand> {
         use AssistantCommand::*;
         use AudioCommand::*;
+        use Speech::*;
         use VrStatus::*;
-        if !self.profile.siri_half_duplex && command != End {
-            return Vec::new();
-        }
+
         let running = ReportVrModule(Running);
         let idle = ReportVrModule(Idle);
-        match command {
-            Listen if self.speech != Speech::Listen => {
-                let mut writes = if self.speech == Speech::Reply {
-                    vec![VrStop, idle]
-                } else {
-                    Vec::new()
-                };
-                writes.extend([running, MicStart]);
-                self.speech = Speech::Listen;
-                writes
+        let init = VrInit {
+            rate: 16_000,
+            channels: 1,
+        };
+        let (next, writes) = match (self.speech, command) {
+            (Waiting, intent @ (Listen | Reply)) if !self.profile.siri_half_duplex => {
+                (Standard, self.standard.assistant(intent))
             }
-            Reply if self.speech != Speech::Reply => {
-                // Local Siri rule. Even a direct reply closes possible capture after VR_RUNNING.
-                let init = VrInit {
-                    rate: 16_000,
-                    channels: 1,
-                };
-                let writes = if self.speech == Speech::Listen {
-                    vec![MicEnd, init]
-                } else {
-                    vec![running, MicEnd, init]
-                };
-                self.speech = Speech::Reply;
-                writes
+            (Standard, End) => (Waiting, self.standard.assistant(End)),
+            (Standard, intent) => (Standard, self.standard.assistant(intent)),
+            // Carlife_on_box@d9397d90 NativeServiceState.applicationMicrophone raises VR before capture.
+            (Waiting, Listen) => (Listening, vec![running, MicStart]),
+            (Replying, Listen) => (Listening, vec![VrStop, idle, running, MicStart]),
+            // Locally close possible implicit capture even on a direct reply.
+            (Waiting, Reply) => (Replying, vec![running, MicEnd, init]),
+            (Listening, Reply) => (Replying, vec![MicEnd, init]),
+            (Replying, Data { timestamp_ms, data }) => {
+                (Replying, vec![VrData { timestamp_ms, data }])
             }
-            Data { timestamp_ms, data } if self.speech == Speech::Reply => {
-                vec![VrData { timestamp_ms, data }]
-            }
-            End => {
-                let writes = match self.speech {
-                    Speech::Listen => vec![MicEnd, idle],
-                    Speech::Reply => vec![VrStop, idle],
-                    Speech::Waiting => Vec::new(),
-                };
-                self.speech = Speech::Waiting;
-                writes
-            }
-            _ => Vec::new(),
-        }
+            (Listening, End) => (Waiting, vec![MicEnd, idle]),
+            (Replying, End) => (Waiting, vec![VrStop, idle]),
+            _ => return Vec::new(),
+        };
+        self.speech = next;
+        writes
     }
 
     fn tts_requires_navi(&self) -> bool {
@@ -372,9 +357,26 @@ impl SessionBehavior for ProfileBehavior {
                 self.standard.set_video_recovery(profile.video.recovery);
             }
         }
+        let mut actions = Vec::new();
         match &event {
             Host(RouteStarted(route)) => self.hud.set_route(Some(*route)),
-            Host(RouteEnded(_) | SourceChanged) => self.hud.set_route(None),
+            Host(RouteEnded(_) | SourceChanged) => {
+                // HeadSwap@8297ac0 AaMeta.endRoute clears the arrow even while TTS holds NAVI.
+                if self.profile.hud.is_some()
+                    && self.hud.sent.is_some()
+                    && self.standard.tbt_active()
+                {
+                    actions.push(SessionAction::SendNextTurn(NextTurn {
+                        action: 3,
+                        next_turn: 24,
+                        road_name: "目的地".into(),
+                        total_distance: 0,
+                        remaining_distance: 0,
+                        detail: TurnDetail::TimeSeconds(0),
+                    }));
+                }
+                self.hud.set_route(None);
+            }
             TtsStarting => self.hud.tts = true,
             TtsEnded => self.hud.tts = false,
             _ => {}
@@ -420,7 +422,6 @@ impl SessionBehavior for ProfileBehavior {
             Host(_) | ChannelId(_) | TtsStarting | TtsEnded => {}
             _ => return self.standard.on_event(now, event),
         }
-        let mut actions = Vec::new();
         if !was_active && self.hud.active() {
             actions.push(self.hud.raise(now));
         } else if was_active && !self.hud.active() {
