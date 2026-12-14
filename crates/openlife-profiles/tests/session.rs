@@ -119,6 +119,59 @@ async fn navigation_subscribed_before_statistics_survives_repeated_channel_repor
     result.unwrap();
 }
 
+#[tokio::test(start_paused = true)]
+async fn honda_ends_the_shown_turn_before_the_last_prompt_packet() {
+    use openlife_md::{HostNavigation::*, Navi, TurnDetail};
+    replay("20772104", |mut hu, session, host| async move {
+        let route = RouteId(1);
+        let nav = |event| session.try_send(HostCommand::Navigation(event)).unwrap();
+        nav(RouteStarted(route));
+        assert_eq!(
+            expect(&mut hu, MODULE_STATUS).await,
+            proto::module_status(proto::NAVI_MODULE, proto::NAVI_RUNNING)
+        );
+        send(&mut hu, HU_DATA_SUBSCRIBE_START, &[8, 1, 18, 2, 8, 0]).await;
+        for road in ["人民路", "新街"] {
+            nav(TurnChanged(
+                route,
+                NextTurn {
+                    action: 2,
+                    next_turn: 7,
+                    road_name: road.into(),
+                    total_distance: 100,
+                    remaining_distance: 80,
+                    detail: TurnDetail::TimeSeconds(5),
+                },
+            ));
+            let show = NextTurn::decode_time(&expect(&mut hu, NEXT_TURN).await).unwrap();
+            assert_eq!(show.action, 1);
+            assert_eq!(show.road_name, road);
+        }
+        let sink = host.outlet.sink();
+        sink.navi(Navi::Pcm {
+            timestamp_ms: 0,
+            data: vec![1, 2],
+        });
+        expect(&mut hu, NAVI_TTS_INIT).await;
+        expect(&mut hu, NAVI_TTS_DATA).await;
+        nav(RouteEnded(route));
+        let end = NextTurn::decode_time(&expect(&mut hu, NEXT_TURN).await).unwrap();
+        assert_eq!(end.action, 3);
+        sink.navi(Navi::Pcm {
+            timestamp_ms: 20,
+            data: vec![3, 4],
+        });
+        sink.navi(Navi::Ended);
+        assert_eq!(expect(&mut hu, NAVI_TTS_DATA).await, [3, 4]);
+        expect(&mut hu, NAVI_TTS_END).await;
+        assert_eq!(
+            expect(&mut hu, MODULE_STATUS).await,
+            proto::module_status(proto::NAVI_MODULE, proto::NAVI_IDLE)
+        );
+    })
+    .await;
+}
+
 struct AudioHost {
     connected: mpsc::UnboundedSender<SessionHandle>,
     outlet: Arc<openlife_md::outlet::Outlet>,

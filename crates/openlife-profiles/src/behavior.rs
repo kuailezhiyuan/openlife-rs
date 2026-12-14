@@ -2,7 +2,7 @@ use crate::{honda, resolve, Hud, Profile};
 use openlife_md::{
     proto, AssistantCommand, AudioCommand, Command, HostNavigation, InputEvent, ModuleControl,
     NavigationStatus, NextTurn, Point, RouteId, SessionAction, SessionBehavior, SessionEvent,
-    StandardBehavior, Subscriptions, VrStatus,
+    StandardBehavior, Subscriptions, TurnDetail, VrStatus,
 };
 use std::time::{Duration, Instant};
 
@@ -357,9 +357,26 @@ impl SessionBehavior for ProfileBehavior {
                 self.standard.set_video_recovery(profile.video.recovery);
             }
         }
+        let mut actions = Vec::new();
         match &event {
             Host(RouteStarted(route)) => self.hud.set_route(Some(*route)),
-            Host(RouteEnded(_) | SourceChanged) => self.hud.set_route(None),
+            Host(RouteEnded(_) | SourceChanged) => {
+                // HeadSwap@8297ac0 AaMeta.endRoute clears the arrow even while TTS holds NAVI.
+                if self.profile.hud.is_some()
+                    && self.hud.sent.is_some()
+                    && self.standard.tbt_active()
+                {
+                    actions.push(SessionAction::SendNextTurn(NextTurn {
+                        action: 3,
+                        next_turn: 24,
+                        road_name: "目的地".into(),
+                        total_distance: 0,
+                        remaining_distance: 0,
+                        detail: TurnDetail::TimeSeconds(0),
+                    }));
+                }
+                self.hud.set_route(None);
+            }
             TtsStarting => self.hud.tts = true,
             TtsEnded => self.hud.tts = false,
             _ => {}
@@ -405,7 +422,6 @@ impl SessionBehavior for ProfileBehavior {
             Host(_) | ChannelId(_) | TtsStarting | TtsEnded => {}
             _ => return self.standard.on_event(now, event),
         }
-        let mut actions = Vec::new();
         if !was_active && self.hud.active() {
             actions.push(self.hud.raise(now));
         } else if was_active && !self.hud.active() {
