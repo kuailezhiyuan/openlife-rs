@@ -23,12 +23,11 @@ pub const fn hu_20772104() -> Profile {
     profile.siri_half_duplex = true;
     // HeadSwap DupDownFilter.kt AUTO_WINDOW_MS covers same-point DOWN, DOWN, UP (h725/h864).
     profile.duplicate_down_window = Some(Duration::from_millis(150));
-    // HeadSwap AaMeta.kt TURN_MIN_MS, NAVI_RESHOW_MS / NAVI_SHOW_EVERY_MS and
-    // SUB_WAIT_MS. A sleeping cluster needs SHOW after NAVI rearm (h137).
+    // HondaCarlifeToCarplay@667481a ProbeModel.forwardNavigationNow updates
+    // once per second and repeats unchanged guidance after two seconds.
     profile.hud = Some(Hud {
         update_interval: Duration::from_secs(1),
-        rearm_after: Duration::from_secs(10),
-        resubscribe_timeout: Duration::from_millis(1500),
+        keepalive_interval: Duration::from_secs(2),
     });
     // Box MdMain.nativeVideoMode and VideoMode.requested provide the 720p preset.
     // Pinning it over this HU's 1024x768 request is local. FPS stays negotiated.

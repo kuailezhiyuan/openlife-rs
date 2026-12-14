@@ -131,7 +131,7 @@ async fn honda_ends_the_shown_turn_before_the_last_prompt_packet() {
             proto::module_status(proto::NAVI_MODULE, proto::NAVI_RUNNING)
         );
         send(&mut hu, HU_DATA_SUBSCRIBE_START, &[8, 1, 18, 2, 8, 0]).await;
-        for road in ["人民路", "新街"] {
+        for (action, road) in [(1, "人民路"), (2, "新街")] {
             nav(TurnChanged(
                 route,
                 NextTurn {
@@ -143,10 +143,25 @@ async fn honda_ends_the_shown_turn_before_the_last_prompt_packet() {
                     detail: TurnDetail::TimeSeconds(5),
                 },
             ));
-            let show = NextTurn::decode_time(&expect(&mut hu, NEXT_TURN).await).unwrap();
-            assert_eq!(show.action, 1);
-            assert_eq!(show.road_name, road);
+            if action == 1 {
+                assert_eq!(
+                    expect(&mut hu, MODULE_STATUS).await,
+                    proto::module_status(proto::NAVI_MODULE, proto::NAVI_RUNNING)
+                );
+                send(&mut hu, HU_DATA_SUBSCRIBE_START, &[8, 1, 18, 2, 8, 0]).await;
+            }
+            let card = NextTurn::decode_time(&expect(&mut hu, NEXT_TURN).await).unwrap();
+            assert_eq!(card.action, action);
+            assert_eq!(card.road_name, road);
         }
+        // No host input: the session timer must refresh the last complete
+        // card by itself. A START echo must not replay SHOW in between.
+        let sent_at = tokio::time::Instant::now();
+        let keepalive = NextTurn::decode_time(&expect(&mut hu, NEXT_TURN).await).unwrap();
+        assert_eq!(sent_at.elapsed(), Duration::from_secs(2));
+        assert_eq!(keepalive.action, 2);
+        assert_eq!(keepalive.road_name, "新街");
+        nav(TurnPending(route));
         let sink = host.outlet.sink();
         sink.navi(Navi::Pcm {
             timestamp_ms: 0,

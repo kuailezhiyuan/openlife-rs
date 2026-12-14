@@ -31,8 +31,7 @@ pub struct Profile {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Hud {
     pub update_interval: Duration,
-    pub rearm_after: Duration,
-    pub resubscribe_timeout: Duration,
+    pub keepalive_interval: Duration,
 }
 
 impl Profile {

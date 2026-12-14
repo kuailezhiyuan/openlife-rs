@@ -14,6 +14,9 @@ pub struct RouteId(pub u64);
 pub enum HostNavigation {
     RouteStarted(RouteId),
     TurnChanged(RouteId, NextTurn),
+    /// The next maneuver is incomplete. Keep the current display but stop
+    /// refreshing or replaying its contents until the host supplies a turn.
+    TurnPending(RouteId),
     TurnHidden(RouteId),
     RouteEnded(RouteId),
     SourceChanged,
