@@ -389,6 +389,7 @@ fn received(setup: &desc::Setup) {
 /// Leaving it out is not a quiet mistake: the host stays in the transfer, and a
 /// device that goes on to take itself off the bus fails a transfer the host was
 /// still waiting in.
+#[allow(clippy::unused_io_amount)]
 async fn complete(ep0: &mut tokio::fs::File) -> Result<()> {
     let mut nothing = [0u8; 1];
     ep0.read(&mut nothing).await?;
