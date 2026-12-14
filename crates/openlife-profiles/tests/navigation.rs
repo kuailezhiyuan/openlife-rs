@@ -71,12 +71,12 @@ fn route_end_cancels_keepalive_and_cannot_replay_after_resubscription() {
         b.on_event(idle, change(200));
         let due = b.next_deadline().unwrap();
         assert_eq!(b.on_event(idle, TtsStarting), [EmitTtsInit]);
-        assert_eq!(b.on_event(idle, end), [end_turn()]);
+        assert_eq!(b.on_event(idle, end), [end_turn(), SetNaviModule(Stopped)]);
         assert_eq!(b.next_deadline(), None);
         assert!(b.on_event(idle, Host(SourceChanged)).is_empty());
         assert!(b.on_event(due, TICK).is_empty());
         assert!(b.on_event(due, TbtSubscription(true)).is_empty());
-        assert_eq!(b.on_event(due, TtsEnded), [SetNaviModule(Idle)]);
+        assert!(b.on_event(due, TtsEnded).is_empty());
     }
 }
 
@@ -89,7 +89,7 @@ fn hidden_or_unsubscribed_turn_does_not_get_another_end() {
         b.on_event(now, event);
         assert_eq!(
             b.on_event(now, Host(RouteEnded(ROUTE))),
-            [SetNaviModule(Idle)]
+            [SetNaviModule(Stopped)]
         );
     }
 }
@@ -236,7 +236,7 @@ fn pending_card_still_needs_end_and_a_hidden_card_can_show_without_another_nudge
     b.on_event(now, Host(TurnPending(ROUTE)));
     assert_eq!(
         b.on_event(now, Host(SourceChanged)),
-        [end_turn(), SetNaviModule(Idle)]
+        [end_turn(), SetNaviModule(Stopped)]
     );
     assert_eq!(b.next_deadline(), None);
 }
@@ -268,7 +268,7 @@ fn cancellation_and_source_changes_cannot_replay_stale_turns() {
 }
 
 #[test]
-fn late_honda_identification_keeps_the_running_route_until_its_last_owner_ends() {
+fn late_honda_identification_stops_the_route_even_during_a_prompt() {
     let now = Instant::now();
     for prompt in [false, true] {
         let mut b = ProfileBehavior::new(Subscriptions::default());
@@ -282,12 +282,13 @@ fn late_honda_identification_keeps_the_running_route_until_its_last_owner_ends()
         assert!(b
             .on_event(now, ChannelId(Some("20772104".into())))
             .is_empty());
-        let mut actions = b.on_event(now, Host(RouteEnded(ROUTE)));
+        assert_eq!(
+            b.on_event(now, Host(RouteEnded(ROUTE))),
+            [SetNaviModule(Stopped)]
+        );
         if prompt {
-            assert!(actions.is_empty());
-            actions = b.on_event(now, TtsEnded);
+            assert!(b.on_event(now, TtsEnded).is_empty());
         }
-        assert_eq!(actions, [SetNaviModule(Idle)]);
     }
 }
 
@@ -301,7 +302,10 @@ fn late_honda_identification_adopts_a_prompt_without_restarting_it() {
     assert!(b.on_event(now, identify).is_empty());
     assert!(b.on_event(now, Host(RouteStarted(ROUTE))).is_empty());
     assert!(b.on_event(now, TtsEnded).is_empty());
-    assert_eq!(b.on_event(now, Host(SourceChanged)), [SetNaviModule(Idle)]);
+    assert_eq!(
+        b.on_event(now, Host(SourceChanged)),
+        [SetNaviModule(Stopped)]
+    );
 }
 
 #[test]
@@ -332,7 +336,7 @@ fn late_honda_identification_keeps_a_valid_subscription_and_never_drops_navi() {
 }
 
 #[test]
-fn route_and_prompt_hold_navi_until_both_end() {
+fn only_route_end_stops_shared_navi_regardless_of_prompt_order() {
     let now = Instant::now();
     for route_first in [false, true] {
         for route_ends_first in [false, true] {
@@ -349,13 +353,13 @@ fn route_and_prompt_hold_navi_until_both_end() {
                 );
                 assert!(b.on_event(now, start).is_empty());
             }
-            let (first, last) = if route_ends_first {
-                (end, TtsEnded)
-            } else {
-                (TtsEnded, end)
-            };
-            assert!(b.on_event(now, first).is_empty());
-            assert_eq!(b.on_event(now, last), [SetNaviModule(Idle)]);
+            if !route_ends_first {
+                assert!(b.on_event(now, TtsEnded).is_empty());
+            }
+            assert_eq!(b.on_event(now, end), [SetNaviModule(Stopped)]);
+            if route_ends_first {
+                assert!(b.on_event(now, TtsEnded).is_empty());
+            }
         }
     }
 }
@@ -407,26 +411,42 @@ fn no_subscription_never_sends_a_turn_even_after_timeout() {
 }
 
 #[test]
-fn each_route_gets_its_own_nudge_even_while_a_prompt_holds_navi() {
+fn a_new_route_reacquires_focus_before_the_previous_prompt_finishes() {
+    let now = Instant::now();
+    let mut b = ready(now);
+    b.on_event(now, change(200));
+    assert_eq!(b.on_event(now, TtsStarting), [EmitTtsInit]);
+    assert_eq!(
+        b.on_event(now, Host(RouteEnded(ROUTE))),
+        [end_turn(), SetNaviModule(Stopped)]
+    );
+
+    let next = RouteId(2);
+    assert_eq!(
+        b.on_event(now, Host(RouteStarted(next))),
+        [SetNaviModule(Running)]
+    );
+    assert_eq!(
+        b.on_event(now, Host(TurnChanged(next, turn(1, 120, "新街")))),
+        [SetNaviModule(Running), SendNextTurn(turn(1, 120, "新街"))]
+    );
+    assert!(b.on_event(now, TtsEnded).is_empty());
+    assert_eq!(
+        b.on_event(now + Duration::from_secs(2), TICK),
+        [SendNextTurn(turn(2, 120, "新街"))]
+    );
+}
+
+#[test]
+fn a_standalone_prompt_still_returns_to_idle() {
     let now = Instant::now();
     let mut b = subscribed(now);
     assert_eq!(
         b.on_event(now, TtsStarting),
         [SetNaviModule(Running), EmitTtsInit]
     );
-    for second in [0, 10] {
-        let at = now + Duration::from_secs(second);
-        assert!(b.on_event(at, Host(RouteStarted(ROUTE))).is_empty());
-        assert_eq!(
-            b.on_event(at, change(200)),
-            [SetNaviModule(Running), SendNextTurn(turn(1, 200, "人民路"))]
-        );
-        assert_eq!(b.on_event(at, Host(RouteEnded(ROUTE))), [end_turn()]);
-    }
-    assert_eq!(
-        b.on_event(now + Duration::from_secs(11), TtsEnded),
-        [SetNaviModule(Idle)]
-    );
+    assert!(b.on_event(now, Host(SourceChanged)).is_empty());
+    assert_eq!(b.on_event(now, TtsEnded), [SetNaviModule(Idle)]);
 }
 
 #[test]

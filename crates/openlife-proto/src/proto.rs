@@ -433,6 +433,9 @@ pub const NAVI_IDLE: i32 = 0;
 /// `NaviState.RUNNING`: navigation is active.
 pub const NAVI_RUNNING: i32 = 1;
 
+/// Explicit navigation stop (CarLife-Android-Vehicle NAVI_STATUS_STOP).
+pub const NAVI_STOP: i32 = 2;
+
 /// `PhoneState.IDLE` and `VRState.IDLE`: the state the two modules above are in
 /// whenever this side has anything to say about them.
 pub const MODULE_IDLE: i32 = 0;

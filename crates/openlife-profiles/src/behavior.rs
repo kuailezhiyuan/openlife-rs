@@ -32,7 +32,7 @@ enum Speech {
 #[derive(Default)]
 struct HudState {
     route: Option<RouteId>,
-    tts: bool,
+    tts_holds_navi: bool,
     focus_nudged: bool,
     // A pending maneuver invalidates the replay cache, but the last sent
     // card remains visible until a hide, STOP or route end.
@@ -43,7 +43,7 @@ struct HudState {
 
 impl HudState {
     fn active(&self) -> bool {
-        self.route.is_some() || self.tts
+        self.route.is_some() || self.tts_holds_navi
     }
 
     fn set_route(&mut self, route: Option<RouteId>) {
@@ -313,10 +313,10 @@ impl SessionBehavior for ProfileBehavior {
         use HostNavigation::*;
         use SessionEvent::*;
 
-        // HeadSwap@8297ac0 AaBridge.routeNavi / releaseTtsNavi share NAVI between route
-        // and prompt. Locally we carry both across identification and wait for the NAVI
-        // write before Ch4 INIT instead of using the upstream fixed delay.
-        let was_active = self.hud.route.is_some() || (self.profile.hud.is_some() && self.hud.tts);
+        // Carry prompts across late identification so Ch4 can acquire NAVI
+        // on a head unit that needs it.
+        let was_active =
+            self.hud.route.is_some() || (self.profile.hud.is_some() && self.hud.tts_holds_navi);
         if let ChannelId(channel) = &event {
             let profile = resolve(channel.as_deref());
             if profile != self.profile {
@@ -330,12 +330,12 @@ impl SessionBehavior for ProfileBehavior {
         let mut actions = Vec::new();
         match &event {
             Host(RouteStarted(route)) => self.hud.set_route(Some(*route)),
-            Host(RouteEnded(_) | SourceChanged) => {
-                // HeadSwap@8297ac0 AaMeta.endRoute clears the arrow even while TTS holds NAVI.
-                if self.profile.hud.is_some()
-                    && self.hud.sent.is_some()
-                    && self.standard.tbt_active()
-                {
+            Host(RouteEnded(_) | SourceChanged)
+                if self.profile.hud.is_some() && self.hud.route.is_some() =>
+            {
+                // Honda Swift Session.announceNavigationStopped hides before STOP.
+                // Ch4 can finish independently and must not send IDLE afterwards.
+                if self.hud.sent.is_some() && self.standard.tbt_active() {
                     actions.push(SessionAction::SendNextTurn(NextTurn {
                         action: 3,
                         next_turn: 24,
@@ -345,10 +345,13 @@ impl SessionBehavior for ProfileBehavior {
                         detail: TurnDetail::TimeSeconds(0),
                     }));
                 }
-                self.hud.set_route(None);
+                self.hud = HudState::default();
+                actions.push(SessionAction::SetNaviModule(NavigationStatus::Stopped));
+                return actions;
             }
-            TtsStarting => self.hud.tts = true,
-            TtsEnded => self.hud.tts = false,
+            Host(RouteEnded(_) | SourceChanged) => self.hud.set_route(None),
+            TtsStarting => self.hud.tts_holds_navi = true,
+            TtsEnded => self.hud.tts_holds_navi = false,
             _ => {}
         }
         let Some(config) = self.profile.hud else {

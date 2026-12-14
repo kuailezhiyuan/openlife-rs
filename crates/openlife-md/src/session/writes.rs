@@ -134,6 +134,7 @@ impl<W: Sender> Session<'_, W> {
                     let state = match status {
                         NavigationStatus::Idle => proto::NAVI_IDLE,
                         NavigationStatus::Running => proto::NAVI_RUNNING,
+                        NavigationStatus::Stopped => proto::NAVI_STOP,
                     };
                     let body = proto::module_status(proto::NAVI_MODULE, state);
                     self.writes.module = Some(self.start_write(MODULE_STATUS, 0, &body, ()).await?);

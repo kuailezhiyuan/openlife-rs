@@ -26,6 +26,7 @@ pub enum HostNavigation {
 pub enum NavigationStatus {
     Idle,
     Running,
+    Stopped,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
