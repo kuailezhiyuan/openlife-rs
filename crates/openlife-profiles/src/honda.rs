@@ -14,18 +14,20 @@ pub const fn base() -> Profile {
 pub const fn hu_20772104() -> Profile {
     let mut profile = base();
     profile.channel = Some(CHANNEL_20772104);
+    // HeadSwap StreamTransport.kt STALE_MEDIA_MS and P2L@5b79a9d queue.rs::purge_stale
+    // expire music PCM after 300 ms. Enabling this option only for 20772104 is local.
+    profile.media_max_age = Some(Duration::from_millis(300));
     // Box NativeServiceState.applicationMicrophone raises VR before MIC_START.
     // docs/CARLIFE_SERVICES_STATUS.md records VR PCM disabling the Honda mic.
     // The Siri handoff from capture to Ch5 playback is a local adaptation.
     profile.siri_half_duplex = true;
     // HeadSwap DupDownFilter.kt AUTO_WINDOW_MS covers same-point DOWN, DOWN, UP (h725/h864).
     profile.duplicate_down_window = Some(Duration::from_millis(150));
-    // HeadSwap AaMeta.kt TURN_MIN_MS, NAVI_RESHOW_MS / NAVI_SHOW_EVERY_MS and
-    // SUB_WAIT_MS. A sleeping cluster needs SHOW after NAVI rearm (h137).
+    // HondaCarlifeToCarplay@667481a ProbeModel.forwardNavigationNow updates
+    // once per second and repeats unchanged guidance after two seconds.
     profile.hud = Some(Hud {
         update_interval: Duration::from_secs(1),
-        rearm_after: Duration::from_secs(10),
-        resubscribe_timeout: Duration::from_millis(1500),
+        keepalive_interval: Duration::from_secs(2),
     });
     // Box MdMain.nativeVideoMode and VideoMode.requested provide the 720p preset.
     // Pinning it over this HU's 1024x768 request is local. FPS stays negotiated.

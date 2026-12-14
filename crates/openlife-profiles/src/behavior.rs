@@ -32,34 +32,24 @@ enum Speech {
 #[derive(Default)]
 struct HudState {
     route: Option<RouteId>,
-    tts: bool,
-    // HeadSwap@8297ac0 AaBridge.rearmNavi reuses a fresh NAVI=1 only before its first SHOW.
-    unused_raise: Option<Instant>,
-    waiting_start: bool,
+    tts_holds_navi: bool,
+    focus_nudged: bool,
+    // A pending maneuver invalidates the replay cache, but the last sent
+    // card remains visible until a hide, STOP or route end.
     latest: Option<NextTurn>,
     sent: Option<(Instant, NextTurn)>,
-    last_show: Option<Instant>,
     due: Option<Instant>,
 }
 
 impl HudState {
     fn active(&self) -> bool {
-        self.route.is_some() || self.tts
-    }
-
-    fn record_raise(&mut self, now: Instant) {
-        self.unused_raise = Some(now);
-        self.waiting_start = true;
-    }
-
-    fn raise(&mut self, now: Instant) -> SessionAction {
-        self.record_raise(now);
-        SessionAction::SetNaviModule(NavigationStatus::Running)
+        self.route.is_some() || self.tts_holds_navi
     }
 
     fn set_route(&mut self, route: Option<RouteId>) {
         if self.route != route {
             self.clear_turn();
+            self.focus_nudged = false;
             self.route = route;
         }
     }
@@ -67,26 +57,29 @@ impl HudState {
     fn clear_turn(&mut self) {
         self.latest = None;
         self.sent = None;
-        self.last_show = None;
         self.due = None;
     }
 
-    fn send_turn(&mut self, now: Instant, force_show: bool) -> Vec<SessionAction> {
-        self.due = None;
-        self.waiting_start = false;
+    fn send_turn(&mut self, now: Instant, config: Hud) -> Vec<SessionAction> {
         let Some(mut turn) = self.latest.clone() else {
             return Vec::new();
         };
-        if force_show {
+        let mut actions = Vec::new();
+        // Honda Swift Session.nudgeNavigationFocus: reacquire focus once per
+        // route before SHOW. A START echo must not trigger another nudge.
+        if !self.focus_nudged {
+            self.focus_nudged = true;
+            actions.push(SessionAction::SetNaviModule(NavigationStatus::Running));
+        }
+        let show = self.sent.is_none();
+        self.sent = Some((now, turn.clone()));
+        self.due = Some(now + config.keepalive_interval);
+        if show {
             turn.action = 1;
         }
-        if turn.action == 1 {
-            self.last_show = Some(now);
-            self.unused_raise = None;
-        }
-        self.sent = Some((now, turn.clone()));
         turn.road_name = honda::cluster_road(&turn.road_name, turn.next_turn);
-        vec![SessionAction::SendNextTurn(turn)]
+        actions.push(SessionAction::SendNextTurn(turn));
+        actions
     }
 
     fn update_turn(
@@ -99,66 +92,39 @@ impl HudState {
     ) -> Vec<SessionAction> {
         let was_active = self.active();
         self.set_route(Some(route));
-        // HeadSwap AaMeta.NEW_TURN_JUMP_M treats a 40 m increase as a new maneuver.
-        let same = self.latest.as_ref().is_some_and(|last| {
-            last.next_turn == turn.next_turn
-                && last.road_name == turn.road_name
-                && turn
-                    .remaining_distance
-                    .saturating_sub(last.remaining_distance)
-                    < 40
-        });
-        let update = same && turn.action == 2;
-        if !same
-            || self
-                .last_show
-                .is_some_and(|at| now >= at + config.rearm_after)
-        {
-            turn.action = 1;
-        }
-        self.latest = Some(turn);
         let mut actions = Vec::new();
         if !was_active {
-            actions.push(self.raise(now));
+            actions.push(SessionAction::SetNaviModule(NavigationStatus::Running));
         }
+        // Compare content independently of the host's SHOW/UPDATE choice.
+        turn.action = 2;
+        let previous = self.latest.replace(turn);
         if !subscribed {
             return actions;
         }
-        if self.waiting_start {
-            let due = self.unused_raise.unwrap() + config.resubscribe_timeout;
-            if now < due {
-                self.due = Some(due);
+        if let (Some(previous), Some((at, sent))) = (previous, &self.sent) {
+            let current = self.latest.as_ref().unwrap();
+            let interval = if current == sent {
+                config.keepalive_interval
+            } else if previous.next_turn == current.next_turn
+                && previous.road_name == current.road_name
+                && current
+                    .remaining_distance
+                    .saturating_sub(previous.remaining_distance)
+                    < 40
+            {
+                // HeadSwap's 40 m jump bypasses distance throttling only.
+                config.update_interval
+            } else {
+                Duration::ZERO
+            };
+            if now < *at + interval {
+                self.due = Some(*at + interval);
                 return actions;
             }
         }
-        if let Some((sent, last)) = self
-            .sent
-            .as_ref()
-            .filter(|(at, _)| now < *at + config.rearm_after)
-        {
-            // AaMeta.NAVI_KEEPALIVE_MS allows an unchanged turn through every five seconds.
-            if self.latest.as_ref() == Some(last) && now < *sent + Duration::from_secs(5) {
-                self.due = None;
-                return Vec::new();
-            }
-            if update && now < *sent + config.update_interval {
-                self.due = Some(*sent + config.update_interval);
-                return Vec::new();
-            }
-            return self.send_turn(now, false);
-        }
-        // AaBridge.NAVI_REARM_FRESH_MS avoids toggling NAVI twice before the first SHOW.
-        if self
-            .unused_raise
-            .is_some_and(|at| now < at + Duration::from_secs(5))
-        {
-            return self.send_turn(now, true);
-        }
-        self.due = Some(now + config.resubscribe_timeout);
-        vec![
-            SessionAction::SetNaviModule(NavigationStatus::Idle),
-            self.raise(now),
-        ]
+        actions.extend(self.send_turn(now, config));
+        actions
     }
 }
 
@@ -235,6 +201,10 @@ impl SessionBehavior for ProfileBehavior {
 
     fn carlife_music(&self) -> bool {
         !(self.profile.channel == Some(honda::CHANNEL_20772104) && self.bluetooth_music)
+    }
+
+    fn media_max_age(&self) -> Option<Duration> {
+        self.profile.media_max_age
     }
 
     fn vr_running_reported(&mut self, now: Instant) {
@@ -343,10 +313,10 @@ impl SessionBehavior for ProfileBehavior {
         use HostNavigation::*;
         use SessionEvent::*;
 
-        // HeadSwap@8297ac0 AaBridge.routeNavi / releaseTtsNavi share NAVI between route
-        // and prompt. Locally we carry both across identification and wait for the NAVI
-        // write before Ch4 INIT instead of using the upstream fixed delay.
-        let was_active = self.hud.route.is_some() || (self.profile.hud.is_some() && self.hud.tts);
+        // Carry prompts across late identification so Ch4 can acquire NAVI
+        // on a head unit that needs it.
+        let was_active =
+            self.hud.route.is_some() || (self.profile.hud.is_some() && self.hud.tts_holds_navi);
         if let ChannelId(channel) = &event {
             let profile = resolve(channel.as_deref());
             if profile != self.profile {
@@ -360,12 +330,12 @@ impl SessionBehavior for ProfileBehavior {
         let mut actions = Vec::new();
         match &event {
             Host(RouteStarted(route)) => self.hud.set_route(Some(*route)),
-            Host(RouteEnded(_) | SourceChanged) => {
-                // HeadSwap@8297ac0 AaMeta.endRoute clears the arrow even while TTS holds NAVI.
-                if self.profile.hud.is_some()
-                    && self.hud.sent.is_some()
-                    && self.standard.tbt_active()
-                {
+            Host(RouteEnded(_) | SourceChanged)
+                if self.profile.hud.is_some() && self.hud.route.is_some() =>
+            {
+                // Honda Swift Session.announceNavigationStopped hides before STOP.
+                // Ch4 can finish independently and must not send IDLE afterwards.
+                if self.hud.sent.is_some() && self.standard.tbt_active() {
                     actions.push(SessionAction::SendNextTurn(NextTurn {
                         action: 3,
                         next_turn: 24,
@@ -375,24 +345,18 @@ impl SessionBehavior for ProfileBehavior {
                         detail: TurnDetail::TimeSeconds(0),
                     }));
                 }
-                self.hud.set_route(None);
+                self.hud = HudState::default();
+                actions.push(SessionAction::SetNaviModule(NavigationStatus::Stopped));
+                return actions;
             }
-            TtsStarting => self.hud.tts = true,
-            TtsEnded => self.hud.tts = false,
+            Host(RouteEnded(_) | SourceChanged) => self.hud.set_route(None),
+            TtsStarting => self.hud.tts_holds_navi = true,
+            TtsEnded => self.hud.tts_holds_navi = false,
             _ => {}
         }
         let Some(config) = self.profile.hud else {
-            match &event {
-                ChannelId(_) if was_active && self.hud.route.is_none() => {
-                    return vec![SessionAction::SetNaviModule(NavigationStatus::Idle)];
-                }
-                Host(RouteStarted(_)) => self.hud.record_raise(now),
-                TbtSubscription(true) => self.hud.waiting_start = false,
-                Host(TurnChanged(_, turn)) if turn.action == 1 && self.standard.tbt_active() => {
-                    self.hud.waiting_start = false;
-                    self.hud.unused_raise = None;
-                }
-                _ => {}
+            if matches!(event, ChannelId(_)) && was_active && self.hud.route.is_none() {
+                return vec![SessionAction::SetNaviModule(NavigationStatus::Idle)];
             }
             return self.standard.on_event(now, event);
         };
@@ -402,28 +366,37 @@ impl SessionBehavior for ProfileBehavior {
                     .hud
                     .update_turn(now, config, self.standard.tbt_active(), route, turn);
             }
+            Host(TurnPending(route)) => {
+                if self.hud.route == Some(route) {
+                    self.hud.latest = None;
+                    self.hud.due = None;
+                }
+                return Vec::new();
+            }
             Host(TurnHidden(_) | TurnChanged(..)) => {
                 self.hud.clear_turn();
                 return self.standard.on_event(now, event);
             }
             TbtSubscription(active) => {
                 let actions = self.standard.on_event(now, event);
-                if active {
-                    return self.hud.send_turn(now, true);
+                if !active {
+                    self.hud.sent = None;
+                    self.hud.due = None;
+                } else if self.hud.sent.is_none() {
+                    return self.hud.send_turn(now, config);
                 }
-                self.hud.due = None;
                 return actions;
             }
             Tick { .. } if self.hud.due.is_some_and(|at| at <= now) => {
                 let mut actions = self.standard.on_event(now, event);
-                actions.extend(self.hud.send_turn(now, self.hud.waiting_start));
+                actions.extend(self.hud.send_turn(now, config));
                 return actions;
             }
             Host(_) | ChannelId(_) | TtsStarting | TtsEnded => {}
             _ => return self.standard.on_event(now, event),
         }
         if !was_active && self.hud.active() {
-            actions.push(self.hud.raise(now));
+            actions.push(SessionAction::SetNaviModule(NavigationStatus::Running));
         } else if was_active && !self.hud.active() {
             self.hud = HudState::default();
             actions.push(SessionAction::SetNaviModule(NavigationStatus::Idle));

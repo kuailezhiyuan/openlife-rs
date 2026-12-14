@@ -9,11 +9,28 @@ use std::time::{Duration, Instant};
 fn only_the_exact_channel_selects_the_honda_unit() {
     assert_eq!(honda::base(), Profile::generic());
     assert_eq!(Profile::generic().channel, None);
+    assert_eq!(Profile::generic().media_max_age, None);
     assert_eq!(honda::hu_20772104().channel, Some("20772104"));
+    assert_eq!(
+        honda::hu_20772104().media_max_age,
+        Some(Duration::from_millis(300))
+    );
     assert_eq!(resolve(Some("20772104")), honda::hu_20772104());
     for channel in [None, Some(""), Some("20772105"), Some("20772104 ")] {
         assert_eq!(resolve(channel), Profile::generic());
     }
+}
+
+#[test]
+fn music_expiry_follows_channel_changes_and_resets_on_reconnect() {
+    let mut behavior = ProfileBehavior::new(Default::default());
+    let limit = Some(Duration::from_millis(300));
+    for (channel, age) in [("20772104", limit), ("20772105", None), ("20772104", limit)] {
+        behavior.on_event(Instant::now(), ChannelId(Some(channel.into())));
+        assert_eq!(behavior.media_max_age(), age);
+    }
+    let reconnected = ProfileBehavior::new(Default::default());
+    assert_eq!(reconnected.media_max_age(), None);
 }
 
 #[test]

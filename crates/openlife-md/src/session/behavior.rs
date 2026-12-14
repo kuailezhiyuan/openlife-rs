@@ -14,6 +14,9 @@ pub struct RouteId(pub u64);
 pub enum HostNavigation {
     RouteStarted(RouteId),
     TurnChanged(RouteId, NextTurn),
+    /// The next maneuver is incomplete. Keep the current display but stop
+    /// refreshing or replaying its contents until the host supplies a turn.
+    TurnPending(RouteId),
     TurnHidden(RouteId),
     RouteEnded(RouteId),
     SourceChanged,
@@ -23,6 +26,7 @@ pub enum HostNavigation {
 pub enum NavigationStatus {
     Idle,
     Running,
+    Stopped,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -122,6 +126,11 @@ pub trait SessionBehavior: Send {
     /// When disabled, keep MUSIC idle and Ch3 silent. Metadata is independent.
     fn carlife_music(&self) -> bool {
         true
+    }
+
+    /// Maximum time a music PCM packet may wait before dispatch. Format and Ended never expire.
+    fn media_max_age(&self) -> Option<Duration> {
+        None
     }
 
     /// Expand one assistant intent into ordered, individually confirmed writes.

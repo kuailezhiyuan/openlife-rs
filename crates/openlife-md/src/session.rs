@@ -19,7 +19,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, FixedOffset, SecondsFormat};
-use futures_util::{stream, StreamExt};
+use futures_util::{future::Either, stream, StreamExt};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
@@ -152,7 +152,7 @@ pub(crate) async fn serve(
     }
     let feeds = Feeds {
         outlet,
-        media: video.as_ref().and_then(|_| outlet.take_media()),
+        media: video.as_ref().and_then(|_| outlet.take_session_media()),
         navi: video.as_ref().and_then(|_| outlet.take_navi()),
         voice: video.as_ref().and_then(|_| outlet.take_voice()),
         playing: video.as_ref().and_then(|_| outlet.take_playing()),
@@ -240,6 +240,9 @@ pub(crate) async fn serve(
     // still has a song playing behind the panel.
     let mut progress_at = Instant::now() + PROGRESS_PERIOD;
     const INPUT_QUOTA: usize = 8;
+    let mut incoming_run = 0;
+    let mut prefer_navi = true;
+    let mut prefer_music = true;
     let mut incoming_due = 0;
     let mut host_due = 0;
     let mut inbound_while_waiting = 0;
@@ -282,11 +285,22 @@ pub(crate) async fn serve(
         }
         // A queued host cancellation is still ahead of Tick while the
         // preceding FIFO write is pending. Its completion wakes this loop.
-        let defer_tick = !poll_host
-            && session.up
-            && host_due < INPUT_QUOTA
-            && (waiting_host.is_some() || !session.host_rx.is_empty());
+        let host_waiting = waiting_host.is_some() || !session.host_rx.is_empty();
+        let defer_tick = !poll_host && session.up && host_due < INPUT_QUOTA && host_waiting;
+        // Continuous HU input must yield to outgoing feeds. A queued host
+        // command or due Tick has its own STOP budget above and stays first.
+        let yield_input =
+            incoming_run == INPUT_QUOTA && !(poll_host && host_waiting) && (!due || defer_tick);
+        if incoming_run == INPUT_QUOTA {
+            incoming_run = 0;
+        }
+        let allow_video = session.writes.idr.is_none();
+        let allow_music = session.writes.media.is_none();
+        let allow_navi =
+            session.writes.tts_end.is_none() && !matches!(session.prompt, Prompt::Buffered { .. });
+        let allow_voice = !host_voice && !assistant_active && session.writes.audio.is_none();
         tokio::select! {
+            biased;
             changed = session.streaming.changed() => {
                 changed.context("screen stream publisher disconnected")?;
                 session.observe_stream().await?;
@@ -301,7 +315,7 @@ pub(crate) async fn serve(
                     written = Pending::finish(&mut session.writes.module) => Dispatch::ModuleWritten(written),
                     written = Pending::finish(&mut session.writes.tts_end) => Dispatch::PromptEnded(written),
                     _ = wait_until(modules_due) => Dispatch::ModulesDue,
-                    arriving = incoming.next(), if (defer_tick || incoming_due < INPUT_QUOTA) && (!poll_host || inbound_while_waiting < INPUT_QUOTA) => Dispatch::Incoming(arriving),
+                    arriving = incoming.next(), if !yield_input && (defer_tick || incoming_due < INPUT_QUOTA) && (!poll_host || inbound_while_waiting < INPUT_QUOTA) => Dispatch::Incoming(arriving),
                     command = async {
                         match waiting_host.take() {
                             Some(command) => Some(command),
@@ -341,6 +355,7 @@ pub(crate) async fn serve(
                     session.dispatch(SessionEvent::Ready).await?;
                 }
                 Dispatch::Incoming(Some(Ok(chunk))) => {
+                    incoming_run += 1;
                     incoming_due += usize::from(due);
                     if poll_host && (waiting_host.is_some() || !session.host_rx.is_empty()) {
                         inbound_while_waiting += 1;
@@ -384,8 +399,8 @@ pub(crate) async fn serve(
                     }
                 }
             },
-            // TCP admission is not a completed write. Keep the confirmation
-            // in this loop so a slow video socket cannot block other channels.
+            // Confirm TCP writes independently so a slow socket blocks only its lane.
+            written = Pending::finish(&mut session.writes.media) => written?,
             written = Pending::finish(&mut session.writes.idr) => {
                 let video = feeds.video.as_ref().expect("IDR requires a video queue");
                 if let Some(covers_loss) = video.confirm_idr(written?) {
@@ -393,14 +408,6 @@ pub(crate) async fn serve(
                     if covers_loss {
                         session.dispatch(SessionEvent::VideoIdrSent).await?;
                     }
-                }
-            }
-            (generation, frame) = recv_video(&mut feeds.video), if session.writes.idr.is_none() => {
-                if session.streaming.has_changed()? {
-                    session.observe_stream().await?;
-                }
-                if outlet.video_generation() == generation {
-                    session.writes.idr = session.send_video(frame).await?.map(|write| Pending::idr(write, generation));
                 }
             }
             // A picture the queue had no room for went, so the ones behind it
@@ -412,39 +419,8 @@ pub(crate) async fn serve(
                     session.request_keyframe(KeyframeReason::QueueDrop).await?;
                 }
             }
-            // The phone's sound, on the media channel. Written as it arrives,
-            // like the pictures and for the same reason: the phone is what
-            // decides when it plays.
-            item = recv_feed(&mut feeds.media) => match item {
-                Some(item) => {
-                    session.send_media(item).await?;
-                }
-                // The CarPlay side has gone; there is nothing left to play.
-                None => feeds.media = None,
-            },
-            // The prompt, on the channel the car keeps for speech. Written as it
-            // arrives for the same reason as the music, but the end of it is
-            // also decided here: see `TTS_IDLE`.
-            item = recv_feed(&mut feeds.navi), if session.writes.tts_end.is_none() && !matches!(session.prompt, Prompt::Buffered { .. }) => match item {
-                Some(item) => session.send_navi(item).await?,
-                None => feeds.navi = None,
-            },
-            _ = wait_until(prompt_idle) => session.close_navi().await?,
-            // The voice channel: what the assistant says, and what the other end
-            // of a call says. Written as it arrives, like the three above —
-            // there is no idle timeout, because silence in a call is silence.
-            item = recv_feed(&mut feeds.voice), if !host_voice && !assistant_active && session.writes.audio.is_none() => match item {
-                Some(item) => {
-                    session.send_voice(item).await?;
-                }
-                // The CarPlay side has gone; there is nothing left to say.
-                None => feeds.voice = None,
-            },
-            // What the phone is playing, on the command channel. Written as it
-            // arrives, like the three above: the phone is what decides when the
-            // song changes, and what the car is told is the whole of what is
-            // known, so a message says only what the phone has said.
-            said = recv_feed(&mut feeds.playing) => match said {
+            // Track changes and playback controls use the command lane.
+            said = recv_feed(feeds.playing.as_mut()) => match said {
                 Some(item) => {
                     session.send_playing(item).await?;
                 }
@@ -475,6 +451,54 @@ pub(crate) async fn serve(
                 probed = true;
                 session.probe().await?;
             }
+            // P2L gives speech priority over bulk traffic. Let Ch4 and
+            // ordinary Ch5 both progress even when the other stays ready.
+            speech = next_pair(
+                recv_prompt(feeds.navi.as_mut().filter(|_| allow_navi), prompt_idle),
+                recv_feed(feeds.voice.as_mut().filter(|_| allow_voice)),
+                prefer_navi,
+            ) => match speech {
+                Either::Left(Some(item)) => {
+                    prefer_navi = false;
+                    session.send_navi(item).await?;
+                }
+                Either::Right(Some(item)) => {
+                    prefer_navi = true;
+                    session.send_voice(item).await?;
+                }
+                Either::Left(None) => feeds.navi = None,
+                Either::Right(None) => feeds.voice = None,
+            },
+            // Box MdMain.writeLoop: alternate music and video, polling
+            // control and speech again before each new selection.
+            next = next_pair(
+                recv_feed(feeds.media.as_mut().filter(|_| allow_music)),
+                recv_video(feeds.video.as_ref().filter(|_| allow_video)),
+                prefer_music,
+            ) => match next {
+                Either::Left(Some((queued_at, item))) => {
+                    let max_age = session.behavior.media_max_age();
+                    // A discarded packet does not consume music's turn.
+                    if matches!(item, Media::Pcm { .. }) && max_age.is_some_and(|limit| queued_at.elapsed() > limit) {
+                        tracing::debug!(age_ms = queued_at.elapsed().as_millis(), "carlife.media_expired");
+                        continue;
+                    }
+                    prefer_music = false;
+                    session.send_media(item, max_age.is_some()).await?;
+                }
+                Either::Left(None) => feeds.media = None,
+                Either::Right((generation, frame)) => {
+                    if session.streaming.has_changed()? {
+                        session.observe_stream().await?;
+                    }
+                    if outlet.video_generation() == generation {
+                        prefer_music = true;
+                        session.writes.idr = session.send_video(frame).await?.map(|write| Pending::idr(write, generation));
+                    }
+                }
+            },
+            // Nothing else was ready. Resume reading the HU immediately.
+            _ = std::future::ready(()), if yield_input => {}
         }
     }
 }
@@ -484,7 +508,7 @@ pub(crate) async fn serve(
 struct Feeds<'a> {
     outlet: &'a crate::outlet::Outlet,
     video: Option<Arc<Video>>,
-    media: Option<mpsc::Receiver<Media>>,
+    media: Option<mpsc::Receiver<(Instant, Media)>>,
     navi: Option<mpsc::Receiver<Navi>>,
     voice: Option<mpsc::Receiver<Voice>>,
     playing: Option<mpsc::Receiver<NowPlaying>>,
@@ -493,7 +517,7 @@ struct Feeds<'a> {
 impl Drop for Feeds<'_> {
     fn drop(&mut self) {
         if let Some(rx) = self.media.take() {
-            self.outlet.return_media(rx);
+            self.outlet.release_media(rx);
         }
         if let Some(rx) = self.navi.take() {
             self.outlet.return_navi(rx);
@@ -627,17 +651,47 @@ fn listed(modules: &[i32]) -> String {
     out
 }
 
-/// The next picture from the CarPlay side, or never if there is no CarPlay
-/// side. Waiting on a future that never resolves is what keeps the branch out of
-/// the way without a second code path in the loop.
-async fn recv_video(video: &mut Option<Arc<Video>>) -> (usize, Frame) {
+/// Poll the preferred lane first without waiting for it or prefetching
+/// from the other lane. Only the selected item leaves its queue.
+async fn next_pair<A, B>(
+    left: impl std::future::Future<Output = A>,
+    right: impl std::future::Future<Output = B>,
+    prefer_left: bool,
+) -> Either<A, B> {
+    if prefer_left {
+        tokio::select! {
+            biased;
+            item = left => Either::Left(item),
+            item = right => Either::Right(item),
+        }
+    } else {
+        tokio::select! {
+            biased;
+            item = right => Either::Right(item),
+            item = left => Either::Left(item),
+        }
+    }
+}
+
+async fn recv_prompt(
+    feed: Option<&mut mpsc::Receiver<Navi>>,
+    idle: Option<Instant>,
+) -> Option<Navi> {
+    tokio::select! {
+        biased;
+        item = recv_feed(feed) => item,
+        _ = wait_until(idle) => Some(Navi::Ended),
+    }
+}
+
+async fn recv_video(video: Option<&Arc<Video>>) -> (usize, Frame) {
     match video {
         Some(video) => video.recv_tagged().await,
         None => std::future::pending().await,
     }
 }
 
-/// The same, for a request the video queue made when it had to drop a picture.
+/// Wait for a request the video queue made when it had to drop a picture.
 /// The counter is watched rather than the drops: two in one burst are one
 /// request, and `request_keyframe` is what decides whether to act on it.
 async fn keyframe_requested(requests: &mut Option<watch::Receiver<u64>>) {
@@ -652,7 +706,7 @@ async fn keyframe_requested(requests: &mut Option<watch::Receiver<u64>>) {
 }
 
 /// An unclaimed feed stays out of the select loop.
-async fn recv_feed<T>(feed: &mut Option<mpsc::Receiver<T>>) -> Option<T> {
+async fn recv_feed<T>(feed: Option<&mut mpsc::Receiver<T>>) -> Option<T> {
     match feed {
         Some(rx) => rx.recv().await,
         None => std::future::pending().await,
@@ -1741,7 +1795,7 @@ impl<W: Sender> Session<'_, W> {
     /// same player announced twice, and says nothing: a stream that opens after
     /// a silence — which is every start, since the silence put the format down —
     /// is the case this is here for.
-    async fn send_media(&mut self, item: Media) -> Result<()> {
+    async fn send_media(&mut self, item: Media, confirm_pcm: bool) -> Result<()> {
         if !self.behavior.carlife_music() {
             self.media_format = None;
             self.media_streaming = false;
@@ -1774,7 +1828,20 @@ impl<W: Sender> Session<'_, W> {
                         data.len()
                     );
                 }
-                self.send_frame(MEDIA_DATA, timestamp_ms, &data).await
+                // Keep waiting PCM in the timed queue, not behind a stalled
+                // TCP write. USB already completes a whole packet inline.
+                if !confirm_pcm {
+                    return self.send_frame(MEDIA_DATA, timestamp_ms, &data).await;
+                }
+                if let Some(chunk) = outgoing(MEDIA_DATA, timestamp_ms, &data) {
+                    let write = self
+                        .writer
+                        .start_confirmed(chunk)
+                        .await
+                        .context("send music PCM")?;
+                    self.writes.media = Some(Pending::media(write));
+                }
+                Ok(())
             }
             // The phone stopped playing. Saying so is what lets the car put down
             // what it took up for the stream rather than hold it over silence.
