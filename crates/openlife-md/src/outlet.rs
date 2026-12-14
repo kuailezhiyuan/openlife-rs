@@ -23,7 +23,7 @@ use openlife_proto::now_playing::NowPlaying;
 const BACKLOG: usize = 8;
 
 // Keep room for Ended and the next Format behind a full burst of PCM.
-const MEDIA_CONTROL_SLOTS: usize = 2;
+const PCM_CONTROL_SLOTS: usize = 2;
 
 /// Which drops are reported: every hundredth. One line is what says the queue
 /// is not keeping up — a line per frame says nothing a hundredth does not, and
@@ -414,8 +414,8 @@ pub struct Outlet {
 
 impl Outlet {
     pub fn new() -> Self {
-        let (media_tx, media_rx) = mpsc::channel(BACKLOG + MEDIA_CONTROL_SLOTS);
-        let (navi_tx, navi_rx) = mpsc::channel(BACKLOG);
+        let (media_tx, media_rx) = mpsc::channel(BACKLOG + PCM_CONTROL_SLOTS);
+        let (navi_tx, navi_rx) = mpsc::channel(BACKLOG + PCM_CONTROL_SLOTS);
         let (voice_tx, voice_rx) = mpsc::channel(BACKLOG);
         let (playing_tx, playing_rx) = mpsc::channel(BACKLOG);
         let (stream_tx, stream_rx) = watch::channel(false);
@@ -629,7 +629,7 @@ impl Sink {
 
     pub fn media(&self, item: Media) {
         let keep_free = match item {
-            Media::Pcm { .. } => MEDIA_CONTROL_SLOTS,
+            Media::Pcm { .. } => PCM_CONTROL_SLOTS,
             Media::Format { .. } | Media::Ended => 0,
         };
         Self::send(
@@ -643,10 +643,14 @@ impl Sink {
     }
 
     pub fn navi(&self, item: Navi) {
+        let keep_free = match item {
+            Navi::Pcm { .. } => PCM_CONTROL_SLOTS,
+            Navi::Format { .. } | Navi::Ended => 0,
+        };
         Self::send(
             &self.navi,
             item,
-            0,
+            keep_free,
             "navi",
             &self.no_navi_reader,
             &self.navi_behind,
