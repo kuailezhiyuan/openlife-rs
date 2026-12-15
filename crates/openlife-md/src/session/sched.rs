@@ -25,7 +25,7 @@ use crate::machine::{ChannelEntry, Machine};
 use crate::outlet::{Frame, Video};
 use crate::proto;
 
-pub(super) async fn serve(
+pub(crate) async fn serve(
     transport: impl Transport,
     settings: &Machine,
     auth: Option<auth::Signer>,

@@ -63,6 +63,4 @@ impl<W: Sender> Session<'_, W> {
         }
         Ok(())
     }
-
-    // A call and an assistant share the same confirmed microphone and VR writes.
 }

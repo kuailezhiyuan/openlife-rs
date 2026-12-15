@@ -46,7 +46,7 @@ use call::Calls;
 use music::position_at;
 use music::Playhead;
 use panel::TouchParser;
-use sched::serve;
+pub(crate) use sched::serve;
 use writes::Writes;
 
 use crate::link::{Location, Ports, SessionState};
