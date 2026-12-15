@@ -10,8 +10,9 @@ use axum::{
     Router,
 };
 use openlife_hu::{
-    usb::{connect_with, connect_with_retry, AoaIdentity, ReconnectPolicy, UsbConfig},
-    Command, Config, Event,
+    probe::{DialectSelection, ProbeAction, ProbeEvidence, ProbeProgress, RoundEnd},
+    usb::{connect_with, connect_with_retry, ReconnectPolicy, UsbConfig},
+    Command, Config, Event, HandshakeDialect,
 };
 use openlife_proto::{
     frame, names::ServiceType, proto::MobileIdentity, service::*,
@@ -37,7 +38,6 @@ enum Target {
     Usb {
         serial: Option<String>,
         allow_aoa_switch: bool,
-        baidu_identity: bool,
         retry: bool,
         strict_auth: bool,
         trace: bool,
@@ -80,29 +80,23 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Target> {
         Some("--usb") => {
             let mut serial = None;
             let mut allow_aoa_switch = false;
-            let mut baidu_identity = false;
             let mut retry = false;
             for &arg in &filtered[1..] {
                 match arg {
                     "--aoa" => allow_aoa_switch = true,
-                    "--aoa-baidu" => {
-                        allow_aoa_switch = true;
-                        baidu_identity = true;
-                    }
                     "--retry" => retry = true,
                     s if !s.starts_with('-') && !s.is_empty() && serial.is_none() => {
                         serial = Some(s.to_owned());
                         allow_aoa_switch = true;
                     }
                     _ => bail!(
-                        "usage: openlife-hu-web (--usb [SERIAL] [--aoa|--aoa-baidu] [--retry] | --host IP | --discover) [--lenient-auth] [--trace]"
+                        "usage: openlife-hu-web (--usb [SERIAL] [--aoa] [--retry] | --host IP | --discover) [--lenient-auth] [--trace]"
                     ),
                 }
             }
             Ok(Target::Usb {
                 serial,
                 allow_aoa_switch,
-                baidu_identity,
                 retry,
                 strict_auth,
                 trace,
@@ -115,7 +109,7 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Target> {
         }),
         Some("--discover") if filtered.len() == 1 => Ok(Target::Discover { strict_auth, trace }),
         _ => bail!(
-            "usage: openlife-hu-web (--usb [SERIAL] [--aoa|--aoa-baidu] [--retry] | --host IP | --discover) [--lenient-auth] [--trace]"
+            "usage: openlife-hu-web (--usb [SERIAL] [--aoa] [--retry] | --host IP | --discover) [--lenient-auth] [--trace]"
         ),
     }
 }
@@ -161,15 +155,12 @@ async fn upgrade(
     ) {
         return StatusCode::FORBIDDEN.into_response();
     }
-    let version = match query.version.as_str() {
-        "2.0" => (2, 0),
-        "3.0" => (3, 0),
-        "4.2" => (4, 2),
-        _ => return StatusCode::BAD_REQUEST.into_response(),
+    let Some(profile) = parse_profile(query.version.as_str()) else {
+        return StatusCode::BAD_REQUEST.into_response();
     };
     ws.max_message_size(4096)
         .on_upgrade(move |mut socket| async move {
-            let result = connect(&mut socket, &target, version).await;
+            let result = connect(&mut socket, &target, profile).await;
             if let Err(e) = result {
                 eprintln!("HU session: {e:#}");
                 if let Err(send) = socket
@@ -184,7 +175,95 @@ async fn upgrade(
         })
 }
 
-async fn connect(ws: &mut WebSocket, target: &Mutex<Target>, version: (i32, i32)) -> Result<()> {
+type Profile = ((i32, i32), HandshakeDialect, &'static [(&'static str, i32)]);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RequestedProfile {
+    Auto,
+    Fixed(Profile),
+}
+
+const PLAIN_FEATURES: &[(&str, i32)] = &[("MULTI_TOUCH", 1), ("CONTENT_ENCRYPTION", 0)];
+const ENCRYPTED_FEATURES: &[(&str, i32)] = &[("MULTI_TOUCH", 1), ("CONTENT_ENCRYPTION", 1)];
+
+fn parse_profile(version: &str) -> Option<RequestedProfile> {
+    match version {
+        "auto" => Some(RequestedProfile::Auto),
+        "2.0" => Some(RequestedProfile::Fixed((
+            (2, 0),
+            HandshakeDialect::Standard,
+            PLAIN_FEATURES,
+        ))),
+        "3.0" => Some(RequestedProfile::Fixed((
+            (3, 0),
+            HandshakeDialect::Standard,
+            PLAIN_FEATURES,
+        ))),
+        "3.0-plain" => Some(RequestedProfile::Fixed((
+            (3, 0),
+            HandshakeDialect::SystemPlain30,
+            PLAIN_FEATURES,
+        ))),
+        "3.2" => Some(RequestedProfile::Fixed((
+            (3, 2),
+            HandshakeDialect::SystemPlain32,
+            PLAIN_FEATURES,
+        ))),
+        "4.1" => Some(RequestedProfile::Fixed((
+            (4, 1),
+            HandshakeDialect::CarWithEncrypted41,
+            ENCRYPTED_FEATURES,
+        ))),
+        "4.2" => Some(RequestedProfile::Fixed((
+            (4, 2),
+            HandshakeDialect::Standard,
+            PLAIN_FEATURES,
+        ))),
+        _ => None,
+    }
+}
+
+fn build_features(
+    base: &'static [(&'static str, i32)],
+    is_usb: bool,
+) -> Vec<(&'static str, i32)> {
+    let mut features = base.to_vec();
+    features.push(("I_FRAME_INTERVAL", 300));
+    if is_usb {
+        features.push(("USB_MTU", 16384));
+        features.push(("CONNECT_TYPE", 2));
+    } else {
+        features.push(("CONNECT_TYPE", 5));
+    }
+    features
+}
+
+fn next_auto_probe_delay(
+    selection: &mut DialectSelection,
+    tried: &mut Vec<HandshakeDialect>,
+    evidence: ProbeEvidence,
+    cause: RoundEnd,
+) -> Option<Duration> {
+    if cause == RoundEnd::Transport || evidence.video_sync {
+        return None;
+    }
+    match selection.on_round_ended(evidence, cause) {
+        ProbeAction::Retry {
+            delay,
+            switched: true,
+        } if !tried.contains(&selection.current()) => {
+            tried.push(selection.current());
+            Some(delay)
+        }
+        _ => None,
+    }
+}
+
+async fn connect(
+    ws: &mut WebSocket,
+    target: &Mutex<Target>,
+    requested: RequestedProfile,
+) -> Result<()> {
     let target = timeout(Duration::from_secs(2), target.lock())
         .await
         .context("设备被其他页面占用")?;
@@ -197,58 +276,136 @@ async fn connect(ws: &mut WebSocket, target: &Mutex<Target>, version: (i32, i32)
         }
         | Target::Discover { strict_auth, trace } => (*strict_auth, *trace),
     };
-    let config = Config {
-        version,
-        resume_usb: matches!(*target, Target::Usb { .. }),
-        strict_auth,
-        features: &[("MULTI_TOUCH", 1), ("CONTENT_ENCRYPTION", 0)],
-        ..Config::default()
+    let is_usb = matches!(*target, Target::Usb { .. });
+    let mut selection = match requested {
+        RequestedProfile::Auto => DialectSelection::new(true, HandshakeDialect::CarWithEncrypted41),
+        RequestedProfile::Fixed((_, dialect, _)) => DialectSelection::new(false, dialect),
     };
-    eprintln!("Connecting {}.{}", version.0, version.1);
-    match &*target {
-        Target::Usb {
-            serial,
-            allow_aoa_switch,
-            baidu_identity,
-            retry,
-            ..
-        } => {
-            let usb_config = UsbConfig {
-                serial: serial.clone(),
-                allow_aoa_switch: *allow_aoa_switch,
-                identity: if *baidu_identity {
-                    AoaIdentity::baidu()
+    let mut tried = vec![selection.current()];
+    let progress = Arc::new(ProbeProgress::default());
+
+    loop {
+        progress.reset();
+        let (version, dialect, base_features) = match requested {
+            RequestedProfile::Auto => (
+                selection.version(),
+                selection.current(),
+                if selection.content_encryption() {
+                    ENCRYPTED_FEATURES
                 } else {
-                    AoaIdentity::default()
+                    PLAIN_FEATURES
                 },
-                ..UsbConfig::default()
-            };
-            let transport = if *retry {
-                let policy = ReconnectPolicy {
-                    max_attempts: Some(15),
-                    ..ReconnectPolicy::default()
-                };
-                connect_with_retry(&policy, || connect_with(usb_config.clone())).await?
+            ),
+            RequestedProfile::Fixed(profile) => profile,
+        };
+        let features = build_features(base_features, is_usb);
+        let config = Config {
+            version,
+            dialect,
+            resume_usb: is_usb,
+            strict_auth,
+            features: &features,
+            timeout: if is_usb {
+                Duration::from_secs(20)
             } else {
-                connect_with(usb_config).await?
-            };
-            bridge(ws, TracingTransport::new(transport, trace), config).await
-        }
-        Target::Tcp { ip, .. } => {
-            let transport =
-                openlife_tcp::connect(openlife_tcp::default_addresses(*ip), Duration::from_secs(5))
-                    .await?;
-            bridge(ws, TracingTransport::new(transport, trace), config).await
-        }
-        Target::Discover { .. } => {
-            let ip = timeout(Duration::from_secs(10), discover_host())
+                Config::default().timeout
+            },
+            probe: Some(Arc::clone(&progress)),
+            ..Config::default()
+        };
+        eprintln!("Connecting {}.{} ({dialect:?})", version.0, version.1);
+        let result = match &*target {
+            Target::Usb {
+                serial,
+                allow_aoa_switch,
+                retry,
+                ..
+            } => {
+                let usb_config = UsbConfig {
+                    serial: serial.clone(),
+                    allow_aoa_switch: *allow_aoa_switch,
+                    ..UsbConfig::default()
+                };
+                let transport = if *retry {
+                    let policy = ReconnectPolicy {
+                        max_attempts: Some(15),
+                        ..ReconnectPolicy::default()
+                    };
+                    connect_with_retry(&policy, || connect_with(usb_config.clone())).await
+                } else {
+                    connect_with(usb_config).await
+                };
+                match transport {
+                    Ok(transport) => bridge(ws, TracingTransport::new(transport, trace), config)
+                        .await
+                        .map_err(|err| (err, None)),
+                    Err(err) => Err((err, Some(RoundEnd::Transport))),
+                }
+            }
+            Target::Tcp { ip, .. } => {
+                match openlife_tcp::connect(
+                    openlife_tcp::default_addresses(*ip),
+                    Duration::from_secs(5),
+                )
                 .await
-                .context("no CarlifeHost beacon on UDP 7999")??;
-            eprintln!("Discovered CarLife host at {ip}");
-            let transport =
-                openlife_tcp::connect(openlife_tcp::default_addresses(ip), Duration::from_secs(5))
-                    .await?;
-            bridge(ws, TracingTransport::new(transport, trace), config).await
+                {
+                    Ok(transport) => bridge(ws, TracingTransport::new(transport, trace), config)
+                        .await
+                        .map_err(|err| (err, None)),
+                    Err(err) => Err((err.into(), Some(RoundEnd::Transport))),
+                }
+            }
+            Target::Discover { .. } => {
+                let discovered = timeout(Duration::from_secs(10), discover_host())
+                    .await
+                    .context("no CarlifeHost beacon on UDP 7999");
+                match discovered {
+                    Ok(Ok(ip)) => {
+                        eprintln!("Discovered CarLife host at {ip}");
+                        match openlife_tcp::connect(
+                            openlife_tcp::default_addresses(ip),
+                            Duration::from_secs(5),
+                        )
+                        .await
+                        {
+                            Ok(transport) => {
+                                bridge(ws, TracingTransport::new(transport, trace), config)
+                                    .await
+                                    .map_err(|err| (err, None))
+                            }
+                            Err(err) => Err((err.into(), Some(RoundEnd::Transport))),
+                        }
+                    }
+                    Ok(Err(err)) => Err((err.into(), Some(RoundEnd::Transport))),
+                    Err(err) => Err((err, Some(RoundEnd::Transport))),
+                }
+            }
+        };
+
+        match result {
+            Ok(()) => return Ok(()),
+            Err((err, transport_cause)) => {
+                let evidence = progress.evidence();
+                let cause = transport_cause.unwrap_or(if evidence.started {
+                    RoundEnd::VideoStartup
+                } else {
+                    RoundEnd::Command
+                });
+                if let Some(delay) =
+                    next_auto_probe_delay(&mut selection, &mut tried, evidence, cause)
+                {
+                    eprintln!(
+                        "Auto dialect probe round ended ({err:#}); switching in {:.1}s -> {}.{} ({:?})",
+                        delay.as_secs_f32(),
+                        selection.version().0,
+                        selection.version().1,
+                        selection.current(),
+                    );
+                    tokio::time::sleep(delay).await;
+                } else {
+                    return Err(err);
+                }
+            }
         }
     }
 }

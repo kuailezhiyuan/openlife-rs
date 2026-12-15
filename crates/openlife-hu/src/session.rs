@@ -10,7 +10,7 @@ use openlife_proto::{
     frame, proto,
     service::*,
     transport::{Receiver, Transport},
-    Chunk, VideoEncoderInfo,
+    Chunk, ContentCipher, RsaKeyExchange, VideoEncoderInfo,
 };
 use std::{collections::VecDeque, time::Duration};
 use tokio::{
@@ -29,6 +29,13 @@ struct Session<'a, F> {
     writes: Writes,
     heartbeat: time::Interval,
     early_video: VecDeque<Event>,
+    early_mobile: Option<proto::MobileIdentity>,
+    admitted: bool,
+    encrypt_ready: bool,
+    pre_rsa: Option<(RsaKeyExchange, String)>,
+    rsa_exchange: Option<RsaKeyExchange>,
+    pending_cipher: Option<ContentCipher>,
+    decrypt_cipher: Option<ContentCipher>,
 }
 
 enum After {
@@ -51,11 +58,20 @@ pub async fn run<T: Transport>(
 ) -> Result<()> {
     video::check_video(config.video)?;
     let (reader, mut tx) = transport.split();
-    let mut retry = config.resume_usb;
-    let retry_at = Instant::now() + Duration::from_secs(2);
+    let mut pause_sent = false;
+    let mut retry_at = Instant::now() + Duration::from_millis(1500);
     let mut heartbeat = time::interval(Duration::from_secs(1));
     heartbeat.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
     let timeout = config.timeout;
+    let pre_rsa = if config.dialect == crate::HandshakeDialect::CarWithEncrypted41 {
+        Some(
+            tokio::task::spawn_blocking(|| RsaKeyExchange::generate(&mut rand::thread_rng()))
+                .await?
+                .map_err(|e| anyhow::anyhow!(e))?,
+        )
+    } else {
+        None
+    };
     let mut session = Session {
         phase: Phase::Version,
         deadline: Instant::now() + timeout,
@@ -64,6 +80,13 @@ pub async fn run<T: Transport>(
         writes: Writes::default(),
         heartbeat,
         early_video: VecDeque::new(),
+        early_mobile: None,
+        admitted: false,
+        encrypt_ready: false,
+        pre_rsa,
+        rsa_exchange: None,
+        pending_cipher: None,
+        decrypt_cipher: None,
     };
     session.version()?;
     // Keep partial reads alive across ticks and writes, including on a shared USB stream.
@@ -93,10 +116,15 @@ pub async fn run<T: Transport>(
                 _ = time::sleep_until(session.deadline), if idle && !matches!(session.phase, Phase::Paused) => {
                     anyhow::bail!("HU session timed out during {}", session.phase.name())
                 }
-                _ = time::sleep_until(retry_at), if idle && retry && matches!(session.phase, Phase::Version) => {
-                    retry = false;
-                    eprintln!("No USB version reply after 2s, retrying with PAUSE then VERSION");
-                    session.writes.send(HU_VIDEO_ENCODER_PAUSE, &[], After::Sent)?;
+                _ = time::sleep_until(retry_at), if idle && session.config.resume_usb && matches!(session.phase, Phase::Version) => {
+                    retry_at = Instant::now() + Duration::from_millis(1500);
+                    if !pause_sent {
+                        pause_sent = true;
+                        eprintln!("No USB version reply after 1.5s, retrying with PAUSE then VERSION");
+                        session.writes.send(HU_VIDEO_ENCODER_PAUSE, &[], After::Sent)?;
+                    } else {
+                        eprintln!("Waiting for phone USB accessory permission / VERSION reply, retrying VERSION");
+                    }
                     session.version()?;
                 }
                 chunk = incoming.next(), if !eof && session.early_video.len() < MAX_EARLY_VIDEO => {
@@ -124,7 +152,15 @@ pub async fn run<T: Transport>(
 impl<F: FnMut(Event)> Session<'_, F> {
     fn handle(&mut self, chunk: Chunk) -> Result<()> {
         frame::validate_inner(chunk.channel, &chunk.body).context("receive MD frame")?;
-        let msg = frame::decode(chunk.channel, &chunk.body).context("invalid MD frame")?;
+        let mut msg = frame::decode(chunk.channel, &chunk.body).context("invalid MD frame")?;
+        if let Some(cipher) = &self.decrypt_cipher {
+            // Xiaomi 4.1 encrypts CMD, VIDEO, TTS, VR, and MEDIA_INIT, while MEDIA_DATA remains raw PCM.
+            if !msg.body.is_empty() && msg.service_type != MEDIA_DATA {
+                msg.body = cipher
+                    .decrypt(&msg.body)
+                    .map_err(|e| anyhow::anyhow!("decrypt {:#x}: {e}", msg.service_type))?;
+            }
+        }
         match msg.service_type {
             service if audio::is_audio(service) => (self.emit)(Event::Audio(msg)),
             VIDEO_ENCODER_INIT_DONE => self.start(&msg.body)?,
@@ -136,10 +172,17 @@ impl<F: FnMut(Event)> Session<'_, F> {
             {
                 if matches!(self.phase, Phase::Playing) {
                     self.deadline = Instant::now() + self.config.timeout;
+                    if msg.service_type == VIDEO_DATA {
+                        if let Some(probe) = &self.config.probe {
+                            probe
+                                .video_sync
+                                .store(true, std::sync::atomic::Ordering::Relaxed);
+                        }
+                    }
                 }
                 if msg.service_type == VIDEO_DATA && !msg.body.is_empty() {
                     let event = Event::Video {
-                        timestamp_ms: msg.timestamp_ms.unwrap(),
+                        timestamp_ms: msg.timestamp_ms.context("missing video timestamp")?,
                         data: msg.body,
                     };
                     if matches!(self.phase, Phase::Playing) {
@@ -159,11 +202,13 @@ enum Phase {
     Rejecting,
     Version,
     Identity,
+    Admission32(proto::MobileIdentity),
     Challenge {
         mobile: proto::MobileIdentity,
         nonce: String,
         legal: bool,
     },
+    KeyExchange(proto::MobileIdentity),
     Init(proto::MobileIdentity),
     Starting(proto::MobileIdentity),
     Resuming,
@@ -180,7 +225,9 @@ impl Phase {
             Self::Rejecting => "authentication rejection",
             Self::Version => "version negotiation",
             Self::Identity => "MD_INFO",
+            Self::Admission32(_) => "admission",
             Self::Challenge { .. } => "authentication",
+            Self::KeyExchange(_) => "content encryption key exchange",
             Self::Init(_) | Self::Starting(_) => "video initialization",
             Self::Resuming => "video resume",
             Self::Playing => "video playback",

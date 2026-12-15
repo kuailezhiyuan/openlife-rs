@@ -1,4 +1,5 @@
 pub mod auth;
+pub mod crypto;
 pub mod frame;
 pub mod input;
 pub mod media;
@@ -13,6 +14,7 @@ pub mod transport;
 pub mod vehicle;
 
 pub use auth::Signer;
+pub use crypto::{ContentCipher, RsaKeyExchange};
 pub use frame::{Chunk, Message};
 pub use input::{InputEvent, PackedTouch, Point, PointAction, Pointer};
 pub use media::{Media, Navi, Voice};
@@ -21,7 +23,8 @@ pub use navigation::{NextTurn, NextTurnUpdate, TurnDetail};
 pub use now_playing::{NowPlaying, Position, Track};
 pub use press::{Command, TouchContact};
 pub use proto::{
-    CarGps, CarSpeed, DeviceInfo, Field, Fields, HuInfo, ModuleControl, StatisticInfo, TouchAction,
+    BtPairInfo, CarGps, CarSpeed, DeviceInfo, FeatureConfigList, Field, Fields, HuInfo,
+    MediaProgressBar, ModuleControl, NaviAssistantInfo, OilInfo, StatisticInfo, TouchAction,
     VehicleInfo, VideoEncoderInfo, MAX_ARTWORK,
 };
 pub use subscription::Subscription;

@@ -68,7 +68,6 @@ fn parses_usb_aoa_retry_and_discover_args() {
         Target::Usb {
             serial: None,
             allow_aoa_switch: true,
-            baidu_identity: false,
             retry: true,
             strict_auth: true,
             trace: false,
@@ -76,7 +75,7 @@ fn parses_usb_aoa_retry_and_discover_args() {
     );
     assert_eq!(
         parse_args(
-            ["--usb", "--aoa-baidu", "--lenient-auth", "--trace"]
+            ["--usb", "--aoa", "--lenient-auth", "--trace"]
                 .into_iter()
                 .map(String::from)
         )
@@ -84,7 +83,6 @@ fn parses_usb_aoa_retry_and_discover_args() {
         Target::Usb {
             serial: None,
             allow_aoa_switch: true,
-            baidu_identity: true,
             retry: false,
             strict_auth: false,
             trace: true,
@@ -95,7 +93,6 @@ fn parses_usb_aoa_retry_and_discover_args() {
         Target::Usb {
             serial: Some("ABC123".into()),
             allow_aoa_switch: true,
-            baidu_identity: false,
             retry: false,
             strict_auth: true,
             trace: false,
@@ -135,4 +132,90 @@ fn formats_audio_summary() {
         audio_summary(&[(44100, 2), (16000, 1), (0, 0)]),
         "MEDIA 44.1kHz/2ch · TTS 16kHz/1ch"
     );
+}
+
+#[test]
+fn parses_protocol_dialect_profiles() {
+    assert_eq!(parse_profile("auto"), Some(RequestedProfile::Auto));
+    assert_eq!(
+        parse_profile("2.0"),
+        Some(RequestedProfile::Fixed((
+            (2, 0),
+            HandshakeDialect::Standard,
+            PLAIN_FEATURES
+        )))
+    );
+    assert_eq!(
+        parse_profile("3.0-plain"),
+        Some(RequestedProfile::Fixed((
+            (3, 0),
+            HandshakeDialect::SystemPlain30,
+            PLAIN_FEATURES
+        )))
+    );
+    assert_eq!(
+        parse_profile("3.2"),
+        Some(RequestedProfile::Fixed((
+            (3, 2),
+            HandshakeDialect::SystemPlain32,
+            PLAIN_FEATURES
+        )))
+    );
+    let Some(RequestedProfile::Fixed((ver, dialect, features))) = parse_profile("4.1") else {
+        panic!("expected fixed 4.1 profile");
+    };
+    assert_eq!(ver, (4, 1));
+    assert_eq!(dialect, HandshakeDialect::CarWithEncrypted41);
+    assert!(features.contains(&("CONTENT_ENCRYPTION", 1)));
+    assert!(parse_profile("9.9").is_none());
+
+    let usb_features = build_features(features, true);
+    assert!(usb_features.contains(&("I_FRAME_INTERVAL", 300)));
+    assert!(usb_features.contains(&("USB_MTU", 16384)));
+    assert!(usb_features.contains(&("CONNECT_TYPE", 2)));
+
+    let tcp_features = build_features(features, false);
+    assert!(tcp_features.contains(&("I_FRAME_INTERVAL", 300)));
+    assert!(!tcp_features.iter().any(|(k, _)| *k == "USB_MTU"));
+    assert!(tcp_features.contains(&("CONNECT_TYPE", 5)));
+}
+
+#[test]
+fn auto_probe_stops_on_transport_video_sync_or_exhausted_dialects() {
+    use openlife_hu::probe::{DialectSelection, ProbeEvidence, RoundEnd};
+
+    let mut selection = DialectSelection::new(true, HandshakeDialect::CarWithEncrypted41);
+    let mut tried = vec![selection.current()];
+
+    assert!(next_auto_probe_delay(
+        &mut selection,
+        &mut tried,
+        ProbeEvidence::default(),
+        RoundEnd::Transport,
+    )
+    .is_none());
+
+    assert!(next_auto_probe_delay(
+        &mut selection,
+        &mut tried,
+        ProbeEvidence {
+            video_sync: true,
+            ..Default::default()
+        },
+        RoundEnd::VideoStartup,
+    )
+    .is_none());
+
+    let reject = ProbeEvidence {
+        version_rejected: true,
+        ..Default::default()
+    };
+    assert!(next_auto_probe_delay(&mut selection, &mut tried, reject, RoundEnd::Command).is_some());
+    assert_eq!(selection.current(), HandshakeDialect::SystemPlain30);
+    assert!(next_auto_probe_delay(&mut selection, &mut tried, reject, RoundEnd::Command).is_some());
+    assert_eq!(selection.current(), HandshakeDialect::SystemPlain32);
+    assert!(next_auto_probe_delay(&mut selection, &mut tried, reject, RoundEnd::Command).is_some());
+    assert_eq!(selection.current(), HandshakeDialect::Standard);
+    // Do not cycle back into already-tried dialects.
+    assert!(next_auto_probe_delay(&mut selection, &mut tried, reject, RoundEnd::Command).is_none());
 }

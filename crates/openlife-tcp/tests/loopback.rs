@@ -302,3 +302,56 @@ async fn wheelplay_empty_heartbeat_on_cmd_keeps_the_session_open() {
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn staged_connect_waits_for_delayed_video_and_secondary_ports() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let cmd_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let cmd_addr = cmd_listener.local_addr().unwrap();
+
+    // Reserve ports for VIDEO and secondary channels, then bind them after CMD exchanges a byte.
+    let mut deferred_addrs = [cmd_addr; 7];
+    for slot in &mut deferred_addrs[1..] {
+        let probe = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        *slot = probe.local_addr().unwrap();
+        drop(probe);
+    }
+
+    let server = tokio::spawn(async move {
+        let (mut cmd_sock, _) = cmd_listener.accept().await.unwrap();
+        let mut ping = [0u8; 4];
+        cmd_sock.read_exact(&mut ping).await.unwrap();
+        assert_eq!(&ping, b"PING");
+        cmd_sock.write_all(b"PONG").await.unwrap();
+
+        let mut listeners = Vec::with_capacity(6);
+        for addr in &deferred_addrs[1..] {
+            listeners.push(TcpListener::bind(*addr).await.unwrap());
+        }
+        let mut accepted = Vec::with_capacity(6);
+        for listener in listeners {
+            let (sock, _) = listener.accept().await.unwrap();
+            accepted.push(sock);
+        }
+        (cmd_sock, accepted)
+    });
+
+    let conn = openlife_tcp::connect_cmd_then(
+        deferred_addrs,
+        Duration::from_secs(2),
+        Duration::from_millis(10),
+        |mut cmd| async move {
+            cmd.write_all(b"PING").await?;
+            let mut pong = [0u8; 4];
+            cmd.read_exact(&mut pong).await?;
+            assert_eq!(&pong, b"PONG");
+            Ok(cmd)
+        },
+    )
+    .await
+    .unwrap();
+
+    let (_cmd, _rest) = server.await.unwrap();
+    drop(conn);
+}

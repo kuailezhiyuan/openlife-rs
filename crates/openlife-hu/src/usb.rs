@@ -130,6 +130,17 @@ fn scan_candidates(allow_switch: bool) -> Result<Vec<ScannedDevice>> {
         }
         let handle = match device.open() {
             Ok(h) => h,
+            Err(e @ (rusb::Error::Access | rusb::Error::NotSupported))
+                if aoa::is_accessory(desc.vendor_id(), desc.product_id()) =>
+            {
+                return Err(e).with_context(|| {
+                    format!(
+                        "USB accessory {:04x}:{:04x} is busy or inaccessible (close adb or other holders)",
+                        desc.vendor_id(),
+                        desc.product_id()
+                    )
+                });
+            }
             Err(e @ (rusb::Error::Access | rusb::Error::NotSupported | rusb::Error::NoDevice)) => {
                 tracing::debug!(
                     "skipping unopenable USB {:04x}:{:04x}: {e}",

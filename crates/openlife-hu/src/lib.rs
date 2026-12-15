@@ -1,15 +1,33 @@
 //! Plaintext CarLife head unit. The caller owns rendering and audio playback.
+pub mod probe;
 mod session;
 pub use session::run;
 #[cfg(feature = "usb")]
 pub mod usb;
 
 use openlife_proto::{proto, DeviceInfo, InputEvent, Message, StatisticInfo, VideoEncoderInfo};
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
+
+/// Protocol handshake dialect for the head unit session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HandshakeDialect {
+    /// Standard CarLife 2.0 / 3.0 / 4.2 handshake with MD5 v2 challenge.
+    #[default]
+    Standard,
+    /// System CarLife+ 3.0 plaintext: skips MD5 challenge and tolerates partial `MD_INFO`.
+    SystemPlain30,
+    /// System CarLife+ 3.2 plaintext: skips MD5 challenge, acknowledges `MD_AUTHEN_RESULT`
+    /// with `HU_MD_AUTH_RESULT_ACK`, and tolerates partial `MD_INFO`.
+    SystemPlain32,
+    /// Xiaomi CarWith 4.1 content encryption: MD5 challenge + admission ack +
+    /// RSA-2048 / AES-ECB key exchange (`0x1006A`..`0x1006E`).
+    CarWithEncrypted41,
+}
 
 #[derive(Debug, Clone)]
 pub struct Config<'a> {
     pub version: (i32, i32),
+    pub dialect: HandshakeDialect,
     pub device: DeviceInfo,
     pub statistics: StatisticInfo<'a>,
     pub features: &'a [(&'a str, i32)],
@@ -20,18 +38,28 @@ pub struct Config<'a> {
     /// Set to `false` for aftermarket conversion boxes that echo the challenge.
     pub strict_auth: bool,
     pub timeout: Duration,
+    /// Optional per-round handshake observer used by `probe::DialectSelection`.
+    pub probe: Option<Arc<probe::ProbeProgress>>,
 }
 
 impl Default for Config<'_> {
     fn default() -> Self {
         Self {
             version: (4, 2),
+            dialect: HandshakeDialect::Standard,
             device: DeviceInfo {
+                os: "Android".into(),
+                brand: "baidu".into(),
                 model: "OpenLife".into(),
-                ..Default::default()
+                release: "11".into(),
+                sdk_int: 30,
+                bt_address: String::new(),
             },
             statistics: StatisticInfo {
-                channel: "20000002",
+                cuid: "12345678",
+                version_name: "4.0.0",
+                version_code: 16,
+                channel: "20029999",
                 ..Default::default()
             },
             features: &[],
@@ -43,6 +71,7 @@ impl Default for Config<'_> {
             resume_usb: false,
             strict_auth: true,
             timeout: Duration::from_secs(10),
+            probe: None,
         }
     }
 }

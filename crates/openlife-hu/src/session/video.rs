@@ -2,6 +2,7 @@ use super::{After, Phase, Session};
 use crate::{Command, Event};
 use anyhow::{ensure, Context, Result};
 use openlife_proto::{proto, service::*, VideoEncoderInfo};
+use std::sync::atomic::Ordering;
 use tokio::time::Instant;
 
 pub(super) fn check_video(video: VideoEncoderInfo) -> Result<()> {
@@ -18,6 +19,9 @@ impl<F: FnMut(Event)> Session<'_, F> {
             anyhow::bail!("unexpected VIDEO_ENCODER_INIT_DONE")
         };
         self.phase = Phase::Starting(mobile);
+        if let Some(probe) = &self.config.probe {
+            probe.started.store(true, Ordering::Relaxed);
+        }
         let video = proto::checked_video_encoder_info(body).context("invalid video format")?;
         check_video(video)?;
         self.writes

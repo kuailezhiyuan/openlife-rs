@@ -12,31 +12,21 @@ pub struct AoaIdentity {
 }
 
 impl Default for AoaIdentity {
+    /// Standard Baidu / Xiaomi CarLife AOA identity
+    /// (`manufacturer="Baidu"`, `model="CarLife"`, `version="1.0.0"`).
     fn default() -> Self {
         Self {
-            manufacturer: "OpenLife".into(),
+            manufacturer: "Baidu".into(),
             model: "CarLife".into(),
-            description: "CarLife HU".into(),
-            version: "2.0".into(),
-            uri: "https://carlife.baidu.com".into(),
-            serial: "OpenLife-HU".into(),
+            description: "Baidu CarLife".into(),
+            version: "1.0.0".into(),
+            uri: "http://carlife.baidu.com/".into(),
+            serial: "0720SerialNo.".into(),
         }
     }
 }
 
 impl AoaIdentity {
-    /// Standard Baidu CarLife AOA identity (`manufacturer="Baidu"`, `model="CarLife"`, `version="1.0"`).
-    pub fn baidu() -> Self {
-        Self {
-            manufacturer: "Baidu".into(),
-            model: "CarLife".into(),
-            description: "CarLife".into(),
-            version: "1.0".into(),
-            uri: "https://carlife.baidu.com".into(),
-            serial: "OpenLife-HU".into(),
-        }
-    }
-
     pub fn as_strings(&self) -> [&str; 6] {
         [
             &self.manufacturer,

@@ -7,10 +7,8 @@ Run from this directory with Rust and libusb. The HTML is embedded in the binary
 cargo run --locked -- --usb
 # Switch a single attached Android phone into AOA mode and retry while waiting
 cargo run --locked -- --usb --aoa --retry
-# Use Baidu AOA identity (manufacturer="Baidu", model="CarLife") for phones that filter on it
-cargo run --locked -- --usb --aoa-baidu
-# Log wire-level CarLife RX/TX messages and allow non-MD5 conversion boxes
-cargo run --locked -- --usb --aoa-baidu --lenient-auth --trace
+# Log wire-level CarLife RX/TX control messages and allow non-MD5 conversion boxes
+cargo run --locked -- --usb --aoa --lenient-auth --trace
 # A supported box or phone selected by serial (temporarily disconnects ADB)
 cargo run --locked -- --usb "$(adb -d get-serialno)"
 # A TCP MD on a trusted network, or discovered via UDP 7999 CarlifeHost beacon

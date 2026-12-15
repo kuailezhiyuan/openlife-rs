@@ -235,10 +235,10 @@ fn aoa_request_sends_six_identity_strings_and_rejects_version_zero() {
     assert_eq!(ok.sent.borrow()[1], (1, "CarLife".to_owned()));
     assert!(*ok.started.borrow());
 
-    let baidu = AoaIdentity::baidu();
-    assert_eq!(baidu.manufacturer, "Baidu");
-    assert_eq!(baidu.model, "CarLife");
-    assert_eq!(baidu.version, "1.0");
+    let def = AoaIdentity::default();
+    assert_eq!(def.manufacturer, "Baidu");
+    assert_eq!(def.model, "CarLife");
+    assert_eq!(def.version, "1.0.0");
 }
 
 #[tokio::test]

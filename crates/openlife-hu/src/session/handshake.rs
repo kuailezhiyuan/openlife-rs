@@ -1,6 +1,8 @@
 use super::{After, Phase, Session};
+use crate::HandshakeDialect;
 use anyhow::{ensure, Context, Result};
-use openlife_proto::{auth, proto, service::*, Message};
+use openlife_proto::{auth, proto, service::*, Message, RsaKeyExchange};
+use std::sync::atomic::Ordering;
 
 impl<F> Session<'_, F> {
     pub(super) fn version(&mut self) -> Result<()> {
@@ -12,30 +14,32 @@ impl<F> Session<'_, F> {
         )
     }
 
-    pub(super) fn handshake(&mut self, msg: Message) -> Result<()> {
-        let body = &msg.body;
-        match msg.service_type {
-            MATCH_STATUS => {
-                ensure!(
-                    proto::decode_protocol_version_match_status(body) == Some(proto::MATCH),
-                    "protocol version mismatch"
-                );
-                if matches!(self.phase, Phase::Version) {
-                    self.phase = Phase::Identity;
-                }
-            }
-            MD_INFO if matches!(self.phase, Phase::Identity) => {
-                let mobile = proto::decode_mobile_identity(body).context("invalid MD_INFO")?;
-                self.writes.send(
-                    HU_STATISTIC_INFO,
-                    &proto::statistic_info(&self.config.statistics),
-                    After::Sent,
-                )?;
-                self.writes.send(
-                    HU_INFO,
-                    &proto::device_info(&self.config.device),
-                    After::Sent,
-                )?;
+    fn decode_mobile(&self, body: &[u8]) -> Result<proto::MobileIdentity> {
+        let lenient = !self.config.strict_auth
+            || matches!(
+                self.config.dialect,
+                HandshakeDialect::SystemPlain30 | HandshakeDialect::SystemPlain32
+            );
+        if lenient {
+            proto::decode_mobile_identity_lenient(body).context("invalid MD_INFO")
+        } else {
+            proto::decode_mobile_identity(body).context("invalid MD_INFO")
+        }
+    }
+
+    fn on_mobile_identity(&mut self, mobile: proto::MobileIdentity) -> Result<()> {
+        self.writes.send(
+            HU_STATISTIC_INFO,
+            &proto::statistic_info(&self.config.statistics),
+            After::Sent,
+        )?;
+        self.writes.send(
+            HU_INFO,
+            &proto::device_info(&self.config.device),
+            After::Sent,
+        )?;
+        match self.config.dialect {
+            HandshakeDialect::Standard | HandshakeDialect::CarWithEncrypted41 => {
                 let nonce = format!("{:032x}", rand::random::<u128>());
                 self.writes.send(
                     HU_AUTHEN_REQUEST,
@@ -48,13 +52,105 @@ impl<F> Session<'_, F> {
                     legal: false,
                 };
             }
+            HandshakeDialect::SystemPlain30 => {
+                self.writes.send(
+                    HU_VIDEO_ENCODER_INIT,
+                    &proto::video_encoder_info(self.config.video),
+                    After::Sent,
+                )?;
+                self.phase = Phase::Init(mobile);
+            }
+            HandshakeDialect::SystemPlain32 => {
+                if self.admitted {
+                    self.writes
+                        .send(HU_MD_AUTH_RESULT_ACK, &[], After::Sent)?;
+                    self.writes.send(
+                        HU_VIDEO_ENCODER_INIT,
+                        &proto::video_encoder_info(self.config.video),
+                        After::Sent,
+                    )?;
+                    self.phase = Phase::Init(mobile);
+                } else {
+                    self.phase = Phase::Admission32(mobile);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn handshake(&mut self, msg: Message) -> Result<()> {
+        let body = &msg.body;
+        match msg.service_type {
+            MATCH_STATUS => {
+                let matched = proto::decode_protocol_version_match_status(body) == Some(proto::MATCH);
+                if let Some(probe) = &self.config.probe {
+                    if matched {
+                        probe.version_matched.store(true, Ordering::Relaxed);
+                    } else {
+                        probe.version_rejected.store(true, Ordering::Relaxed);
+                    }
+                }
+                ensure!(matched, "protocol version mismatch");
+                if matches!(self.phase, Phase::Version) {
+                    if let Some(mobile) = self.early_mobile.take() {
+                        self.on_mobile_identity(mobile)?;
+                    } else {
+                        self.phase = Phase::Identity;
+                    }
+                }
+            }
+            MD_INFO if matches!(self.phase, Phase::Version) => {
+                self.early_mobile = Some(self.decode_mobile(body)?);
+            }
+            MD_INFO if matches!(self.phase, Phase::Identity) => {
+                let mobile = self.decode_mobile(body)?;
+                self.on_mobile_identity(mobile)?;
+            }
             MD_AUTHEN_RESULT => {
                 ensure!(
                     proto::decode_authen_result(body) == Some(true),
                     "MD rejected HU channel"
                 );
-                if let Phase::Challenge { legal, .. } = &mut self.phase {
-                    *legal = true;
+                self.admitted = true;
+                match std::mem::replace(&mut self.phase, Phase::Identity) {
+                    Phase::Challenge {
+                        mobile,
+                        nonce,
+                        legal: _,
+                    } => {
+                        if self.config.dialect == HandshakeDialect::CarWithEncrypted41 {
+                            self.writes.send(HU_MD_AUTH_RESULT_ACK, &[], After::Sent)?;
+                        }
+                        self.phase = Phase::Challenge {
+                            mobile,
+                            nonce,
+                            legal: true,
+                        };
+                    }
+                    Phase::KeyExchange(mobile) => {
+                        self.writes.send(HU_MD_AUTH_RESULT_ACK, &[], After::Sent)?;
+                        if self.encrypt_ready {
+                            self.writes.send(
+                                HU_VIDEO_ENCODER_INIT,
+                                &proto::video_encoder_info(self.config.video),
+                                After::Sent,
+                            )?;
+                            self.phase = Phase::Init(mobile);
+                        } else {
+                            self.phase = Phase::KeyExchange(mobile);
+                        }
+                    }
+                    Phase::Admission32(mobile) => {
+                        self.writes
+                            .send(HU_MD_AUTH_RESULT_ACK, &[], After::Sent)?;
+                        self.writes.send(
+                            HU_VIDEO_ENCODER_INIT,
+                            &proto::video_encoder_info(self.config.video),
+                            After::Sent,
+                        )?;
+                        self.phase = Phase::Init(mobile);
+                    }
+                    other => self.phase = other,
                 }
             }
             FEATURE_CONFIG_REQUEST => self.writes.send(
@@ -72,7 +168,8 @@ impl<F> Session<'_, F> {
                     anyhow::bail!("unexpected MD_AUTHEN_RESPONSE")
                 };
                 let expected = auth::answer_md5_v2(&mobile, &nonce);
-                let after = if !legal {
+                let after = if !legal && self.config.dialect != HandshakeDialect::CarWithEncrypted41
+                {
                     After::Reject("missing MD_AUTHEN_RESULT during challenge")
                 } else if self.config.strict_auth
                     && proto::decode_authen_response(body) != Some(expected.as_str())
@@ -85,12 +182,86 @@ impl<F> Session<'_, F> {
                 self.writes
                     .send(HU_AUTHEN_RESULT, &proto::authen_result(accepted), after)?;
                 if accepted {
+                    if self.config.dialect == HandshakeDialect::CarWithEncrypted41 {
+                        self.phase = Phase::KeyExchange(mobile);
+                    } else {
+                        self.writes.send(
+                            HU_VIDEO_ENCODER_INIT,
+                            &proto::video_encoder_info(self.config.video),
+                            After::Sent,
+                        )?;
+                        self.phase = Phase::Init(mobile);
+                    }
+                }
+            }
+            MD_RSA_KEY_REQUEST => {
+                ensure!(
+                    self.config.dialect == HandshakeDialect::CarWithEncrypted41
+                        && matches!(self.phase, Phase::KeyExchange(_))
+                        && self.rsa_exchange.is_none(),
+                    "unexpected MD_RSA_KEY_REQUEST"
+                );
+                let (exchange, pub_b64) = match self.pre_rsa.take() {
+                    Some(pair) => pair,
+                    None => RsaKeyExchange::generate(&mut rand::thread_rng())
+                        .map_err(|e| anyhow::anyhow!(e))?,
+                };
+                if let Some(probe) = &self.config.probe {
+                    probe.authentication.store(true, Ordering::Relaxed);
+                }
+                self.rsa_exchange = Some(exchange);
+                self.writes.send(
+                    HU_RSA_PUBLIC_KEY,
+                    &proto::crypto_payload(&pub_b64),
+                    After::Sent,
+                )?;
+            }
+            MD_AES_SEED => {
+                ensure!(
+                    self.config.dialect == HandshakeDialect::CarWithEncrypted41
+                        && matches!(self.phase, Phase::KeyExchange(_))
+                        && self.pending_cipher.is_none(),
+                    "unexpected MD_AES_SEED"
+                );
+                let exchange = self
+                    .rsa_exchange
+                    .as_ref()
+                    .context("MD_AES_SEED before RSA key")?;
+                let seed_b64 =
+                    proto::decode_crypto_payload(body).context("invalid MD_AES_SEED payload")?;
+                let cipher = exchange
+                    .decrypt_seed(seed_b64)
+                    .map_err(|e| anyhow::anyhow!(e))?;
+                self.pending_cipher = Some(cipher);
+                self.writes.send(HU_AES_ACK, &[], After::Sent)?;
+            }
+            MD_ENCRYPT_READY => {
+                ensure!(
+                    self.config.dialect == HandshakeDialect::CarWithEncrypted41
+                        && body.is_empty(),
+                    "unexpected MD_ENCRYPT_READY"
+                );
+                let Phase::KeyExchange(mobile) =
+                    std::mem::replace(&mut self.phase, Phase::Identity)
+                else {
+                    anyhow::bail!("MD_ENCRYPT_READY outside key exchange");
+                };
+                let cipher = self
+                    .pending_cipher
+                    .take()
+                    .context("MD_ENCRYPT_READY before MD_AES_SEED")?;
+                self.writes.enable_encryption(cipher.clone());
+                self.decrypt_cipher = Some(cipher);
+                self.encrypt_ready = true;
+                if self.admitted {
                     self.writes.send(
                         HU_VIDEO_ENCODER_INIT,
                         &proto::video_encoder_info(self.config.video),
                         After::Sent,
                     )?;
                     self.phase = Phase::Init(mobile);
+                } else {
+                    self.phase = Phase::KeyExchange(mobile);
                 }
             }
             _ => {}

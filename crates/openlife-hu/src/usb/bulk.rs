@@ -24,7 +24,7 @@ pub(super) fn transport(
     let writer = reader.clone();
     Bulk(
         move |buf: &mut [u8]| reader.read_bulk(input, buf, Duration::from_millis(100)),
-        move |buf: &[u8]| writer.write_bulk(output, buf, Duration::from_secs(1)),
+        move |buf: &[u8]| writer.write_bulk(output, buf, Duration::from_secs(5)),
     )
 }
 
