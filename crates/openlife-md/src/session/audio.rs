@@ -3,8 +3,8 @@ use super::{Result, Sender, Session};
 use crate::{frame, proto, service::*};
 
 /// Explicit assistant intent from the host. A wake key alone never selects a direction.
-/// The standard assistant alternates capture and playback. Use the voice outlet
-/// for calls that need both directions at once.
+/// The standard assistant alternates capture and playback. For phone calls
+/// use [crate::CallCommand] to select playback and capture together.
 #[derive(Debug, PartialEq, Eq)]
 pub enum AssistantCommand {
     Listen,
@@ -64,6 +64,12 @@ impl AudioCommand {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum MicOwner {
+    Voice,
+    Call,
+}
+
 pub(super) enum AfterWrite {
     Done,
     Recording(bool),
@@ -72,6 +78,14 @@ pub(super) enum AfterWrite {
 }
 
 impl<W: Sender> Session<'_, W> {
+    pub(super) fn mic_owner(&self) -> MicOwner {
+        if self.calls.owns_audio() {
+            MicOwner::Call
+        } else {
+            MicOwner::Voice
+        }
+    }
+
     pub(super) fn vr_reported(&mut self, state: i32) {
         // A later snapshot joins the same ordered command lane.
         self.vr_module = state;
@@ -137,7 +151,7 @@ impl<W: Sender> Session<'_, W> {
         match after {
             AfterWrite::Done => {}
             AfterWrite::Recording(on) => {
-                self.mic_recording = on;
+                self.recording = on.then(|| self.mic_owner());
                 self.notify_state_changed();
             }
             AfterWrite::VoiceReleased => {

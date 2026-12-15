@@ -28,6 +28,8 @@ use crate::channels::ChannelEntry;
 use crate::gps;
 pub(crate) mod audio;
 pub(crate) mod behavior;
+pub(crate) mod call;
+mod call_io;
 pub(crate) mod handshake;
 use handshake::HandshakeEvent;
 mod media;
@@ -177,6 +179,7 @@ pub(crate) async fn serve(
         feeds: Some(feeds),
         host_rx,
         writes: Writes::default(),
+        calls: call_io::Calls::default(),
         streaming: outlet.streaming(),
         subscriptions: subscriptions::State::new(behavior.subscriptions()),
         behavior,
@@ -196,7 +199,7 @@ pub(crate) async fn serve(
         prompt: Prompt::Closed,
         voice_format: None,
         voice_open: false,
-        mic_recording: false,
+        recording: None,
         notified_state: SessionState::default(),
         vr_module: proto::MODULE_IDLE,
         navi_module: proto::NAVI_IDLE,
@@ -257,6 +260,11 @@ pub(crate) async fn serve(
     let mut sched = LoopSchedule::new();
 
     loop {
+        // Continue a call handoff only after the dependent local writes finish.
+        // Incoming HU traffic and unrelated lanes still run during TCP stalls.
+        if session.calls.pending() {
+            session.advance_call().await?;
+        }
         let prompt_idle = match session.prompt {
             Prompt::Playing { deadline } => Some(deadline),
             _ => None,
@@ -274,7 +282,6 @@ pub(crate) async fn serve(
 
         let guards = sched.step(&session, plugin_deadline, modules_due);
         let feeds = session.feeds.as_mut().expect("live session owns its feeds");
-
         tokio::select! {
             biased;
             changed = session.streaming.changed() => {
@@ -313,8 +320,14 @@ pub(crate) async fn serve(
                 sched.on_host(guards.due);
                 match command {
                     // A snapshot repeating VR_RUNNING can restart capture during a reply.
-                    Some(command @ (HostCommand::Navigation(_) | HostCommand::Assistant(_))) if modules_due.is_some() => {
+                    Some(command @ (HostCommand::Navigation(_) | HostCommand::Assistant(_) | HostCommand::Call(_))) if modules_due.is_some() => {
                         sched.waiting_host = Some(command);
+                    }
+                    Some(HostCommand::Call(command)) => {
+                        session.call_command(command, &mut sched.assistant_active).await?;
+                    }
+                    Some(HostCommand::Assistant(_)) if guards.in_call => {
+                        tracing::debug!("carlife.voice_dropped reason=call_active");
                     }
                     Some(HostCommand::Assistant(intent)) => {
                         let ending = matches!(intent, audio::AssistantCommand::End);
@@ -328,26 +341,21 @@ pub(crate) async fn serve(
                             }
                         }
                     }
-                    Some(HostCommand::Audio(command)) => {
-                        if command.validate() {
-                            sched.host_voice = true;
-                            if session.voice_open {
-                                session.start_audio(vec![command]).await?;
-                            } else {
-                                session.audio_command(command).await?;
-                            }
-                        }
-                    }
                     Some(HostCommand::Navigation(nav)) => {
                         session.dispatch(SessionEvent::Host(nav)).await?;
                     }
-                    None => sched.host_open = false,
+                    None => {
+                        sched.host_open = false;
+                        session
+                            .call_command(crate::CallCommand::End, &mut sched.assistant_active)
+                            .await?;
+                    }
                 }
             }
             _ = &mut plugin_sleep, if plugin_armed.is_some() && !guards.defer_tick => {
                 // A command may have arrived while the timer slept and
                 // the blocked FIFO was not being polled.
-                if guards.poll_host || !session.up || sched.host_due >= INPUT_QUOTA || session.host_rx.is_empty() {
+                if !guards.blocked_host || session.host_rx.is_empty() {
                     plugin_armed = None;
                     sched.on_tick();
                     let video_queue_empty = feeds.video.as_ref().is_none_or(|v| v.snapshot().queued_frames == 0);
@@ -464,7 +472,15 @@ pub(crate) async fn serve(
                         tracing::debug!(age_ms = queued_at.elapsed().as_millis(), "carlife.media_expired");
                     } else {
                         sched.prefer_music = false;
-                        session.send_media(item, max_age.is_some()).await?;
+                        let confirm = match item {
+                            Media::Ended => {
+                                sched.waiting_host.is_some()
+                                    || !session.host_rx.is_closed()
+                                    || !session.host_rx.is_empty()
+                            }
+                            _ => max_age.is_some(),
+                        };
+                        session.send_media(item, confirm).await?;
                     }
                 }
                 Either::Left(None) => feeds.media = None,
@@ -493,15 +509,16 @@ struct LoopSchedule {
     inbound_while_waiting: usize,
     waiting_host: Option<HostCommand>,
     host_open: bool,
-    host_voice: bool,
     assistant_active: bool,
     prefer_navi: bool,
     prefer_music: bool,
 }
 
 struct StepGuards {
+    in_call: bool,
     poll_host: bool,
     due: bool,
+    blocked_host: bool,
     defer_tick: bool,
     yield_input: bool,
     allow_incoming: bool,
@@ -521,7 +538,6 @@ impl LoopSchedule {
             inbound_while_waiting: 0,
             waiting_host: None,
             host_open: true,
-            host_voice: false,
             assistant_active: false,
             prefer_navi: true,
             prefer_music: true,
@@ -534,9 +550,19 @@ impl LoopSchedule {
         plugin_deadline: Option<Instant>,
         modules_due: Option<Instant>,
     ) -> StepGuards {
+        let in_call = session.calls.owns_audio();
+        // A delayed INIT may need a Tick to unblock the call FIFO itself.
+        let waiting_prompt = in_call
+            && matches!(
+                session.prompt,
+                Prompt::CallPending | Prompt::Buffered { .. }
+            );
         let poll_host = self.host_open
             && session.up
             && (self.waiting_host.is_none() || modules_due.is_none())
+            && !session.calls.pending()
+            && !waiting_prompt
+            && !(in_call && session.writes.tts_end.is_some())
             && session.writes.greeting.is_none()
             && session.writes.audio.is_none()
             && session.writes.module.is_none();
@@ -550,7 +576,9 @@ impl LoopSchedule {
         // A queued host cancellation is still ahead of Tick while the
         // preceding FIFO write is pending. Its completion wakes this loop.
         let host_waiting = self.waiting_host.is_some() || !session.host_rx.is_empty();
-        let defer_tick = !poll_host && session.up && self.host_due < INPUT_QUOTA && host_waiting;
+        let blocked_host =
+            !poll_host && !waiting_prompt && session.up && self.host_due < INPUT_QUOTA;
+        let defer_tick = blocked_host && host_waiting;
         // Continuous HU input must yield to outgoing feeds. A queued host
         // command or due Tick has its own STOP budget above and stays first.
         let yield_input = self.incoming_run == INPUT_QUOTA
@@ -560,8 +588,10 @@ impl LoopSchedule {
             self.incoming_run = 0;
         }
         StepGuards {
+            in_call,
             poll_host,
             due,
+            blocked_host,
             defer_tick,
             yield_input,
             allow_incoming: !yield_input
@@ -569,12 +599,11 @@ impl LoopSchedule {
                 && (!poll_host || self.inbound_while_waiting < INPUT_QUOTA),
             allow_host: poll_host && self.host_due < INPUT_QUOTA,
             allow_video: session.writes.idr.is_none(),
-            allow_music: session.writes.media.is_none(),
-            allow_navi: session.writes.tts_end.is_none()
+            allow_music: !in_call && session.writes.media.is_none(),
+            allow_navi: !in_call
+                && session.writes.tts_end.is_none()
                 && !matches!(session.prompt, Prompt::Buffered { .. }),
-            allow_voice: !self.host_voice
-                && !self.assistant_active
-                && session.writes.audio.is_none(),
+            allow_voice: !in_call && !self.assistant_active && session.writes.audio.is_none(),
         }
     }
 
@@ -846,6 +875,9 @@ enum Prompt {
     Closed,
     Buffered { timestamp_ms: u32, data: Vec<u8> },
     Playing { deadline: Instant },
+    // Call silence has no prompt deadline. The host explicitly ends the call.
+    CallPending,
+    Call,
 }
 
 enum Encoder {
@@ -858,6 +890,7 @@ struct Session<'a, W: Sender> {
     behavior: Box<dyn SessionBehavior>,
     host_rx: mpsc::Receiver<HostCommand>,
     writes: Writes,
+    calls: call_io::Calls,
     streaming: watch::Receiver<bool>,
     feeds: Option<Feeds<'a>>,
     subscriptions: subscriptions::State,
@@ -899,10 +932,8 @@ struct Session<'a, W: Sender> {
     /// `MSG_VR_STOP` closes. Unlike a prompt there is no idle timeout: silence
     /// in a call is silence, not the end of one.
     voice_open: bool,
-    /// Whether the car has been told to record. It is the last thing said about
-    /// the microphone, and the reason the two messages that say it are sent once
-    /// per change rather than once per block.
-    mic_recording: bool,
+    /// Owner of the last confirmed MIC_START, until MIC_END completes.
+    recording: Option<audio::MicOwner>,
     notified_state: SessionState,
     /// Last VR module status, independent of capture.
     vr_module: i32,
@@ -922,9 +953,8 @@ struct Session<'a, W: Sender> {
     /// The position the car was last given, so a bar that has stopped moving is
     /// not told the same number every second.
     progress_sent: Option<u32>,
-    /// Whether any of the phone's samples have reached the media channel. The
-    /// first one is worth a line: the channel takes no reply, so a sample
-    /// written is the only evidence this side has that the sound is on the wire.
+    /// The HU has received music PCM, or still owns a player whose format
+    /// was retired by Bluetooth. Either case needs STOP before call playback.
     media_streaming: bool,
     /// The same identity is used for MD_INFO and every MD5 challenge.
     identity: proto::MobileIdentity,
@@ -981,7 +1011,7 @@ impl<W: Sender> Session<'_, W> {
     fn notify_state_changed(&mut self) {
         let state = SessionState {
             video_active: matches!(self.encoder, Encoder::Playing(_)),
-            microphone_active: self.mic_recording,
+            microphone_active: self.recording.is_some(),
             prompt_active: !matches!(self.prompt, Prompt::Closed) || self.writes.tts_end.is_some(),
         };
         if state != self.notified_state {
@@ -1659,9 +1689,9 @@ impl<W: Sender> Session<'_, W> {
             self.unknown(&chunk, Some(message.service_type), "unhandled");
             return;
         }
-        if !self.mic_recording {
-            // The car keeps sending for a moment after it is told to stop. Two
-            // blocks at most, and nothing to say about them.
+        if self.recording != Some(self.mic_owner()) {
+            // The previous recorder may still be sending while its MIC_END
+            // is blocked. Never deliver those samples to the new call.
             tracing::trace!("carlife.mic_dropped reason=not_recording");
             return;
         }

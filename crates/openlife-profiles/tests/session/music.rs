@@ -201,3 +201,47 @@ async fn usb_and_other_units_keep_standard_music_and_repeated_controls() {
         .await;
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn late_bluetooth_cannot_erase_the_player_a_call_must_stop() {
+    use openlife_md::{CallCommand, CallMode};
+    replay_call(
+        "20772104",
+        CallMode::MediaMic,
+        |mut hu, session, host| async move {
+            let sink = host.outlet.sink();
+            sink.media(format());
+            expect_start(&mut hu).await;
+            mode(&mut hu, 1).await;
+            sync_input(&mut hu).await;
+            sink.media(Media::Pcm {
+                timestamp_ms: 10,
+                data: vec![1, 2, 3, 4],
+            });
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            session
+                .send(HostCommand::Call(CallCommand::Start { microphone: false }))
+                .await
+                .unwrap();
+            expect(&mut hu, MEDIA_STOP).await;
+            assert_eq!(
+                expect(&mut hu, MODULE_STATUS).await,
+                proto::module_status(proto::VR_MODULE, 1)
+            );
+            assert_eq!(
+                expect(&mut hu, MEDIA_INIT).await,
+                proto::media_init(48_000, 2)
+            );
+            session
+                .send(HostCommand::Call(CallCommand::End))
+                .await
+                .unwrap();
+            expect(&mut hu, MEDIA_STOP).await;
+            assert_eq!(
+                expect(&mut hu, MODULE_STATUS).await,
+                proto::module_status(proto::VR_MODULE, 0)
+            );
+        },
+    )
+    .await;
+}

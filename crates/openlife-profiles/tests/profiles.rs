@@ -62,6 +62,10 @@ fn channel_updates_preserve_standard_actions_and_throttling() {
             );
         }
         assert_eq!(behavior.profile(), resolve(channel));
+        assert_eq!(
+            behavior.call_mode(),
+            openlife_profiles::CallMode::DownlinkOnly
+        );
         assert_eq!(behavior.tts_requires_navi(), channel == Some("20772104"));
         if channel != Some("20772104") {
             for event in [TtsStarting, TtsEnded] {

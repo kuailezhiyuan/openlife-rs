@@ -1,8 +1,8 @@
 use crate::{honda, resolve, Hud, Profile};
 use openlife_md::{
-    proto, AssistantCommand, AudioCommand, Command, HostNavigation, InputEvent, ModuleControl,
-    NavigationStatus, NextTurn, Point, RouteId, SessionAction, SessionBehavior, SessionEvent,
-    StandardBehavior, Subscriptions, TurnDetail, VrStatus,
+    proto, AssistantCommand, AudioCommand, CallMode, Command, HostNavigation, InputEvent,
+    ModuleControl, NavigationStatus, NextTurn, Point, RouteId, SessionAction, SessionBehavior,
+    SessionEvent, StandardBehavior, Subscriptions, TurnDetail, VrStatus,
 };
 use std::time::{Duration, Instant};
 
@@ -15,6 +15,7 @@ pub struct ProfileBehavior {
     held: Option<(Point, Instant)>,
     hud: HudState,
     speech: Speech,
+    call_navi: Option<bool>,
     last_vr_report: Option<Instant>,
     last_voice_key: Option<Instant>,
     bluetooth_music: bool,
@@ -147,6 +148,7 @@ impl ProfileBehavior {
             held: None,
             hud: HudState::default(),
             speech: Speech::Waiting,
+            call_navi: None,
             last_vr_report: None,
             last_voice_key: None,
             bluetooth_music: false,
@@ -161,6 +163,10 @@ impl ProfileBehavior {
 
     pub fn profile(&self) -> Profile {
         self.profile
+    }
+
+    fn navi_active(&self) -> bool {
+        self.hud.route.is_some() || (self.tts_requires_navi() && self.hud.tts_holds_navi)
     }
 
     fn accept_voice_key(&mut self, now: Instant) -> bool {
@@ -211,6 +217,18 @@ impl SessionBehavior for ProfileBehavior {
 
     fn carlife_music(&self) -> bool {
         !(self.profile.channel == Some(honda::CHANNEL_20772104) && self.bluetooth_music)
+    }
+
+    fn call_mode(&self) -> CallMode {
+        self.profile.call_mode
+    }
+
+    fn call_changed(&mut self, mode: Option<CallMode>) {
+        // Pin only the Ch4 call's NAVI requirement. Other profile settings,
+        // including real route guidance, still follow new channel reports.
+        self.call_navi = mode
+            .filter(|m| matches!(m, CallMode::DownlinkOnly | CallMode::TtsMic))
+            .map(|_| self.profile.hud.is_some());
     }
 
     fn media_max_age(&self) -> Option<Duration> {
@@ -274,7 +292,7 @@ impl SessionBehavior for ProfileBehavior {
     }
 
     fn tts_requires_navi(&self) -> bool {
-        self.profile.hud.is_some()
+        self.call_navi.unwrap_or(self.profile.hud.is_some())
     }
 
     fn accept_input(&mut self, now: Instant, event: &InputEvent) -> bool {
@@ -325,8 +343,7 @@ impl SessionBehavior for ProfileBehavior {
 
         // Carry prompts across late identification so Ch4 can acquire NAVI
         // on a head unit that needs it.
-        let was_active =
-            self.hud.route.is_some() || (self.profile.hud.is_some() && self.hud.tts_holds_navi);
+        let was_active = self.navi_active();
         if let ChannelId(channel) = &event {
             let profile = resolve(channel.as_deref());
             if profile != self.profile {
@@ -361,32 +378,45 @@ impl SessionBehavior for ProfileBehavior {
                 return actions;
             }
             Host(RouteEnded(_) | SourceChanged) => self.hud.set_route(None),
-            TtsStarting => self.hud.tts_holds_navi = true,
+            TtsStarting => self.hud.tts_holds_navi = self.call_navi != Some(false),
             TtsEnded => self.hud.tts_holds_navi = false,
             _ => {}
         }
-        let Some(config) = self.profile.hud else {
-            if matches!(event, ChannelId(_)) && was_active && self.hud.route.is_none() {
-                return vec![SessionAction::SetNaviModule(NavigationStatus::Idle)];
+        let controls_navi = self.profile.hud.is_some() || self.call_navi == Some(true);
+        if matches!(event, ChannelId(_) | TtsStarting | TtsEnded)
+            || (controls_navi
+                && matches!(event, Host(RouteStarted(_) | RouteEnded(_) | SourceChanged)))
+        {
+            let active = self.navi_active();
+            if !was_active && active {
+                actions.push(SessionAction::SetNaviModule(NavigationStatus::Running));
+            } else if was_active && !active {
+                self.hud.clear_route();
+                actions.push(SessionAction::SetNaviModule(NavigationStatus::Idle));
             }
+            if matches!(event, TtsStarting) {
+                actions.push(SessionAction::EmitTtsInit);
+            }
+            return actions;
+        }
+        let Some(config) = self.profile.hud else {
             return self.standard.on_event(now, event);
         };
         match event {
             Host(TurnChanged(route, turn)) if matches!(turn.action, 1 | 2) => {
-                return self
-                    .hud
-                    .update_turn(now, config, self.standard.tbt_active(), route, turn);
+                self.hud
+                    .update_turn(now, config, self.standard.tbt_active(), route, turn)
             }
             Host(TurnPending(route)) => {
                 if self.hud.route == Some(route) {
                     self.hud.latest = None;
                     self.hud.due = None;
                 }
-                return Vec::new();
+                Vec::new()
             }
             Host(TurnHidden(_) | TurnChanged(..)) => {
                 self.hud.clear_turn();
-                return self.standard.on_event(now, event);
+                self.standard.on_event(now, event)
             }
             TbtSubscription(active) => {
                 let actions = self.standard.on_event(now, event);
@@ -396,26 +426,15 @@ impl SessionBehavior for ProfileBehavior {
                 } else if self.hud.sent.is_none() {
                     return self.hud.send_turn(now, config);
                 }
-                return actions;
+                actions
             }
             Tick { .. } if self.hud.due.is_some_and(|at| at <= now) => {
                 let mut actions = self.standard.on_event(now, event);
                 actions.extend(self.hud.send_turn(now, config));
-                return actions;
+                actions
             }
-            Host(_) | ChannelId(_) | TtsStarting | TtsEnded => {}
-            _ => return self.standard.on_event(now, event),
+            _ => self.standard.on_event(now, event),
         }
-        if !was_active && self.hud.active() {
-            actions.push(SessionAction::SetNaviModule(NavigationStatus::Running));
-        } else if was_active && !self.hud.active() {
-            self.hud.clear_route();
-            actions.push(SessionAction::SetNaviModule(NavigationStatus::Idle));
-        }
-        if matches!(event, TtsStarting) {
-            actions.push(SessionAction::EmitTtsInit);
-        }
-        actions
     }
 }
 

@@ -118,12 +118,10 @@ stream is open. Custom behaviors can:
 
 Keep the `SessionHandle` passed to `Delegate::connected`. Navigation,
 assistant (`HostCommand::Assistant(AssistantCommand)` with `Listen`, `Reply`,
-`Data`, and `End`), and raw audio (`HostCommand::Audio`) commands share one
-bounded FIFO (capacity 8). Use `try_send` in callbacks and `send().await`
-outside the session loop. Success means the command was queued. Navigation and
-assistant commands wait until the initial module list has been sent. The first
-`HostCommand::Audio` takes over voice control for the connection; do not mix it
-with the `Outlet` voice feed.
+`Data`, and `End`), and call (`HostCommand::Call(CallCommand)`) commands share
+one bounded FIFO (capacity 8). Use `try_send` in callbacks and `send().await`
+outside the session loop. Success means the command was queued. Navigation,
+assistant, and call commands wait until the initial module list has been sent.
 
 The `Outlet` maintains bounded queues for video (8 frames, preserving keyframes),
 music (`Media`, 28 frames + 2 control slots), navigation prompts (`Navi`,
@@ -165,6 +163,35 @@ fn behavior(&self) -> Box<dyn SessionBehavior> {
 Currently built-in: Honda `20772104` (Civic 2021 / Honda CONNECT 3.0). See
 [docs/profiles.md](docs/profiles.md) for the three-layer override rules, field
 semantics, and a step-by-step guide to adding new brands or head-unit models.
+
+## Call audio
+
+Send `HostCommand::Call` over `SessionHandle` to drive a phone call.
+`CallCommand::Start { microphone }` uses the profile's `SessionBehavior::call_mode()`
+(default `CallMode::DownlinkOnly`).
+
+| Mode | Downlink channel | PCM16LE format | Microphone |
+| --- | --- | --- | --- |
+| `DownlinkOnly` | Ch4 TTS | 16 kHz mono | Disabled |
+| `MediaMic` | Ch3 Media | 48 kHz stereo | Independent |
+| `TtsMic` | Ch4 TTS | 16 kHz mono | Independent |
+| `VrDuplex` | Ch5 VR | 16 kHz mono | Shared VR channel |
+| `Muted` | None | None | Disabled |
+
+Request microphone capture only when the host recorder needs it. Capture uses
+Ch5 VR at 16 kHz mono. Use `mode.playback_format()` for downlink
+resampling.
+The host sends `CallCommand::Microphone`, `CallCommand::Pcm` and `CallCommand::End`, while `openlife-md` controls the underlying channel and module sequencing.
+`Delegate::call_changed(Some(mode))` reports the chosen mode before playback begins, and `None` fires after local teardown writes complete.
+Clear call state in `Delegate::session(false)` as well, since a disconnect can interrupt pending writes.
+Non-muted calls take over ordinary media, prompt and voice audio, so wait for `call_changed(None)` before reopening normal streams.
+
+```rust
+session.send(HostCommand::Call(CallCommand::Start { microphone: false })).await?;
+session.send(HostCommand::Call(CallCommand::Microphone(true))).await?;
+session.send(HostCommand::Call(CallCommand::Pcm { timestamp_ms, data })).await?;
+session.send(HostCommand::Call(CallCommand::End)).await?;
+```
 
 ## Workspace
 
