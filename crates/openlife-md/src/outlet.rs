@@ -22,6 +22,12 @@ use openlife_proto::now_playing::NowPlaying;
 /// that falls behind glitches instead of accumulating latency.
 const BACKLOG: usize = 8;
 
+// P2L @5b79a9d MEDIA_FRAMES: 28 × 4096 bytes at 48 kHz stereo PCM16.
+const MEDIA_BACKLOG: usize = 28;
+
+// Keep room for Ended and the next Format behind a full burst of PCM.
+const PCM_CONTROL_SLOTS: usize = 2;
+
 /// Which drops are reported: every hundredth. One line is what says the queue
 /// is not keeping up — a line per frame says nothing a hundredth does not, and
 /// buries everything beside it.
@@ -393,10 +399,17 @@ impl Video {
     }
 }
 
+// One Ch3 reader at a time. The public receiver carries plain Media, while
+// the session needs the enqueue time alongside each packet, independent of PTS.
+#[derive(Clone)]
+enum MediaTarget {
+    Direct(mpsc::Sender<Media>),
+    Session(mpsc::Sender<(Instant, Media)>),
+}
+
 pub struct Outlet {
     video: Arc<Video>,
-    media_tx: mpsc::Sender<Media>,
-    media_rx: Mutex<Option<mpsc::Receiver<Media>>>,
+    media: Arc<Mutex<Option<MediaTarget>>>,
     navi_tx: mpsc::Sender<Navi>,
     navi_rx: Mutex<Option<mpsc::Receiver<Navi>>>,
     voice_tx: mpsc::Sender<Voice>,
@@ -411,15 +424,13 @@ pub struct Outlet {
 
 impl Outlet {
     pub fn new() -> Self {
-        let (media_tx, media_rx) = mpsc::channel(BACKLOG);
-        let (navi_tx, navi_rx) = mpsc::channel(BACKLOG);
+        let (navi_tx, navi_rx) = mpsc::channel(BACKLOG + PCM_CONTROL_SLOTS);
         let (voice_tx, voice_rx) = mpsc::channel(BACKLOG);
         let (playing_tx, playing_rx) = mpsc::channel(BACKLOG);
         let (stream_tx, stream_rx) = watch::channel(false);
         Self {
             video: Arc::new(Video::new()),
-            media_tx,
-            media_rx: Mutex::new(Some(media_rx)),
+            media: Arc::default(),
             navi_tx,
             navi_rx: Mutex::new(Some(navi_rx)),
             voice_tx,
@@ -435,7 +446,7 @@ impl Outlet {
     pub fn sink(&self) -> Arc<Sink> {
         Arc::new(Sink {
             video: self.video.clone(),
-            media: self.media_tx.clone(),
+            media: self.media.clone(),
             navi: self.navi_tx.clone(),
             voice: self.voice_tx.clone(),
             playing: self.playing_tx.clone(),
@@ -506,13 +517,32 @@ impl Outlet {
     }
 
     pub fn take_media(&self) -> Option<mpsc::Receiver<Media>> {
-        Some(emptied(self.media_rx.lock().ok()?.take()?))
+        self.claim_media(MediaTarget::Direct)
+    }
+
+    pub(crate) fn take_session_media(&self) -> Option<mpsc::Receiver<(Instant, Media)>> {
+        self.claim_media(MediaTarget::Session)
+    }
+
+    fn claim_media<T>(
+        &self,
+        target: fn(mpsc::Sender<T>) -> MediaTarget,
+    ) -> Option<mpsc::Receiver<T>> {
+        let mut reader = self.media.lock().unwrap();
+        if reader.is_some() {
+            return None;
+        }
+        let (tx, rx) = mpsc::channel(MEDIA_BACKLOG + PCM_CONTROL_SLOTS);
+        *reader = Some(target(tx));
+        Some(rx)
     }
 
     pub fn return_media(&self, rx: mpsc::Receiver<Media>) {
-        if let Ok(mut guard) = self.media_rx.lock() {
-            *guard = Some(rx);
-        }
+        self.release_media(rx);
+    }
+
+    pub(crate) fn release_media<T>(&self, _rx: mpsc::Receiver<T>) {
+        *self.media.lock().unwrap() = None;
     }
 
     pub fn take_navi(&self) -> Option<mpsc::Receiver<Navi>> {
@@ -560,7 +590,7 @@ fn emptied<T>(mut rx: mpsc::Receiver<T>) -> mpsc::Receiver<T> {
 /// Where the streams go when the car is the one reading them.
 pub struct Sink {
     video: Arc<Video>,
-    media: mpsc::Sender<Media>,
+    media: Arc<Mutex<Option<MediaTarget>>>,
     navi: mpsc::Sender<Navi>,
     voice: mpsc::Sender<Voice>,
     playing: mpsc::Sender<NowPlaying>,
@@ -581,18 +611,19 @@ impl Sink {
     fn send<T>(
         queue: &mpsc::Sender<T>,
         item: T,
+        keep_free: usize,
         channel: &str,
         no_reader: &AtomicBool,
         behind: &AtomicBool,
     ) {
-        match queue.try_send(item) {
-            Ok(()) => {}
+        match queue.try_reserve() {
+            Ok(permit) if queue.capacity() >= keep_free => permit.send(item),
             Err(mpsc::error::TrySendError::Closed(_)) => {
                 if !no_reader.swap(true, Ordering::Relaxed) {
                     tracing::warn!("carlife.outlet_dropped channel={channel} reason=no_reader");
                 }
             }
-            Err(mpsc::error::TrySendError::Full(_)) => {
+            Ok(_) | Err(mpsc::error::TrySendError::Full(_)) => {
                 if !behind.swap(true, Ordering::Relaxed) {
                     tracing::warn!("carlife.outlet_backlog_dropped channel={channel}");
                 }
@@ -624,19 +655,45 @@ impl Sink {
     }
 
     pub fn media(&self, item: Media) {
-        Self::send(
-            &self.media,
-            item,
-            "media",
-            &self.no_media_reader,
-            &self.media_behind,
-        );
+        let keep_free = match item {
+            Media::Pcm { .. } => PCM_CONTROL_SLOTS,
+            Media::Format { .. } | Media::Ended => 0,
+        };
+        let target = self.media.lock().unwrap().clone();
+        match target {
+            Some(MediaTarget::Session(tx)) => Self::send(
+                &tx,
+                (Instant::now(), item),
+                keep_free,
+                "media",
+                &self.no_media_reader,
+                &self.media_behind,
+            ),
+            Some(MediaTarget::Direct(tx)) => Self::send(
+                &tx,
+                item,
+                keep_free,
+                "media",
+                &self.no_media_reader,
+                &self.media_behind,
+            ),
+            None => {
+                if !self.no_media_reader.swap(true, Ordering::Relaxed) {
+                    tracing::debug!("carlife.outlet_dropped channel=media reason=no_car");
+                }
+            }
+        }
     }
 
     pub fn navi(&self, item: Navi) {
+        let keep_free = match item {
+            Navi::Pcm { .. } => PCM_CONTROL_SLOTS,
+            Navi::Format { .. } | Navi::Ended => 0,
+        };
         Self::send(
             &self.navi,
             item,
+            keep_free,
             "navi",
             &self.no_navi_reader,
             &self.navi_behind,
@@ -647,6 +704,7 @@ impl Sink {
         Self::send(
             &self.voice,
             item,
+            0,
             "voice",
             &self.no_voice_reader,
             &self.voice_behind,

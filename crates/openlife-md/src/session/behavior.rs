@@ -1,6 +1,6 @@
 //! Per-connection control. The session owns the behavior and executes its
 //! actions in order on the same writer that received the event.
-use super::audio::{AssistantCommand, AudioCommand};
+use super::audio::{AssistantCommand, AudioCommand, VrStatus};
 use super::handshake::{HandshakeEvent, HandshakeStep};
 use super::video::{Keyframes, VideoRecovery};
 use crate::{link::Subscriptions, NextTurn, Track, TurnDetail};
@@ -14,6 +14,9 @@ pub struct RouteId(pub u64);
 pub enum HostNavigation {
     RouteStarted(RouteId),
     TurnChanged(RouteId, NextTurn),
+    /// The next maneuver is incomplete. Keep the current display but stop
+    /// refreshing or replaying its contents until the host supplies a turn.
+    TurnPending(RouteId),
     TurnHidden(RouteId),
     RouteEnded(RouteId),
     SourceChanged,
@@ -23,6 +26,7 @@ pub enum HostNavigation {
 pub enum NavigationStatus {
     Idle,
     Running,
+    Stopped,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -124,6 +128,11 @@ pub trait SessionBehavior: Send {
         true
     }
 
+    /// Maximum time a music PCM packet may wait before dispatch. Format and Ended never expire.
+    fn media_max_age(&self) -> Option<Duration> {
+        None
+    }
+
     /// Expand one assistant intent into ordered, individually confirmed writes.
     fn assistant(&mut self, _command: AssistantCommand) -> Vec<AudioCommand> {
         Vec::new()
@@ -171,6 +180,15 @@ pub trait SessionBehavior: Send {
 pub struct StandardBehavior {
     keyframes: Keyframes,
     tbt_active: bool,
+    speech: AssistantPhase,
+}
+
+#[derive(Default, PartialEq, Eq)]
+enum AssistantPhase {
+    #[default]
+    Waiting,
+    Listening,
+    Replying,
 }
 
 impl StandardBehavior {
@@ -184,6 +202,50 @@ impl StandardBehavior {
 }
 
 impl SessionBehavior for StandardBehavior {
+    fn assistant(&mut self, command: AssistantCommand) -> Vec<AudioCommand> {
+        use AssistantCommand::*;
+        use AudioCommand::*;
+        use VrStatus::*;
+
+        match command {
+            Listen if self.speech != AssistantPhase::Listening => {
+                let writes = if self.speech == AssistantPhase::Replying {
+                    vec![VrStop, MicStart]
+                } else {
+                    vec![ReportVrModule(Running), MicStart]
+                };
+                self.speech = AssistantPhase::Listening;
+                writes
+            }
+            Reply if self.speech != AssistantPhase::Replying => {
+                let mut writes = if self.speech == AssistantPhase::Listening {
+                    vec![MicEnd]
+                } else {
+                    vec![ReportVrModule(Running)]
+                };
+                writes.push(VrInit {
+                    rate: 16_000,
+                    channels: 1,
+                });
+                self.speech = AssistantPhase::Replying;
+                writes
+            }
+            Data { timestamp_ms, data } if self.speech == AssistantPhase::Replying => {
+                vec![VrData { timestamp_ms, data }]
+            }
+            End => {
+                let writes = match self.speech {
+                    AssistantPhase::Listening => vec![MicEnd, ReportVrModule(Idle)],
+                    AssistantPhase::Replying => vec![VrStop, ReportVrModule(Idle)],
+                    AssistantPhase::Waiting => Vec::new(),
+                };
+                self.speech = AssistantPhase::Waiting;
+                writes
+            }
+            _ => Vec::new(),
+        }
+    }
+
     fn next_deadline(&self) -> Option<Instant> {
         self.keyframes.next_deadline()
     }
@@ -224,7 +286,7 @@ pub enum HostCommand {
     /// The first audio command takes over voice for this connection. Do not
     /// mix it with the outlet voice feed. Music and Ch4 remain independent.
     Audio(AudioCommand),
-    /// Supported profiles take over the voice feed until AssistantCommand::End.
+    /// The standard behavior takes over the voice feed until AssistantCommand::End.
     /// Finish the turn before submitting ordinary call audio or raw commands.
     Assistant(AssistantCommand),
 }

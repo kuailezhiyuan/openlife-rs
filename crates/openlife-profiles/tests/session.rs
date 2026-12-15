@@ -119,11 +119,107 @@ async fn navigation_subscribed_before_statistics_survives_repeated_channel_repor
     result.unwrap();
 }
 
+#[tokio::test(start_paused = true)]
+async fn route_end_sends_stop_only_on_honda_20772104() {
+    use HostNavigation::*;
+    for (channel, exit) in [("20772104", 2), ("20772105", 0)] {
+        replay(channel, |mut hu, session, _| async move {
+            let route = RouteId(1);
+            for end in [RouteEnded(route), SourceChanged] {
+                for (event, state) in [(RouteStarted(route), 1), (end, exit)] {
+                    session.try_send(HostCommand::Navigation(event)).unwrap();
+                    assert_eq!(
+                        expect(&mut hu, MODULE_STATUS).await,
+                        proto::module_status(proto::NAVI_MODULE, state),
+                        "channel {channel}"
+                    );
+                }
+            }
+        })
+        .await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn honda_hides_and_stops_navigation_before_the_last_prompt_packet() {
+    use openlife_md::{HostNavigation::*, Navi, TurnDetail};
+    replay("20772104", |mut hu, session, host| async move {
+        let route = RouteId(1);
+        let nav = |event| session.try_send(HostCommand::Navigation(event)).unwrap();
+        nav(RouteStarted(route));
+        assert_eq!(
+            expect(&mut hu, MODULE_STATUS).await,
+            proto::module_status(proto::NAVI_MODULE, proto::NAVI_RUNNING)
+        );
+        send(&mut hu, HU_DATA_SUBSCRIBE_START, &[8, 1, 18, 2, 8, 0]).await;
+        for (action, road) in [(1, "人民路"), (2, "新街")] {
+            nav(TurnChanged(
+                route,
+                NextTurn {
+                    action: 2,
+                    next_turn: 7,
+                    road_name: road.into(),
+                    total_distance: 100,
+                    remaining_distance: 80,
+                    detail: TurnDetail::TimeSeconds(5),
+                },
+            ));
+            if action == 1 {
+                assert_eq!(
+                    expect(&mut hu, MODULE_STATUS).await,
+                    proto::module_status(proto::NAVI_MODULE, proto::NAVI_RUNNING)
+                );
+                send(&mut hu, HU_DATA_SUBSCRIBE_START, &[8, 1, 18, 2, 8, 0]).await;
+            }
+            let card = NextTurn::decode_time(&expect(&mut hu, NEXT_TURN).await).unwrap();
+            assert_eq!(card.action, action);
+            assert_eq!(card.road_name, road);
+        }
+        // No host input: the session timer must refresh the last complete
+        // card by itself. A START echo must not replay SHOW in between.
+        let sent_at = tokio::time::Instant::now();
+        let keepalive = NextTurn::decode_time(&expect(&mut hu, NEXT_TURN).await).unwrap();
+        assert_eq!(sent_at.elapsed(), Duration::from_secs(2));
+        assert_eq!(keepalive.action, 2);
+        assert_eq!(keepalive.road_name, "新街");
+        nav(TurnPending(route));
+        let sink = host.outlet.sink();
+        sink.navi(Navi::Pcm {
+            timestamp_ms: 0,
+            data: vec![1, 2],
+        });
+        expect(&mut hu, NAVI_TTS_INIT).await;
+        expect(&mut hu, NAVI_TTS_DATA).await;
+        nav(RouteEnded(route));
+        let end = NextTurn::decode_time(&expect(&mut hu, NEXT_TURN).await).unwrap();
+        assert_eq!(end.action, 3);
+        assert_eq!(
+            expect(&mut hu, MODULE_STATUS).await,
+            proto::module_status(proto::NAVI_MODULE, 2)
+        );
+        sink.navi(Navi::Pcm {
+            timestamp_ms: 20,
+            data: vec![3, 4],
+        });
+        sink.navi(Navi::Ended);
+        assert_eq!(expect(&mut hu, NAVI_TTS_DATA).await, [3, 4]);
+        expect(&mut hu, NAVI_TTS_END).await;
+        // Finishing Ch4 must not enqueue IDLE after the route's STOP.
+        nav(RouteStarted(RouteId(2)));
+        assert_eq!(
+            expect(&mut hu, MODULE_STATUS).await,
+            proto::module_status(proto::NAVI_MODULE, proto::NAVI_RUNNING)
+        );
+    })
+    .await;
+}
+
 struct AudioHost {
     connected: mpsc::UnboundedSender<SessionHandle>,
     outlet: Arc<openlife_md::outlet::Outlet>,
     bluetooth: bool,
     events: Mutex<Vec<Event>>,
+    releases: Mutex<usize>,
     report: Arc<openlife_md::report::Report>,
     presses: Mutex<Vec<Command>>,
     mic: Mutex<Vec<u8>>,
@@ -139,6 +235,9 @@ impl Delegate for AudioHost {
     }
     fn connected(&self, session: SessionHandle) {
         self.connected.send(session).unwrap();
+    }
+    fn voice_released(&self) {
+        *self.releases.lock().unwrap() += 1;
     }
     fn event(&self, event: Event) {
         self.events.lock().unwrap().push(event);
@@ -203,6 +302,7 @@ async fn replay_audio<F: Future<Output = ()>>(
         outlet: Default::default(),
         bluetooth,
         events: Mutex::default(),
+        releases: Mutex::default(),
         report: Default::default(),
         presses: Mutex::default(),
         mic: Mutex::default(),

@@ -4,6 +4,7 @@ mod close;
 mod handshake;
 mod media;
 mod navigation;
+mod panel;
 mod protocol;
 mod tts;
 mod video;
@@ -84,7 +85,10 @@ impl Delegate for Watched {
     }
 
     fn channel_id(&self, channel: Option<&str>) {
-        self.channels.lock().unwrap().push(channel.map(str::to_string));
+        self.channels
+            .lock()
+            .unwrap()
+            .push(channel.map(str::to_string));
     }
 
     fn screen_chosen(&self) -> crate::machine::ScreenOverride {
@@ -111,10 +115,7 @@ impl Delegate for Watched {
 struct NoKeys;
 
 impl Input for NoKeys {
-    fn press(
-        &self,
-        _command: Command,
-    ) -> futures_util::future::BoxFuture<'_, std::io::Result<()>> {
+    fn press(&self, _command: Command) -> futures_util::future::BoxFuture<'_, std::io::Result<()>> {
         Box::pin(async { Ok(()) })
     }
 }
@@ -486,14 +487,15 @@ async fn verdict(channel: String) -> bool {
     });
 
     let watched = Watched::default();
-    let ports = ports(quiet(), &watched, home(), Arc::new(Report::new()), no_location());
-    run(
-        device,
-        &Machine::default(),
-        None,
-        &ports,
-    )
-    .await
+    let ports = ports(
+        quiet(),
+        &watched,
+        home(),
+        Arc::new(Report::new()),
+        no_location(),
+    );
+    run(device, &Machine::default(), None, &ports)
+        .await
         .expect("the session ends cleanly");
     car.await.unwrap()
 }
@@ -515,14 +517,15 @@ async fn a_tap_on_our_icon_asks_the_car_for_its_desktop() {
     });
 
     let watched = Watched::default();
-    let ports = ports(quiet(), &watched, tapping, Arc::new(Report::new()), no_location());
-    run(
-        device,
-        &Machine::default(),
-        None,
-        &ports,
-    )
-    .await
+    let ports = ports(
+        quiet(),
+        &watched,
+        tapping,
+        Arc::new(Report::new()),
+        no_location(),
+    );
+    run(device, &Machine::default(), None, &ports)
+        .await
         .expect("the session ends cleanly");
 
     let message = car.await.expect("the car saw it");
@@ -596,14 +599,15 @@ async fn the_cars_challenge_is_answered_with_the_key_that_was_put_in() {
     });
 
     let watched = Watched::default();
-    let ports = ports(quiet(), &watched, home(), Arc::new(Report::new()), no_location());
-    run(
-        device,
-        &cfg,
-        auth::Signer::from_pem(&pem),
-        &ports,
-    )
-    .await
+    let ports = ports(
+        quiet(),
+        &watched,
+        home(),
+        Arc::new(Report::new()),
+        no_location(),
+    );
+    run(device, &cfg, auth::Signer::from_pem(&pem), &ports)
+        .await
         .expect("the session ends cleanly");
     car.await.unwrap();
 }
@@ -622,14 +626,15 @@ async fn the_handshake_is_answered_and_the_session_is_reported_up_then_down() {
     });
 
     let watched = Watched::default();
-    let ports = ports(quiet(), &watched, home(), Arc::new(Report::new()), no_location());
-    run(
-        device,
-        &cfg,
-        None,
-        &ports,
-    )
-    .await
+    let ports = ports(
+        quiet(),
+        &watched,
+        home(),
+        Arc::new(Report::new()),
+        no_location(),
+    );
+    run(device, &cfg, None, &ports)
+        .await
         .expect("the session ends cleanly");
     car.await.unwrap();
 
@@ -656,14 +661,15 @@ async fn the_cars_screen_is_reported_to_the_other_half() {
     });
 
     let watched = Watched::default();
-    let ports = ports(quiet(), &watched, home(), Arc::new(Report::new()), no_location());
-    run(
-        device,
-        &cfg,
-        None,
-        &ports,
-    )
-    .await
+    let ports = ports(
+        quiet(),
+        &watched,
+        home(),
+        Arc::new(Report::new()),
+        no_location(),
+    );
+    run(device, &cfg, None, &ports)
+        .await
         .expect("the session ends cleanly");
     car.await.unwrap();
 
@@ -689,13 +695,8 @@ async fn a_preconfigured_number_is_served_the_size_the_table_names() {
     let status = Arc::new(Report::new());
     let watched = Watched::default();
     let ports = ports(quiet(), &watched, home(), status.clone(), no_location());
-    run(
-        device,
-        &cfg,
-        None,
-        &ports,
-    )
-    .await
+    run(device, &cfg, None, &ports)
+        .await
         .expect("the session ends cleanly");
     car.await.expect("the car saw its answer");
 
@@ -792,14 +793,9 @@ async fn the_settings_file_is_served_before_the_table_and_the_car() {
     let status = Arc::new(Report::new());
     let watched = Watched::default();
     let ports = ports(quiet(), &watched, home(), status.clone(), no_location());
-    run(
-        device,
-        &cfg,
-        None,
-        &ports,
-    )
-    .await
-    .expect("the session ends cleanly");
+    run(device, &cfg, None, &ports)
+        .await
+        .expect("the session ends cleanly");
     car.await.expect("the car saw its answer");
 
     assert_eq!(*watched.screens.lock().unwrap(), vec![(1920, 1080, 60)]);
@@ -839,15 +835,16 @@ async fn a_size_from_the_file_leaves_the_rate_to_the_table() {
     });
 
     let watched = Watched::default();
-    let ports = ports(quiet(), &watched, home(), Arc::new(Report::new()), no_location());
-    run(
-        device,
-        &cfg,
-        None,
-        &ports,
-    )
-    .await
-    .expect("the session ends cleanly");
+    let ports = ports(
+        quiet(),
+        &watched,
+        home(),
+        Arc::new(Report::new()),
+        no_location(),
+    );
+    run(device, &cfg, None, &ports)
+        .await
+        .expect("the session ends cleanly");
     car.await.expect("the car saw its answer");
 }
 
@@ -875,15 +872,16 @@ async fn a_rate_the_file_names_is_not_changed_by_the_car() {
     });
 
     let watched = Watched::default();
-    let ports = ports(quiet(), &watched, home(), Arc::new(Report::new()), no_location());
-    run(
-        device,
-        &cfg,
-        None,
-        &ports,
-    )
-    .await
-    .expect("the session ends cleanly");
+    let ports = ports(
+        quiet(),
+        &watched,
+        home(),
+        Arc::new(Report::new()),
+        no_location(),
+    );
+    run(device, &cfg, None, &ports)
+        .await
+        .expect("the session ends cleanly");
     car.await.expect("the car saw its answer");
 }
 
@@ -960,14 +958,15 @@ async fn a_frame_rate_above_thirty_is_agreed_to_rather_than_cut_down() {
     });
 
     let watched = Watched::default();
-    let ports = ports(quiet(), &watched, home(), Arc::new(Report::new()), no_location());
-    run(
-        device,
-        &cfg,
-        None,
-        &ports,
-    )
-    .await
+    let ports = ports(
+        quiet(),
+        &watched,
+        home(),
+        Arc::new(Report::new()),
+        no_location(),
+    );
+    run(device, &cfg, None, &ports)
+        .await
         .expect("the session ends cleanly");
     car.await.unwrap();
 }
@@ -1063,14 +1062,15 @@ async fn the_media_channel_is_told_the_format_before_it_is_given_any_sound() {
     });
 
     let watched = Watched::default();
-    let ports = ports(outlet.clone(), &watched, home(), Arc::new(Report::new()), no_location());
-    run(
-        device,
-        &cfg,
-        None,
-        &ports,
-    )
-    .await
+    let ports = ports(
+        outlet.clone(),
+        &watched,
+        home(),
+        Arc::new(Report::new()),
+        no_location(),
+    );
+    run(device, &cfg, None, &ports)
+        .await
         .expect("the session ends cleanly");
     car.await.unwrap();
 }
@@ -1124,14 +1124,15 @@ async fn the_prompt_is_announced_and_ended_on_its_own_channel() {
     });
 
     let watched = Watched::default();
-    let ports = ports(outlet.clone(), &watched, home(), Arc::new(Report::new()), no_location());
-    run(
-        device,
-        &cfg,
-        None,
-        &ports,
-    )
-    .await
+    let ports = ports(
+        outlet.clone(),
+        &watched,
+        home(),
+        Arc::new(Report::new()),
+        no_location(),
+    );
+    run(device, &cfg, None, &ports)
+        .await
         .expect("the session ends cleanly");
     car.await.unwrap();
 }
@@ -1323,14 +1324,15 @@ async fn a_prompt_that_goes_quiet_is_ended_for_it() {
     });
 
     let watched = Watched::default();
-    let ports = ports(outlet.clone(), &watched, home(), Arc::new(Report::new()), no_location());
-    run(
-        device,
-        &cfg,
-        None,
-        &ports,
-    )
-    .await
+    let ports = ports(
+        outlet.clone(),
+        &watched,
+        home(),
+        Arc::new(Report::new()),
+        no_location(),
+    );
+    run(device, &cfg, None, &ports)
+        .await
         .expect("the session ends cleanly");
     car.await.unwrap();
 }
@@ -1414,14 +1416,15 @@ async fn the_cars_panel_is_told_the_song_that_is_playing() {
     });
 
     let watched = Watched::default();
-    let ports = ports(outlet.clone(), &watched, home(), Arc::new(Report::new()), no_location());
-    run(
-        device,
-        &cfg,
-        None,
-        &ports,
-    )
-    .await
+    let ports = ports(
+        outlet.clone(),
+        &watched,
+        home(),
+        Arc::new(Report::new()),
+        no_location(),
+    );
+    run(device, &cfg, None, &ports)
+        .await
         .expect("the session ends cleanly");
     car.await.unwrap();
 }
@@ -1505,14 +1508,15 @@ async fn the_car_is_told_when_the_song_stops_and_starts() {
     });
 
     let watched = Watched::default();
-    let ports = ports(outlet.clone(), &watched, home(), Arc::new(Report::new()), no_location());
-    run(
-        device,
-        &cfg,
-        None,
-        &ports,
-    )
-    .await
+    let ports = ports(
+        outlet.clone(),
+        &watched,
+        home(),
+        Arc::new(Report::new()),
+        no_location(),
+    );
+    run(device, &cfg, None, &ports)
+        .await
         .expect("the session ends cleanly");
     car.await.unwrap();
 }
@@ -1556,14 +1560,15 @@ async fn a_cover_that_arrives_before_the_song_is_kept_for_it() {
     });
 
     let watched = Watched::default();
-    let ports = ports(outlet.clone(), &watched, home(), Arc::new(Report::new()), no_location());
-    run(
-        device,
-        &cfg,
-        None,
-        &ports,
-    )
-    .await
+    let ports = ports(
+        outlet.clone(),
+        &watched,
+        home(),
+        Arc::new(Report::new()),
+        no_location(),
+    );
+    run(device, &cfg, None, &ports)
+        .await
         .expect("the session ends cleanly");
     car.await.unwrap();
 }
@@ -1615,14 +1620,15 @@ async fn a_line_of_lyrics_keeps_the_cover() {
     });
 
     let watched = Watched::default();
-    let ports = ports(outlet.clone(), &watched, home(), Arc::new(Report::new()), no_location());
-    run(
-        device,
-        &cfg,
-        None,
-        &ports,
-    )
-    .await
+    let ports = ports(
+        outlet.clone(),
+        &watched,
+        home(),
+        Arc::new(Report::new()),
+        no_location(),
+    );
+    run(device, &cfg, None, &ports)
+        .await
         .expect("the session ends cleanly");
     car.await.unwrap();
 }
@@ -1664,14 +1670,15 @@ async fn an_empty_cover_puts_the_last_one_down() {
     });
 
     let watched = Watched::default();
-    let ports = ports(outlet.clone(), &watched, home(), Arc::new(Report::new()), no_location());
-    run(
-        device,
-        &cfg,
-        None,
-        &ports,
-    )
-    .await
+    let ports = ports(
+        outlet.clone(),
+        &watched,
+        home(),
+        Arc::new(Report::new()),
+        no_location(),
+    );
+    run(device, &cfg, None, &ports)
+        .await
         .expect("the session ends cleanly");
     car.await.unwrap();
 }
@@ -1729,14 +1736,15 @@ async fn a_song_with_a_length_puts_the_last_cover_down() {
     });
 
     let watched = Watched::default();
-    let ports = ports(outlet.clone(), &watched, home(), status.clone(), no_location());
-    run(
-        device,
-        &cfg,
-        None,
-        &ports,
-    )
-    .await
+    let ports = ports(
+        outlet.clone(),
+        &watched,
+        home(),
+        status.clone(),
+        no_location(),
+    );
+    run(device, &cfg, None, &ports)
+        .await
         .expect("the session ends cleanly");
     car.await.unwrap();
 }
@@ -1782,14 +1790,15 @@ async fn the_play_state_on_its_own_is_not_a_song() {
     });
 
     let watched = Watched::default();
-    let ports = ports(outlet.clone(), &watched, home(), Arc::new(Report::new()), no_location());
-    run(
-        device,
-        &cfg,
-        None,
-        &ports,
-    )
-    .await
+    let ports = ports(
+        outlet.clone(),
+        &watched,
+        home(),
+        Arc::new(Report::new()),
+        no_location(),
+    );
+    run(device, &cfg, None, &ports)
+        .await
         .expect("the session ends cleanly");
     car.await.unwrap();
 }
@@ -1870,14 +1879,15 @@ async fn every_word_from_the_phone_goes_out_at_once() {
     });
 
     let watched = Watched::default();
-    let ports = ports(outlet.clone(), &watched, home(), Arc::new(Report::new()), no_location());
-    run(
-        device,
-        &cfg,
-        None,
-        &ports,
-    )
-    .await
+    let ports = ports(
+        outlet.clone(),
+        &watched,
+        home(),
+        Arc::new(Report::new()),
+        no_location(),
+    );
+    run(device, &cfg, None, &ports)
+        .await
         .expect("the session ends cleanly");
     car.await.unwrap();
 }
@@ -1915,14 +1925,15 @@ async fn a_cover_too_large_for_the_cars_message_is_left_out() {
     });
 
     let watched = Watched::default();
-    let ports = ports(outlet.clone(), &watched, home(), Arc::new(Report::new()), no_location());
-    run(
-        device,
-        &cfg,
-        None,
-        &ports,
-    )
-    .await
+    let ports = ports(
+        outlet.clone(),
+        &watched,
+        home(),
+        Arc::new(Report::new()),
+        no_location(),
+    );
+    run(device, &cfg, None, &ports)
+        .await
         .expect("the session ends cleanly");
     car.await.unwrap();
 }
@@ -1971,14 +1982,15 @@ async fn a_message_larger_than_its_channel_allows_is_dropped() {
     });
 
     let watched = Watched::default();
-    let ports = ports(outlet.clone(), &watched, home(), Arc::new(Report::new()), no_location());
-    run(
-        device,
-        &cfg,
-        None,
-        &ports,
-    )
-    .await
+    let ports = ports(
+        outlet.clone(),
+        &watched,
+        home(),
+        Arc::new(Report::new()),
+        no_location(),
+    );
+    run(device, &cfg, None, &ports)
+        .await
         .expect("the session ends cleanly");
     car.await.unwrap();
 }
@@ -1998,7 +2010,10 @@ async fn the_cars_question_about_what_this_device_can_provide_is_answered() {
         // The two the guide names, in the order it names them: the simple
         // guidance and the assistant guide.
         let answer = car.ask(&[0, 1]).await;
-        assert_eq!(answer.body, proto::data_subscribe_done(&[(0, false), (1, false)]));
+        assert_eq!(
+            answer.body,
+            proto::data_subscribe_done(&[(0, false), (1, false)])
+        );
 
         // And a module neither side has a name for is not one to claim
         // either.
@@ -2007,14 +2022,15 @@ async fn the_cars_question_about_what_this_device_can_provide_is_answered() {
     });
 
     let watched = Watched::default();
-    let ports = ports(quiet(), &watched, home(), Arc::new(Report::new()), no_location());
-    run(
-        device,
-        &cfg,
-        None,
-        &ports,
-    )
-    .await
+    let ports = ports(
+        quiet(),
+        &watched,
+        home(),
+        Arc::new(Report::new()),
+        no_location(),
+    );
+    run(device, &cfg, None, &ports)
+        .await
         .expect("the session ends cleanly");
     car.await.unwrap();
 }
@@ -2070,14 +2086,9 @@ async fn protocol_two_subscribes_and_accepts_reports_before_acknowledgement() {
 
     let watched = Watched::default();
     let ports = ports(quiet(), &watched, home(), status.clone(), no_location());
-    run(
-        device,
-        &cfg,
-        None,
-        &ports,
-    )
-    .await
-    .expect("the session ends cleanly");
+    run(device, &cfg, None, &ports)
+        .await
+        .expect("the session ends cleanly");
     car.await.unwrap();
 }
 
@@ -2135,13 +2146,8 @@ async fn the_cars_position_is_asked_for_and_reported() {
 
     let watched = Watched::default();
     let ports = ports(quiet(), &watched, home(), status.clone(), no_location());
-    run(
-        device,
-        &cfg,
-        None,
-        &ports,
-    )
-    .await
+    run(device, &cfg, None, &ports)
+        .await
         .expect("the session ends cleanly");
     car.await.unwrap();
 
@@ -2183,14 +2189,15 @@ async fn the_cars_position_is_handed_to_the_phone() {
     });
 
     let watched = Watched::default();
-    let ports = ports(quiet(), &watched, home(), Arc::new(Report::new()), location.clone());
-    run(
-        device,
-        &cfg,
-        None,
-        &ports,
-    )
-    .await
+    let ports = ports(
+        quiet(),
+        &watched,
+        home(),
+        Arc::new(Report::new()),
+        location.clone(),
+    );
+    run(device, &cfg, None, &ports)
+        .await
         .expect("the session ends cleanly");
     car.await.unwrap();
 
@@ -2223,21 +2230,25 @@ async fn a_lost_fix_takes_the_position_back() {
     });
 
     let watched = Watched::default();
-    let ports = ports(quiet(), &watched, home(), Arc::new(Report::new()), location.clone());
-    run(
-        device,
-        &cfg,
-        None,
-        &ports,
-    )
-    .await
-    .expect("the session ends cleanly");
+    let ports = ports(
+        quiet(),
+        &watched,
+        home(),
+        Arc::new(Report::new()),
+        location.clone(),
+    );
+    run(device, &cfg, None, &ports)
+        .await
+        .expect("the session ends cleanly");
     car.await.unwrap();
 
     let said = location.said();
     assert!(said.contains(",0,00,"), "the fix quality is none: {said}");
     assert!(said.contains(",V,"), "and RMC says the same: {said}");
-    assert!(!said.contains("3019.0728"), "and no position is left: {said}");
+    assert!(
+        !said.contains("3019.0728"),
+        "and no position is left: {said}"
+    );
 }
 
 /// The car drives off and the position goes with it: the phone is still
@@ -2260,19 +2271,23 @@ async fn the_position_goes_when_the_car_does() {
     });
 
     let watched = Watched::default();
-    let ports = ports(quiet(), &watched, home(), Arc::new(Report::new()), location.clone());
-    run(
-        device,
-        &cfg,
-        None,
-        &ports,
-    )
-    .await
-    .expect("the session ends cleanly");
+    let ports = ports(
+        quiet(),
+        &watched,
+        home(),
+        Arc::new(Report::new()),
+        location.clone(),
+    );
+    run(device, &cfg, None, &ports)
+        .await
+        .expect("the session ends cleanly");
     car.await.unwrap();
 
     let said = location.said();
-    assert!(said.contains(",0,00,"), "the position was taken back: {said}");
+    assert!(
+        said.contains(",0,00,"),
+        "the position was taken back: {said}"
+    );
     assert!(!said.contains("3019.0728"), "and none is left: {said}");
 }
 
@@ -2289,14 +2304,15 @@ async fn nothing_is_sent_on_the_video_channel_until_the_car_starts_it() {
     });
 
     let watched = Watched::default();
-    let ports = ports(quiet(), &watched, home(), Arc::new(Report::new()), no_location());
-    run(
-        device,
-        &cfg,
-        None,
-        &ports,
-    )
-    .await
+    let ports = ports(
+        quiet(),
+        &watched,
+        home(),
+        Arc::new(Report::new()),
+        no_location(),
+    );
+    run(device, &cfg, None, &ports)
+        .await
         .expect("the session ends cleanly");
     car.await.unwrap();
 }
@@ -2326,13 +2342,8 @@ async fn a_challenge_with_no_key_behind_it_is_left_alone() {
 
     let watched = Watched::default();
     let ports = ports(quiet(), &watched, home(), reported.clone(), no_location());
-    run(
-        device,
-        &cfg,
-        None,
-        &ports,
-    )
-    .await
+    run(device, &cfg, None, &ports)
+        .await
         .expect("the session ends cleanly");
     car.await.unwrap();
 
@@ -2378,14 +2389,15 @@ async fn a_frame_from_the_carplay_side_goes_out_as_it_arrives() {
     });
 
     let watched = Watched::default();
-    let ports = ports(outlet.clone(), &watched, home(), Arc::new(Report::new()), no_location());
-    run(
-        device,
-        &cfg,
-        None,
-        &ports,
-    )
-    .await
+    let ports = ports(
+        outlet.clone(),
+        &watched,
+        home(),
+        Arc::new(Report::new()),
+        no_location(),
+    );
+    run(device, &cfg, None, &ports)
+        .await
         .expect("the session ends cleanly");
     car.await.unwrap();
     pushing.await.unwrap();
@@ -2404,14 +2416,15 @@ async fn every_channel_is_given_back_when_the_session_ends() {
     });
 
     let watched = Watched::default();
-    let ports = ports(outlet.clone(), &watched, home(), Arc::new(Report::new()), no_location());
-    run(
-        device,
-        &cfg,
-        None,
-        &ports,
-    )
-    .await
+    let ports = ports(
+        outlet.clone(),
+        &watched,
+        home(),
+        Arc::new(Report::new()),
+        no_location(),
+    );
+    run(device, &cfg, None, &ports)
+        .await
         .expect("the session ends cleanly");
     car.await.unwrap();
 
@@ -2447,14 +2460,15 @@ async fn a_panel_key_is_read_rather_than_dropped_on_the_floor() {
     });
 
     let watched = Watched::default();
-    let ports = ports(quiet(), &watched, home(), Arc::new(Report::new()), no_location());
-    run(
-        device,
-        &cfg,
-        None,
-        &ports,
-    )
-    .await
+    let ports = ports(
+        quiet(),
+        &watched,
+        home(),
+        Arc::new(Report::new()),
+        no_location(),
+    );
+    run(device, &cfg, None, &ports)
+        .await
         .expect("the session ends cleanly");
     car.await.unwrap();
 }
@@ -2472,10 +2486,7 @@ fn the_panel_keys_a_phone_has_a_use_for_are_the_ones_that_reach_it() {
     assert_eq!(command_for(KEY_MOVE_UP), Some(Command::Up));
     assert_eq!(command_for(KEY_MOVE_DOWN), Some(Command::Down));
     assert_eq!(command_for(KEY_SELECTOR_NEXT), Some(Command::Wheel(1)));
-    assert_eq!(
-        command_for(KEY_SELECTOR_PREVIOUS),
-        Some(Command::Wheel(-1))
-    );
+    assert_eq!(command_for(KEY_SELECTOR_PREVIOUS), Some(Command::Wheel(-1)));
     assert_eq!(command_for(KEY_SEEK_SUB), Some(Command::Prev));
     assert_eq!(command_for(KEY_SEEK_ADD), Some(Command::Next));
     assert_eq!(command_for(KEY_MEDIA_START), Some(Command::Play));

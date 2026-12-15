@@ -29,6 +29,33 @@ async fn expect_start(hu: &mut DuplexStream) {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn only_the_selected_unit_drops_music_pcm_older_than_300_ms() {
+    for (channel, age_ms, keep) in [
+        ("20772104", 300, true),
+        ("20772105", 301, true),
+        ("20772104", 301, false),
+    ] {
+        replay(channel, |mut hu, _, host| async move {
+            let sink = host.outlet.sink();
+            sink.media(format());
+            sink.media(Media::Pcm {
+                timestamp_ms: 20,
+                data: vec![7, 8],
+            });
+            sink.media(Media::Ended);
+            // replay joins both futures in one task. advance moves the clock before yielding.
+            tokio::time::advance(Duration::from_millis(age_ms)).await;
+            expect_start(&mut hu).await;
+            if keep {
+                assert_eq!(expect(&mut hu, MEDIA_DATA).await, [7, 8]);
+            }
+            expect(&mut hu, MEDIA_STOP).await;
+        })
+        .await;
+    }
+}
+
 async fn expect_bluetooth(hu: &mut DuplexStream, host: &AudioHost) {
     for state in [0, 1, 1] {
         send(hu, HU_MODULE_CONTROL, &[8, 3, 16, state]).await;

@@ -2,7 +2,7 @@
 //! futures, and each lane holds at most one outstanding confirmation.
 use super::{
     frame, proto, Command, Context, Instant, NavigationStatus, Result, Sender, Session,
-    SessionAction, SessionEvent, WriteCompletion, MODULE_STATUS, NEXT_TURN, VIDEO_DATA,
+    SessionAction, SessionEvent, WriteCompletion, MEDIA_DATA, MODULE_STATUS, NEXT_TURN, VIDEO_DATA,
 };
 use std::collections::VecDeque;
 
@@ -16,6 +16,7 @@ pub(super) struct Writes {
     pub audio_tail: std::vec::IntoIter<super::audio::AudioCommand>,
     pub tts_end: Option<Pending<()>>,
     pub module: Option<Pending<()>>,
+    pub media: Option<Pending<()>>,
     pub idr: Option<Pending<usize>>,
     actions: VecDeque<SessionAction>,
 }
@@ -24,6 +25,16 @@ pub(super) struct Pending<T> {
     service: u32,
     completion: WriteCompletion,
     after: T,
+}
+
+impl Pending<()> {
+    pub fn media(completion: WriteCompletion) -> Self {
+        Self {
+            service: MEDIA_DATA,
+            completion,
+            after: (),
+        }
+    }
 }
 
 impl Pending<usize> {
@@ -123,6 +134,7 @@ impl<W: Sender> Session<'_, W> {
                     let state = match status {
                         NavigationStatus::Idle => proto::NAVI_IDLE,
                         NavigationStatus::Running => proto::NAVI_RUNNING,
+                        NavigationStatus::Stopped => proto::NAVI_STOP,
                     };
                     let body = proto::module_status(proto::NAVI_MODULE, state);
                     self.writes.module = Some(self.start_write(MODULE_STATUS, 0, &body, ()).await?);

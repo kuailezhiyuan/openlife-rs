@@ -6,9 +6,15 @@
 /// One item for the car's media channel (`MSG_MEDIA_*`).
 #[derive(Debug)]
 pub enum Media {
-    Format { rate: u32, channels: u16 },
+    Format {
+        rate: u32,
+        channels: u16,
+    },
     /// 16-bit signed little-endian PCM in the format above.
-    Pcm { timestamp_ms: u32, data: Vec<u8> },
+    Pcm {
+        timestamp_ms: u32,
+        data: Vec<u8>,
+    },
     Ended,
 }
 

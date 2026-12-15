@@ -1,6 +1,10 @@
+English · [简体中文](README.zh-CN.md)
+
 # openlife-rs
 
 An unofficial Rust library for CarLife, independent of Baidu.
+
+Documentation: [简体中文使用说明](README.zh-CN.md) · [Head-Unit Profiles & Three-Layer Override Guide (中文)](docs/profiles.md)
 
 ## Choosing a transport
 
@@ -56,21 +60,33 @@ once per connection. The MD uses the same identity for `MD_INFO` and authenticat
 ## Protocol events and subscriptions
 
 Implement `link::Delegate::event` to observe input, module control, mobile
-subscriptions and vehicle reports. The callback runs on the session loop.
-The existing primary touch and key mapping still calls `Input::press`.
+subscriptions and vehicle reports. The callback runs on the session loop and
+still observes raw input even when filtered by `SessionBehavior`. Override
+`Input::panel_input(PanelInput)` to receive up to ten explicit touch contacts
+(`TouchPhase`) and voice key press/release events (`PanelInput::VoiceKey(bool)`).
+The default `Input::panel_input` forwards legacy two-slot touches and mapped
+keys to `Input::press`, which is also used directly for `Command::KeyFrame`.
 `InputEvent` preserves optional second coordinates, including (0, 0).
 `PackedTouch` carries up to ten explicit pointer IDs with an Android action.
 The decoder does not infer contacts or synthesize gestures.
 
+Override `Delegate::state_changed(SessionState)` to observe synchronous changes
+to `video_active`, `microphone_active`, and `prompt_active`, and
+`Delegate::voice_released()` to be notified once the final `VR_MODULE_STATUS`
+idle write in an assistant/audio batch completes locally.
+
 Override `SessionBehavior::subscriptions` to opt into navigation (module 0) or
-media metadata (module 2). A capability query reports the enabled sources.
+media metadata (module 2) at connection start—before `HU_STATISTIC_INFO` arrives.
+A capability query reports the enabled sources.
 START and STOP apply independently, including a START without a prior query.
 The session exposes requested frequencies to the host. It does not schedule
 updates from them. By default, navigation is disabled and media metadata
 keeps its original unsolicited behavior. Audio streams are independent.
 
-Use `HostCommand::Navigation` for route changes and turns. The session sends
-turns only while the HU has an active turn-by-turn subscription.
+Use `HostCommand::Navigation` (`HostNavigation`) for route changes, turns,
+`TurnPending(RouteId)` (keep the displayed card while suspending refresh/replay),
+and `TurnHidden(RouteId)`. The session sends turns only while the HU has an
+active turn-by-turn subscription.
 Select `TurnDetail::TimeSeconds` or `TurnDetail::Icon` for field 6. On
 receive, `NextTurn::decode_time` and `NextTurn::decode_icon` select only
 the requested wire type, including when both occur in one message.
@@ -84,23 +100,79 @@ Gear reporting remains unresolved.
 Each connection gets a fresh `SessionBehavior` from `Delegate::behavior`.
 The default `StandardBehavior` starts navigation prompts immediately and
 limits keyframe requests to one attempt every two seconds while the screen
-stream is open. Custom behaviors can filter a copy of the current track and
-artwork, return ordered actions from `on_event`, and schedule a monotonic
-deadline with `next_deadline`. Forward unhandled events to a per-connection
-`StandardBehavior` to retain its default actions.
+stream is open. Custom behaviors can:
 
-Keep the `SessionHandle` passed to `Delegate::connected`. Navigation and
-audio commands share one bounded FIFO. Use `try_send` in callbacks and
-`send().await` outside the session loop. Success means the command was
-queued. The first audio command takes over voice control for the connection.
-The outlet continues to carry music, navigation prompts, video and metadata.
-After `closed().await`, the outlet feeds are available for reconnection.
+- Configure video sizing and recovery (`fixed_video_size`,
+  `video_pause_keepalive`, `recover_video_on_foreground`,
+  `max_video_frame_bytes`, `video_queue_limits`, and `VideoRecovery`).
+- Expire queued music PCM (`media_max_age`), protect Bluetooth audio sources
+  (`feature_configs`, `carlife_music`), and defer Ch4 TTS until `NAVI` opens
+  (`tts_requires_navi`).
+- Filter physical inputs (`accept_input`), map/filter module controls
+  (`module_command`, `accept_module_command`), and expand unified assistant
+  intents (`assistant`).
+- Filter a copy of the current track and artwork (`filter_media`), return
+  ordered actions from `on_event`, and schedule a monotonic deadline with
+  `next_deadline`. Forward unhandled events to a per-connection
+  `StandardBehavior` to retain its default actions.
+
+Keep the `SessionHandle` passed to `Delegate::connected`. Navigation,
+assistant (`HostCommand::Assistant(AssistantCommand)` with `Listen`, `Reply`,
+`Data`, and `End`), and raw audio (`HostCommand::Audio`) commands share one
+bounded FIFO (capacity 8). Use `try_send` in callbacks and `send().await`
+outside the session loop. Success means the command was queued. Navigation and
+assistant commands wait until the initial module list has been sent. The first
+`HostCommand::Audio` takes over voice control for the connection; do not mix it
+with the `Outlet` voice feed.
+
+The `Outlet` maintains bounded queues for video (8 frames, preserving keyframes),
+music (`Media`, 28 frames + 2 control slots), navigation prompts (`Navi`,
+8 frames + 2 control slots), duplex call voice (`Voice`, 8 frames), and
+now-playing metadata (`NowPlaying`, 8 items). The session serves control and
+speech before alternating between music and video. After `closed().await`,
+the outlet feeds are available for reconnection.
+
+## Head-unit profiles (`openlife-profiles`)
+
+`openlife-md` contains only the vendor-agnostic CarLife protocol and never
+branches on manufacturer or channel IDs. Head-unit compatibility policies live
+in `openlife-profiles` using a static three-layer override model:
+
+1. `Profile::generic()` — baseline standard CarLife behavior (all quirks off).
+2. `<brand>::base()` — shared defaults for a vehicle make (e.g. `honda::base()`).
+3. `<brand>::hu_<channel>()` — model-specific overrides (e.g. `honda::hu_20772104()`).
+
+`openlife_profiles::resolve(channel)` selects the profile from the
+`HU_STATISTIC_INFO` channel string, and the single `ProfileBehavior` state
+machine executes it per connection. Opt in from `Delegate::behavior()`:
+
+```rust
+use openlife_md::{SessionBehavior, Subscriptions};
+use openlife_profiles::ProfileBehavior;
+
+fn behavior(&self) -> Box<dyn SessionBehavior> {
+    Box::new(
+        ProfileBehavior::new(Subscriptions {
+            navigation: true,
+            media: false,
+        })
+        // Optional when the host routes music over Bluetooth:
+        // .with_bluetooth_music()
+    )
+}
+```
+
+Currently built-in: Honda `20772104` (Civic 2021 / Honda CONNECT 3.0). See
+[docs/profiles.md](docs/profiles.md) for the three-layer override rules, field
+semantics, and a step-by-step guide to adding new brands or head-unit models.
 
 ## Workspace
 
 - `openlife-proto` defines framing, authentication, shared types and the
   `Transport`, `Receiver` and `Sender` interfaces.
-- `openlife-md` runs the mobile-device protocol and re-exports the shared API.
+- `openlife-md` runs the mobile-device protocol and re-exports `openlife-proto`.
+- `openlife-profiles` provides static three-layer head-unit profiles and the
+  unified `ProfileBehavior` state machine.
 - `openlife-usb` provides Linux FunctionFS and accessory transports.
 - `openlife-tcp` provides the listener and connector for either peer.
 - `openlife-hu` runs a [plaintext head unit](docs/hu-md-interop.md) over TCP, a duplex stream or [USB](docs/hu-md-interop.md#usb-receiver) with the `usb` feature.

@@ -24,7 +24,11 @@ fn the_descriptors_are_the_shape_a_head_unit_looks_for() {
         "full speed, high speed, and every control recipient"
     );
     assert_eq!(&blob[12..16], &3u32.to_le_bytes(), "descriptors per speed");
-    assert_eq!(&blob[16..20], &3u32.to_le_bytes(), "and again for the other");
+    assert_eq!(
+        &blob[16..20],
+        &3u32.to_le_bytes(),
+        "and again for the other"
+    );
 
     // Both speeds describe the same interface, so the second copy starts
     // three descriptors after the first.

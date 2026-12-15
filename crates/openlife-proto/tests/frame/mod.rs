@@ -1,5 +1,5 @@
-use tokio::io::AsyncWriteExt;
 use super::*;
+use tokio::io::AsyncWriteExt;
 
 #[test]
 fn the_command_channel_has_an_eight_byte_header_and_a_sixteen_bit_length() {

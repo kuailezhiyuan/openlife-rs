@@ -22,6 +22,7 @@ pub struct Profile {
     /// The channel this profile targets. Generic profiles have no channel.
     pub channel: Option<&'static str>,
     pub video: VideoProfile,
+    pub media_max_age: Option<Duration>,
     pub duplicate_down_window: Option<Duration>,
     pub hud: Option<Hud>,
     pub siri_half_duplex: bool,
@@ -30,14 +31,14 @@ pub struct Profile {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Hud {
     pub update_interval: Duration,
-    pub rearm_after: Duration,
-    pub resubscribe_timeout: Duration,
+    pub keepalive_interval: Duration,
 }
 
 impl Profile {
     pub const fn generic() -> Self {
         Self {
             channel: None,
+            media_max_age: None,
             duplicate_down_window: None,
             hud: None,
             siri_half_duplex: false,

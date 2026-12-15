@@ -19,7 +19,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, FixedOffset, SecondsFormat};
-use futures_util::{stream, StreamExt};
+use futures_util::{future::Either, stream, StreamExt};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
@@ -33,9 +33,10 @@ use handshake::HandshakeEvent;
 mod subscriptions;
 pub(crate) mod video;
 mod writes;
-use crate::link::{Event, Location};
+use crate::link::{Event, Location, SessionState};
 use crate::machine::Machine;
 use crate::outlet::{Frame, Video};
+use crate::panel::{PanelInput, TouchParser};
 use crate::ports::Ports;
 use crate::report::{Geometry, Physical, Report, Statistic};
 use behavior::{
@@ -45,16 +46,11 @@ use behavior::{
 use openlife_proto::auth;
 use openlife_proto::media::{Media, Navi, Voice};
 use openlife_proto::now_playing::{NowPlaying, Track};
-use openlife_proto::press::{Command, TouchContact, PHONE_DROP, PHONE_HOOK_SWITCH, PHONE_MUTE};
+use openlife_proto::press::{Command, PHONE_DROP, PHONE_HOOK_SWITCH, PHONE_MUTE};
 use openlife_proto::{frame, names, proto};
 use writes::{Pending, Writes};
 
 use openlife_proto::service::*;
-
-/// What a touch action means: the values of Android's `MotionEvent`, which is
-/// what the car speaks. Only the release is told apart from the rest — a press
-/// and a drag are the same thing to the phone.
-const TOUCH_UP: i32 = 1;
 
 use openlife_proto::input::*;
 
@@ -156,7 +152,7 @@ pub(crate) async fn serve(
     }
     let feeds = Feeds {
         outlet,
-        media: video.as_ref().and_then(|_| outlet.take_media()),
+        media: video.as_ref().and_then(|_| outlet.take_session_media()),
         navi: video.as_ref().and_then(|_| outlet.take_navi()),
         voice: video.as_ref().and_then(|_| outlet.take_voice()),
         playing: video.as_ref().and_then(|_| outlet.take_playing()),
@@ -197,6 +193,7 @@ pub(crate) async fn serve(
         voice_format: None,
         voice_open: false,
         mic_recording: false,
+        notified_state: SessionState::default(),
         vr_module: proto::MODULE_IDLE,
         navi_module: proto::NAVI_IDLE,
         track: Track::default(),
@@ -222,7 +219,7 @@ pub(crate) async fn serve(
         car_channel: None,
         up: false,
         location: ports.location.clone(),
-        last_touch: None,
+        touch: TouchParser::default(),
         status: ports.report.clone(),
     };
 
@@ -243,6 +240,9 @@ pub(crate) async fn serve(
     // still has a song playing behind the panel.
     let mut progress_at = Instant::now() + PROGRESS_PERIOD;
     const INPUT_QUOTA: usize = 8;
+    let mut incoming_run = 0;
+    let mut prefer_navi = true;
+    let mut prefer_music = true;
     let mut incoming_due = 0;
     let mut host_due = 0;
     let mut inbound_while_waiting = 0;
@@ -285,11 +285,22 @@ pub(crate) async fn serve(
         }
         // A queued host cancellation is still ahead of Tick while the
         // preceding FIFO write is pending. Its completion wakes this loop.
-        let defer_tick = !poll_host
-            && session.up
-            && host_due < INPUT_QUOTA
-            && (waiting_host.is_some() || !session.host_rx.is_empty());
+        let host_waiting = waiting_host.is_some() || !session.host_rx.is_empty();
+        let defer_tick = !poll_host && session.up && host_due < INPUT_QUOTA && host_waiting;
+        // Continuous HU input must yield to outgoing feeds. A queued host
+        // command or due Tick has its own STOP budget above and stays first.
+        let yield_input =
+            incoming_run == INPUT_QUOTA && !(poll_host && host_waiting) && (!due || defer_tick);
+        if incoming_run == INPUT_QUOTA {
+            incoming_run = 0;
+        }
+        let allow_video = session.writes.idr.is_none();
+        let allow_music = session.writes.media.is_none();
+        let allow_navi =
+            session.writes.tts_end.is_none() && !matches!(session.prompt, Prompt::Buffered { .. });
+        let allow_voice = !host_voice && !assistant_active && session.writes.audio.is_none();
         tokio::select! {
+            biased;
             changed = session.streaming.changed() => {
                 changed.context("screen stream publisher disconnected")?;
                 session.observe_stream().await?;
@@ -304,7 +315,7 @@ pub(crate) async fn serve(
                     written = Pending::finish(&mut session.writes.module) => Dispatch::ModuleWritten(written),
                     written = Pending::finish(&mut session.writes.tts_end) => Dispatch::PromptEnded(written),
                     _ = wait_until(modules_due) => Dispatch::ModulesDue,
-                    arriving = incoming.next(), if (defer_tick || incoming_due < INPUT_QUOTA) && (!poll_host || inbound_while_waiting < INPUT_QUOTA) => Dispatch::Incoming(arriving),
+                    arriving = incoming.next(), if !yield_input && (defer_tick || incoming_due < INPUT_QUOTA) && (!poll_host || inbound_while_waiting < INPUT_QUOTA) => Dispatch::Incoming(arriving),
                     command = async {
                         match waiting_host.take() {
                             Some(command) => Some(command),
@@ -322,6 +333,7 @@ pub(crate) async fn serve(
                 }
                 Dispatch::PromptEnded(result) => {
                     result?;
+                    session.notify_state_changed();
                     session.dispatch(SessionEvent::TtsEnded).await?;
                 }
                 Dispatch::Tick => {
@@ -343,6 +355,7 @@ pub(crate) async fn serve(
                     session.dispatch(SessionEvent::Ready).await?;
                 }
                 Dispatch::Incoming(Some(Ok(chunk))) => {
+                    incoming_run += 1;
                     incoming_due += usize::from(due);
                     if poll_host && (waiting_host.is_some() || !session.host_rx.is_empty()) {
                         inbound_while_waiting += 1;
@@ -363,32 +376,31 @@ pub(crate) async fn serve(
                             if !writes.iter().all(audio::AudioCommand::validate) {
                                 continue;
                             }
-                            let mut writes = writes.into_iter();
-                            let Some(first) = writes.next() else { continue };
-                            if !assistant_active {
-                                session.close_voice().await?;
+                            if ending || !writes.is_empty() {
+                                assistant_active = !ending;
                             }
-                            assistant_active = !ending;
-                            session.writes.audio_tail = writes;
-                            session.audio_command(first).await?;
+                            if !writes.is_empty() {
+                                session.start_audio(writes).await?;
+                            }
                         }
                         Some(HostCommand::Audio(command)) => {
                             if !command.validate() {
                                 continue;
                             }
-                            if !host_voice {
-                                session.close_voice().await?;
-                                host_voice = true;
+                            host_voice = true;
+                            if session.voice_open {
+                                session.start_audio(vec![command]).await?;
+                            } else {
+                                session.audio_command(command).await?;
                             }
-                            session.audio_command(command).await?;
                         }
                         Some(HostCommand::Navigation(nav)) => session.dispatch(SessionEvent::Host(nav)).await?,
                         None => host_open = false,
                     }
                 }
             },
-            // TCP admission is not a completed write. Keep the confirmation
-            // in this loop so a slow video socket cannot block other channels.
+            // Confirm TCP writes independently so a slow socket blocks only its lane.
+            written = Pending::finish(&mut session.writes.media) => written?,
             written = Pending::finish(&mut session.writes.idr) => {
                 let video = feeds.video.as_ref().expect("IDR requires a video queue");
                 if let Some(covers_loss) = video.confirm_idr(written?) {
@@ -396,14 +408,6 @@ pub(crate) async fn serve(
                     if covers_loss {
                         session.dispatch(SessionEvent::VideoIdrSent).await?;
                     }
-                }
-            }
-            (generation, frame) = recv_video(&mut feeds.video), if session.writes.idr.is_none() => {
-                if session.streaming.has_changed()? {
-                    session.observe_stream().await?;
-                }
-                if outlet.video_generation() == generation {
-                    session.writes.idr = session.send_video(frame).await?.map(|write| Pending::idr(write, generation));
                 }
             }
             // A picture the queue had no room for went, so the ones behind it
@@ -415,39 +419,8 @@ pub(crate) async fn serve(
                     session.request_keyframe(KeyframeReason::QueueDrop).await?;
                 }
             }
-            // The phone's sound, on the media channel. Written as it arrives,
-            // like the pictures and for the same reason: the phone is what
-            // decides when it plays.
-            item = recv_feed(&mut feeds.media) => match item {
-                Some(item) => {
-                    session.send_media(item).await?;
-                }
-                // The CarPlay side has gone; there is nothing left to play.
-                None => feeds.media = None,
-            },
-            // The prompt, on the channel the car keeps for speech. Written as it
-            // arrives for the same reason as the music, but the end of it is
-            // also decided here: see `TTS_IDLE`.
-            item = recv_feed(&mut feeds.navi), if session.writes.tts_end.is_none() && !matches!(session.prompt, Prompt::Buffered { .. }) => match item {
-                Some(item) => session.send_navi(item).await?,
-                None => feeds.navi = None,
-            },
-            _ = wait_until(prompt_idle) => session.close_navi().await?,
-            // The voice channel: what the assistant says, and what the other end
-            // of a call says. Written as it arrives, like the three above —
-            // there is no idle timeout, because silence in a call is silence.
-            item = recv_feed(&mut feeds.voice), if !host_voice && !assistant_active && session.writes.audio.is_none() => match item {
-                Some(item) => {
-                    session.send_voice(item).await?;
-                }
-                // The CarPlay side has gone; there is nothing left to say.
-                None => feeds.voice = None,
-            },
-            // What the phone is playing, on the command channel. Written as it
-            // arrives, like the three above: the phone is what decides when the
-            // song changes, and what the car is told is the whole of what is
-            // known, so a message says only what the phone has said.
-            said = recv_feed(&mut feeds.playing) => match said {
+            // Track changes and playback controls use the command lane.
+            said = recv_feed(feeds.playing.as_mut()) => match said {
                 Some(item) => {
                     session.send_playing(item).await?;
                 }
@@ -478,6 +451,54 @@ pub(crate) async fn serve(
                 probed = true;
                 session.probe().await?;
             }
+            // P2L gives speech priority over bulk traffic. Let Ch4 and
+            // ordinary Ch5 both progress even when the other stays ready.
+            speech = next_pair(
+                recv_prompt(feeds.navi.as_mut().filter(|_| allow_navi), prompt_idle),
+                recv_feed(feeds.voice.as_mut().filter(|_| allow_voice)),
+                prefer_navi,
+            ) => match speech {
+                Either::Left(Some(item)) => {
+                    prefer_navi = false;
+                    session.send_navi(item).await?;
+                }
+                Either::Right(Some(item)) => {
+                    prefer_navi = true;
+                    session.send_voice(item).await?;
+                }
+                Either::Left(None) => feeds.navi = None,
+                Either::Right(None) => feeds.voice = None,
+            },
+            // Box MdMain.writeLoop: alternate music and video, polling
+            // control and speech again before each new selection.
+            next = next_pair(
+                recv_feed(feeds.media.as_mut().filter(|_| allow_music)),
+                recv_video(feeds.video.as_ref().filter(|_| allow_video)),
+                prefer_music,
+            ) => match next {
+                Either::Left(Some((queued_at, item))) => {
+                    let max_age = session.behavior.media_max_age();
+                    // A discarded packet does not consume music's turn.
+                    if matches!(item, Media::Pcm { .. }) && max_age.is_some_and(|limit| queued_at.elapsed() > limit) {
+                        tracing::debug!(age_ms = queued_at.elapsed().as_millis(), "carlife.media_expired");
+                        continue;
+                    }
+                    prefer_music = false;
+                    session.send_media(item, max_age.is_some()).await?;
+                }
+                Either::Left(None) => feeds.media = None,
+                Either::Right((generation, frame)) => {
+                    if session.streaming.has_changed()? {
+                        session.observe_stream().await?;
+                    }
+                    if outlet.video_generation() == generation {
+                        prefer_music = true;
+                        session.writes.idr = session.send_video(frame).await?.map(|write| Pending::idr(write, generation));
+                    }
+                }
+            },
+            // Nothing else was ready. Resume reading the HU immediately.
+            _ = std::future::ready(()), if yield_input => {}
         }
     }
 }
@@ -487,7 +508,7 @@ pub(crate) async fn serve(
 struct Feeds<'a> {
     outlet: &'a crate::outlet::Outlet,
     video: Option<Arc<Video>>,
-    media: Option<mpsc::Receiver<Media>>,
+    media: Option<mpsc::Receiver<(Instant, Media)>>,
     navi: Option<mpsc::Receiver<Navi>>,
     voice: Option<mpsc::Receiver<Voice>>,
     playing: Option<mpsc::Receiver<NowPlaying>>,
@@ -496,7 +517,7 @@ struct Feeds<'a> {
 impl Drop for Feeds<'_> {
     fn drop(&mut self) {
         if let Some(rx) = self.media.take() {
-            self.outlet.return_media(rx);
+            self.outlet.release_media(rx);
         }
         if let Some(rx) = self.navi.take() {
             self.outlet.return_navi(rx);
@@ -543,7 +564,7 @@ impl<W: Sender> Drop for Session<'_, W> {
 
 /// A point on a picture `(width, height)`, clamped: a point outside it is not on
 /// it, and a phone given one outside the canvas has nowhere to put it.
-fn clamped(x: i32, y: i32, (width, height): (u32, u32)) -> (u16, u16) {
+pub(crate) fn clamped(x: i32, y: i32, (width, height): (u32, u32)) -> (u16, u16) {
     let width = width.max(1) as i32;
     let height = height.max(1) as i32;
     (x.clamp(0, width - 1) as u16, y.clamp(0, height - 1) as u16)
@@ -630,17 +651,47 @@ fn listed(modules: &[i32]) -> String {
     out
 }
 
-/// The next picture from the CarPlay side, or never if there is no CarPlay
-/// side. Waiting on a future that never resolves is what keeps the branch out of
-/// the way without a second code path in the loop.
-async fn recv_video(video: &mut Option<Arc<Video>>) -> (usize, Frame) {
+/// Poll the preferred lane first without waiting for it or prefetching
+/// from the other lane. Only the selected item leaves its queue.
+async fn next_pair<A, B>(
+    left: impl std::future::Future<Output = A>,
+    right: impl std::future::Future<Output = B>,
+    prefer_left: bool,
+) -> Either<A, B> {
+    if prefer_left {
+        tokio::select! {
+            biased;
+            item = left => Either::Left(item),
+            item = right => Either::Right(item),
+        }
+    } else {
+        tokio::select! {
+            biased;
+            item = right => Either::Right(item),
+            item = left => Either::Left(item),
+        }
+    }
+}
+
+async fn recv_prompt(
+    feed: Option<&mut mpsc::Receiver<Navi>>,
+    idle: Option<Instant>,
+) -> Option<Navi> {
+    tokio::select! {
+        biased;
+        item = recv_feed(feed) => item,
+        _ = wait_until(idle) => Some(Navi::Ended),
+    }
+}
+
+async fn recv_video(video: Option<&Arc<Video>>) -> (usize, Frame) {
     match video {
         Some(video) => video.recv_tagged().await,
         None => std::future::pending().await,
     }
 }
 
-/// The same, for a request the video queue made when it had to drop a picture.
+/// Wait for a request the video queue made when it had to drop a picture.
 /// The counter is watched rather than the drops: two in one burst are one
 /// request, and `request_keyframe` is what decides whether to act on it.
 async fn keyframe_requested(requests: &mut Option<watch::Receiver<u64>>) {
@@ -655,7 +706,7 @@ async fn keyframe_requested(requests: &mut Option<watch::Receiver<u64>>) {
 }
 
 /// An unclaimed feed stays out of the select loop.
-async fn recv_feed<T>(feed: &mut Option<mpsc::Receiver<T>>) -> Option<T> {
+async fn recv_feed<T>(feed: Option<&mut mpsc::Receiver<T>>) -> Option<T> {
     match feed {
         Some(rx) => rx.recv().await,
         None => std::future::pending().await,
@@ -748,6 +799,7 @@ struct Session<'a, W: Sender> {
     /// the microphone, and the reason the two messages that say it are sent once
     /// per change rather than once per block.
     mic_recording: bool,
+    notified_state: SessionState,
     /// Last VR module status, independent of capture.
     vr_module: i32,
     /// Last navigation status queued before the initial module snapshot.
@@ -804,9 +856,7 @@ struct Session<'a, W: Sender> {
     /// position only reaches the phone through it.
     location: Arc<dyn Location>,
     next_tick: Instant,
-    /// Where the finger was the last time the car said. A release has to name it
-    /// — see `touch`.
-    last_touch: Option<(u16, u16)>,
+    touch: TouchParser,
     /// Where the status page reads this session from. Reported to and never
     /// read back through the host report.
     status: Arc<Report>,
@@ -823,6 +873,18 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 impl<W: Sender> Session<'_, W> {
+    fn notify_state_changed(&mut self) {
+        let state = SessionState {
+            video_active: matches!(self.encoder, Encoder::Playing(_)),
+            microphone_active: self.mic_recording,
+            prompt_active: !matches!(self.prompt, Prompt::Closed) || self.writes.tts_end.is_some(),
+        };
+        if state != self.notified_state {
+            self.notified_state = state;
+            self.ports.delegate.state_changed(state);
+        }
+    }
+
     /// The bytes of a frame this code could not read, as the one line that says
     /// so.
     ///
@@ -1006,7 +1068,7 @@ impl<W: Sender> Session<'_, W> {
                 let gps = offered
                     .iter()
                     .find(|info| info.module == proto::CAR_DATA_GPS);
-                let asked = gps.map_or(true, |info| matches!(info.flag, 1 | 2));
+                let asked = gps.is_none_or(|info| matches!(info.flag, 1 | 2));
                 let mut said = format!(
                     "carlife.msg.recv service_type={} cnt={}",
                     names::ServiceType(HU_CAR_DATA_SUBSCRIBE_DONE),
@@ -1218,6 +1280,9 @@ impl<W: Sender> Session<'_, W> {
                     "carlife.msg.recv service_type={}",
                     names::ServiceType(message.service_type)
                 );
+                if let Some(touch) = self.touch.cancel() {
+                    self.send_panel_input(PanelInput::Touch(touch)).await;
+                }
                 self.reset_video_timeline();
                 let reset = message.service_type == HU_VIDEO_ENCODER_RESET;
                 self.awaiting_idr = reset
@@ -1236,6 +1301,7 @@ impl<W: Sender> Session<'_, W> {
                     };
                     self.status.with(|s| s.carlife.encoding = false);
                     self.ports.outlet.encoding(false);
+                    self.notify_state_changed();
                 }
                 let state = if reset {
                     VideoEncoderState::Reset
@@ -1329,9 +1395,7 @@ impl<W: Sender> Session<'_, W> {
                     return self.report_music(proto::MUSIC_IDLE).await;
                 }
                 if let Some(command) = command {
-                    if let Err(e) = self.ports.input.press(command).await {
-                        tracing::warn!("carlife.input_send_failed err={e}");
-                    }
+                    self.send_panel_input(PanelInput::Command(command)).await;
                 }
             }
             HU_ERROR_CODE => {
@@ -1426,40 +1490,47 @@ impl<W: Sender> Session<'_, W> {
             );
             return;
         };
-        if !self
+        let input = if self
             .behavior
             .accept_input(Instant::now().into_std(), &event)
         {
-            self.ports.delegate.event(Event::Input(event));
-            return;
-        }
-        let command = match &event {
-            // Preserve the legacy primary contact regardless of whether
-            // the sender includes the optional second coordinate pair.
-            InputEvent::Action { touch, .. } if matches!(touch.action, 0..=3) => {
-                Some(self.touch(*touch))
-            }
-            InputEvent::Key(key) => {
-                let command = command_for(*key);
-                tracing::info!(
-                    "carlife.msg.recv service_type={} keycode={:#04x}({}) action={}",
-                    names::ServiceType(TOUCH_HARD_KEY),
-                    key,
-                    names::keycode(*key),
-                    action_name(command)
-                );
-                command
-            }
-            _ => None,
+            self.panel_input(&event)
+        } else {
+            None
         };
         self.ports.delegate.event(Event::Input(event));
-        let Some(command) = command else {
-            return;
-        };
-        // Failures are the phone's to have: a press that arrives before the event
-        // channel is up is dropped by the sink with a line of its own.
-        if let Err(e) = self.ports.input.press(command).await {
-            tracing::warn!("carlife.input_send_failed err={e}");
+        if let Some(input) = input {
+            self.send_panel_input(input).await;
+        }
+    }
+
+    fn panel_input(&mut self, event: &InputEvent) -> Option<PanelInput> {
+        if let InputEvent::Key(key) = event {
+            let command = command_for(*key);
+            tracing::info!(
+                "carlife.msg.recv service_type={} keycode={:#04x}({}) action={}",
+                names::ServiceType(TOUCH_HARD_KEY),
+                key,
+                names::keycode(*key),
+                action_name(command)
+            );
+            return event
+                .voice_key()
+                .map(PanelInput::VoiceKey)
+                .or_else(|| command.map(PanelInput::Command));
+        }
+        match self.touch.map(event, self.canvas()) {
+            Ok(touch) => touch.map(PanelInput::Touch),
+            Err(error) => {
+                tracing::warn!(?error, ?event, "carlife.touch_rejected");
+                None
+            }
+        }
+    }
+
+    async fn send_panel_input(&mut self, input: PanelInput) {
+        if let Err(error) = self.ports.input.panel_input(input).await {
+            tracing::warn!(?error, ?input, "carlife.input_send_failed");
         }
     }
 
@@ -1490,24 +1561,6 @@ impl<W: Sender> Session<'_, W> {
             return;
         }
         self.ports.voice.mic(&message.body);
-    }
-
-    /// The original primary-contact report. Delegate::event receives
-    /// every coordinate and the unmodified Android action.
-    ///
-    /// The release names where the finger was. The car repeats the last position
-    /// for it, and that is what the phone needs: it completes a tap only when the
-    /// finger lifts inside the control it went down on, so a release at the
-    /// origin reads as the finger jumping to the top left corner and the tap is
-    /// cancelled instead — a button that animates and does nothing.
-    fn touch(&mut self, touch: proto::TouchAction) -> Command {
-        if matches!(touch.action, TOUCH_UP | 3) {
-            let (x, y) = self.last_touch.unwrap_or((0, 0));
-            return Command::Touch([TouchContact { down: false, x, y }, TouchContact::default()]);
-        }
-        let (x, y) = self.on_canvas(touch.x, touch.y);
-        self.last_touch = Some((x, y));
-        Command::Touch([TouchContact { down: true, x, y }, TouchContact::default()])
     }
 
     /// A fixed profile size takes precedence over settings, the channel table
@@ -1556,13 +1609,6 @@ impl<W: Sender> Session<'_, W> {
             })
     }
 
-    /// The car's own pixels are the phone's: `INIT_DONE` told it which picture to
-    /// measure its touches in, so a touch arrives in those numbers already and is
-    /// only clamped.
-    fn on_canvas(&self, x: i32, y: i32) -> (u16, u16) {
-        clamped(x, y, self.canvas())
-    }
-
     async fn start_video(&mut self) -> Result<()> {
         let now = Instant::now();
         // Pictures produced during PAUSE never reached the decoder.
@@ -1574,6 +1620,7 @@ impl<W: Sender> Session<'_, W> {
         self.encoder = Encoder::Playing(now);
         self.status.with(|s| s.carlife.encoding = true);
         self.ports.outlet.encoding(true);
+        self.notify_state_changed();
         self.dispatch(SessionEvent::VideoEncoder(VideoEncoderState::Started))
             .await?;
         self.channel_touched = Some(now);
@@ -1600,7 +1647,7 @@ impl<W: Sender> Session<'_, W> {
         }
         let idle = self
             .channel_touched
-            .map_or(true, |touched| touched.elapsed() >= HEARTBEAT);
+            .is_none_or(|touched| touched.elapsed() >= HEARTBEAT);
         if idle {
             self.channel_touched = Some(Instant::now());
             self.send(VIDEO_HEARTBEAT, &[]).await
@@ -1748,7 +1795,7 @@ impl<W: Sender> Session<'_, W> {
     /// same player announced twice, and says nothing: a stream that opens after
     /// a silence — which is every start, since the silence put the format down —
     /// is the case this is here for.
-    async fn send_media(&mut self, item: Media) -> Result<()> {
+    async fn send_media(&mut self, item: Media, confirm_pcm: bool) -> Result<()> {
         if !self.behavior.carlife_music() {
             self.media_format = None;
             self.media_streaming = false;
@@ -1781,7 +1828,20 @@ impl<W: Sender> Session<'_, W> {
                         data.len()
                     );
                 }
-                self.send_frame(MEDIA_DATA, timestamp_ms, &data).await
+                // Keep waiting PCM in the timed queue, not behind a stalled
+                // TCP write. USB already completes a whole packet inline.
+                if !confirm_pcm {
+                    return self.send_frame(MEDIA_DATA, timestamp_ms, &data).await;
+                }
+                if let Some(chunk) = outgoing(MEDIA_DATA, timestamp_ms, &data) {
+                    let write = self
+                        .writer
+                        .start_confirmed(chunk)
+                        .await
+                        .context("send music PCM")?;
+                    self.writes.media = Some(Pending::media(write));
+                }
+                Ok(())
             }
             // The phone stopped playing. Saying so is what lets the car put down
             // what it took up for the stream rather than hold it over silence.
@@ -1804,6 +1864,7 @@ impl<W: Sender> Session<'_, W> {
             }
             Navi::Pcm { timestamp_ms, data } if matches!(self.prompt, Prompt::Closed) => {
                 self.prompt = Prompt::Buffered { timestamp_ms, data };
+                self.notify_state_changed();
                 self.dispatch(SessionEvent::TtsStarting).await
             }
             Navi::Pcm { timestamp_ms, data } => self.prompt_pcm(timestamp_ms, &data).await,
@@ -1839,112 +1900,50 @@ impl<W: Sender> Session<'_, W> {
         Ok(())
     }
 
-    /// One thing the phone's speech produced, on the voice channel.
-    ///
-    /// The same three messages as the navigation channel and in the same order,
-    /// with two differences: the body is what the phone's speech stream produced
-    /// — a call or the assistant, which the car plays on the one channel it
-    /// keeps for speech that runs both ways — and there is no idle timeout. A
-    /// prompt that stops talking has ended; a call that stops talking has not.
+    // A call and an assistant share the same confirmed microphone and VR writes.
+    async fn start_audio(&mut self, mut writes: Vec<audio::AudioCommand>) -> Result<()> {
+        use audio::{AudioCommand::*, VrStatus};
+        if self.voice_open {
+            self.voice_open = false;
+            writes.splice(..0, [VrStop, MicEnd, SetVrModule(VrStatus::Idle)]);
+        }
+        let mut commands = writes.into_iter();
+        let Some(first) = commands.next() else {
+            return Ok(());
+        };
+        self.writes.audio_tail = commands;
+        self.audio_command(first).await
+    }
+
     async fn send_voice(&mut self, item: Voice) -> Result<()> {
+        use audio::{AudioCommand::*, VrStatus};
         match item {
             Voice::Format { rate, channels } => {
-                // The same format for a player that is already open in it is one
-                // announced twice. A player that was closed is not that: the
-                // recording ends with it, so the next request has to ask for it
-                // again — the phone's own app announces every one of them.
                 if self.voice_open && self.voice_format == Some((rate, channels)) {
                     return Ok(());
                 }
-                // A player open at another format is put down first, for the
-                // reason the prompt channel does the same — and putting it down
-                // stops the recording, so the new one starts it again below.
-                if self.voice_open {
-                    self.close_voice().await?;
-                }
                 self.voice_format = Some((rate, channels));
-                self.open_voice().await
             }
-            Voice::Pcm { timestamp_ms, data } => {
-                if !self.voice_open {
-                    self.open_voice().await?;
-                }
-                self.send_frame(VR_DATA, timestamp_ms, &data).await
+            Voice::Pcm { timestamp_ms, data } if self.voice_open => {
+                return self.send_frame(VR_DATA, timestamp_ms, &data).await;
             }
-            Voice::Ended => self.close_voice().await,
+            Voice::Ended => return self.start_audio(Vec::new()).await,
+            Voice::Pcm { .. } => {}
         }
-    }
-
-    /// Opens the voice player, and the car's microphone with it.
-    ///
-    /// The phone asks for the two together: a stream that runs both ways is one
-    /// it is listening on, and the first thing it sends about it is the command
-    /// that opens the microphone. So the car is told to record before it is told
-    /// the format — the order the phone's own messages arrive in.
-    async fn open_voice(&mut self) -> Result<()> {
-        self.voice_open = true;
-        self.report_recording(true).await?;
         let (rate, channels) = self.voice_format.unwrap_or((16_000, 1));
-        tracing::info!(
-            "carlife.msg.send service_type={} sampleRate={rate} \
-             channelConfig={channels} sampleFormat=16",
-            names::ServiceType(VR_INIT)
-        );
-        self.send(VR_INIT, &proto::media_init(rate, channels)).await
-    }
-
-    /// Closes the voice player, and the recording with it.
-    async fn close_voice(&mut self) -> Result<()> {
-        if !self.voice_open {
-            return Ok(());
+        let mut writes = vec![
+            MicStart,
+            SetVrModule(VrStatus::Running),
+            VrInit { rate, channels },
+        ];
+        if let Voice::Pcm { timestamp_ms, data } = item {
+            let pcm = VrData { timestamp_ms, data };
+            if pcm.validate() {
+                writes.push(pcm);
+            }
         }
-        self.voice_open = false;
-        tracing::debug!(
-            "carlife.msg.send service_type={}",
-            names::ServiceType(VR_STOP)
-        );
-        self.send(VR_STOP, &[]).await?;
-        self.report_recording(false).await
-    }
-
-    /// Starts or stops the car's recording, and says whether the voice channel
-    /// is live.
-    ///
-    /// Two messages, both sent once per change rather than once per block: the
-    /// command that opens and closes the microphone, and the module state the
-    /// car reads to decide what to do with the music underneath. They go
-    /// together because they have one cause — the voice channel is, or is no
-    /// longer, open.
-    async fn report_recording(&mut self, on: bool) -> Result<()> {
-        if self.mic_recording == on {
-            return Ok(());
-        }
-        self.mic_recording = on;
-        let (command, state) = if on {
-            tracing::info!(
-                "carlife.msg.send service_type={} action=record_start",
-                names::ServiceType(MIC_RECOG_START)
-            );
-            (MIC_RECOG_START, proto::VR_RUNNING)
-        } else {
-            tracing::info!(
-                "carlife.msg.send service_type={} action=record_end",
-                names::ServiceType(MIC_RECORD_END)
-            );
-            (MIC_RECORD_END, proto::MODULE_IDLE)
-        };
-        self.send(command, &[]).await?;
-        let body = proto::module_status(proto::VR_MODULE, state);
-        // The car is told on the voice channel as well, and first: the two are
-        // written from different threads on the phone, and on the wire this one
-        // leads.
-        tracing::debug!(
-            "carlife.msg.send service_type={}",
-            names::ServiceType(VR_MODULE_STATUS)
-        );
-        self.send_frame(VR_MODULE_STATUS, 0, &body).await?;
-        self.send(MODULE_STATUS, &body).await?;
-        self.vr_reported(state);
+        self.start_audio(writes).await?;
+        self.voice_open = true;
         Ok(())
     }
 

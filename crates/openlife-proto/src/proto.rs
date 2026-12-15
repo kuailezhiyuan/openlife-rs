@@ -76,7 +76,7 @@ fn int_of(body: &[u8], number: u32) -> Option<i64> {
 }
 
 /// The value of a single string field, left as bytes.
-fn bytes_of<'a>(body: &'a [u8], number: u32) -> Option<&'a [u8]> {
+fn bytes_of(body: &[u8], number: u32) -> Option<&[u8]> {
     let mut fields = Fields::new(body);
     while let Some(field) = fields.next_field() {
         if let Field::Bytes { number: n, value } = field {
@@ -89,7 +89,7 @@ fn bytes_of<'a>(body: &'a [u8], number: u32) -> Option<&'a [u8]> {
 }
 
 /// The value of a single string field, as the text it is.
-fn str_of<'a>(body: &'a [u8], number: u32) -> Option<&'a str> {
+fn str_of(body: &[u8], number: u32) -> Option<&str> {
     std::str::from_utf8(bytes_of(body, number)?).ok()
 }
 
@@ -525,6 +525,9 @@ pub const NAVI_IDLE: i32 = 0;
 
 /// `NaviState.RUNNING`: navigation is active.
 pub const NAVI_RUNNING: i32 = 1;
+
+/// Explicit navigation stop (CarLife-Android-Vehicle NAVI_STATUS_STOP).
+pub const NAVI_STOP: i32 = 2;
 
 /// `PhoneState.IDLE` and `VRState.IDLE`: the state the two modules above are in
 /// whenever this side has anything to say about them.
