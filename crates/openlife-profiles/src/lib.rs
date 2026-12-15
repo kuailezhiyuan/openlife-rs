@@ -4,7 +4,7 @@ pub mod honda;
 
 pub use behavior::ProfileBehavior;
 use openlife_md::machine::Size;
-pub use openlife_md::{AssistantMode, CallMode, VideoQueueLimits, VideoRecovery};
+pub use openlife_md::{AssistantMode, AudioProfile, CallMode, VideoQueueLimits, VideoRecovery};
 use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -25,10 +25,9 @@ pub struct Profile {
     pub media_max_age: Option<Duration>,
     pub duplicate_down_window: Option<Duration>,
     pub hud: Option<Hud>,
-    pub siri_half_duplex: bool,
-    pub assistant_mode: AssistantMode,
-    /// Used only when the host requests automatic call routing.
-    pub call_mode: CallMode,
+    /// Map VR start to the voice key, suppressing echoes and duplicate presses.
+    pub vr_start_as_voice_key: bool,
+    pub audio: AudioProfile,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,9 +43,13 @@ impl Profile {
             media_max_age: None,
             duplicate_down_window: None,
             hud: None,
-            siri_half_duplex: false,
-            assistant_mode: AssistantMode::VrHalfDuplex,
-            call_mode: CallMode::DownlinkOnly,
+            vr_start_as_voice_key: false,
+            audio: AudioProfile {
+                assistant: AssistantMode::VrHalfDuplex,
+                call: CallMode::DownlinkOnly,
+                close_mic_before_direct_reply: false,
+                restart_vr_before_listen: false,
+            },
             video: VideoProfile {
                 fixed_size: None,
                 pause_keepalive: None,

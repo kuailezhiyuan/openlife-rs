@@ -178,7 +178,7 @@ impl<W: Sender> Session<'_, W> {
                     if playing == was_moving {
                         return Ok(());
                     }
-                    let music = !self.calls.owns_audio() && self.behavior.carlife_music();
+                    let music = !self.audio.in_call() && self.behavior.carlife_music();
                     if music && playing && had_reading {
                         self.send(MEDIA_RESUME_PLAY, &[]).await?;
                         // And then a start again, everything a start gets: a

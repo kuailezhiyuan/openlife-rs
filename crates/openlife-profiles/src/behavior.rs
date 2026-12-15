@@ -1,8 +1,8 @@
 use crate::{honda, resolve, Hud, Profile};
 use openlife_md::{
-    proto, AssistantCommand, AudioCommand, CallMode, Command, HostNavigation, InputEvent,
-    ModuleControl, NavigationStatus, NextTurn, Point, RouteId, SessionAction, SessionBehavior,
-    SessionEvent, StandardBehavior, Subscriptions, TurnDetail, VrStatus,
+    proto, AudioProfile, CallMode, Command, HostNavigation, InputEvent, ModuleControl,
+    NavigationStatus, NextTurn, Point, RouteId, SessionAction, SessionBehavior, SessionEvent,
+    StandardBehavior, Subscriptions, TurnDetail,
 };
 use std::time::{Duration, Instant};
 
@@ -14,21 +14,14 @@ pub struct ProfileBehavior {
     subscriptions: Subscriptions,
     held: Option<(Point, Instant)>,
     hud: HudState,
-    speech: Speech,
+    audio_config: Option<Box<AudioConfig>>,
     call_navi: Option<bool>,
     last_vr_report: Option<Instant>,
     last_voice_key: Option<Instant>,
     bluetooth_music: bool,
 }
 
-// A late channel ID must not change the sequence halfway through a turn.
-#[derive(Clone, Copy)]
-enum Speech {
-    Waiting,
-    Standard,
-    Listening,
-    Replying,
-}
+type AudioConfig = dyn Fn(&mut AudioProfile) + Send + Sync;
 
 #[derive(Default)]
 struct HudState {
@@ -147,7 +140,7 @@ impl ProfileBehavior {
             subscriptions,
             held: None,
             hud: HudState::default(),
-            speech: Speech::Waiting,
+            audio_config: None,
             call_navi: None,
             last_vr_report: None,
             last_voice_key: None,
@@ -158,6 +151,16 @@ impl ProfileBehavior {
     /// The host routes music over Bluetooth for this connection.
     pub fn with_bluetooth_music(mut self) -> Self {
         self.bluetooth_music = true;
+        self
+    }
+
+    /// Apply host settings to a fresh copy of the selected profile at each
+    /// assistant turn or call start. Active turns and calls keep their settings.
+    pub fn with_audio_config(
+        mut self,
+        configure: impl Fn(&mut AudioProfile) + Send + Sync + 'static,
+    ) -> Self {
+        self.audio_config = Some(Box::new(configure));
         self
     }
 
@@ -219,12 +222,12 @@ impl SessionBehavior for ProfileBehavior {
         !(self.profile.channel == Some(honda::CHANNEL_20772104) && self.bluetooth_music)
     }
 
-    fn assistant_mode(&self) -> crate::AssistantMode {
-        self.profile.assistant_mode
-    }
-
-    fn call_mode(&self) -> CallMode {
-        self.profile.call_mode
+    fn audio_profile(&self) -> AudioProfile {
+        let mut audio = self.profile.audio;
+        if let Some(configure) = &self.audio_config {
+            configure(&mut audio);
+        }
+        audio
     }
 
     fn call_changed(&mut self, mode: Option<CallMode>) {
@@ -244,14 +247,14 @@ impl SessionBehavior for ProfileBehavior {
     }
 
     fn module_command(&self, control: ModuleControl) -> Option<Command> {
-        (self.profile.siri_half_duplex
+        (self.profile.vr_start_as_voice_key
             && control.module == proto::VR_MODULE
             && control.state == proto::VR_RUNNING)
             .then_some(Command::Siri)
     }
 
     fn accept_module_command(&mut self, now: Instant, command: Command) -> bool {
-        if !self.profile.siri_half_duplex || command != Command::Siri {
+        if !self.profile.vr_start_as_voice_key || command != Command::Siri {
             return true;
         }
         // HeadSwap CarLifeSession.VR_ECHO_MS suppresses reflected VR=1 before key debounce.
@@ -260,47 +263,12 @@ impl SessionBehavior for ProfileBehavior {
             && self.accept_voice_key(now)
     }
 
-    fn assistant(&mut self, command: AssistantCommand) -> Vec<AudioCommand> {
-        use AssistantCommand::*;
-        use AudioCommand::*;
-        use Speech::*;
-        use VrStatus::*;
-
-        let running = ReportVrModule(Running);
-        let idle = ReportVrModule(Idle);
-        let init = VrInit {
-            rate: 16_000,
-            channels: 1,
-        };
-        let (next, writes) = match (self.speech, command) {
-            (Waiting, intent @ (Listen | Reply)) if !self.profile.siri_half_duplex => {
-                (Standard, self.standard.assistant(intent))
-            }
-            (Standard, End) => (Waiting, self.standard.assistant(End)),
-            (Standard, intent) => (Standard, self.standard.assistant(intent)),
-            // Carlife_on_box@d9397d90 NativeServiceState.applicationMicrophone raises VR before capture.
-            (Waiting, Listen) => (Listening, vec![running, MicStart]),
-            (Replying, Listen) => (Listening, vec![VrStop, idle, running, MicStart]),
-            // Locally close possible implicit capture even on a direct reply.
-            (Waiting, Reply) => (Replying, vec![running, MicEnd, init]),
-            (Listening, Reply) => (Replying, vec![MicEnd, init]),
-            (Replying, Data { timestamp_ms, data }) => {
-                (Replying, vec![VrData { timestamp_ms, data }])
-            }
-            (Listening, End) => (Waiting, vec![MicEnd, idle]),
-            (Replying, End) => (Waiting, vec![VrStop, idle]),
-            _ => return Vec::new(),
-        };
-        self.speech = next;
-        writes
-    }
-
     fn tts_requires_navi(&self) -> bool {
         self.call_navi.unwrap_or(self.profile.hud.is_some())
     }
 
     fn accept_input(&mut self, now: Instant, event: &InputEvent) -> bool {
-        if self.profile.siri_half_duplex && event.voice_key() == Some(true) {
+        if self.profile.vr_start_as_voice_key && event.voice_key() == Some(true) {
             return self.accept_voice_key(now);
         }
         let Some(window) = self.profile.duplicate_down_window else {

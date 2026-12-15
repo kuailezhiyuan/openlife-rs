@@ -15,8 +15,8 @@
 1. **三层继承只发生在静态配置上，运行时每条连接始终只有一个决策者**：
    > 一个连接 → 一个 MD 事件循环（`openlife-md`）→ 一个 `SessionBehavior`（`ProfileBehavior` 组合 `StandardBehavior`）→ 一个有序写入执行器（`Writes`）。
 2. **静态配置（数据）与运行时状态机严格分离**：
-   - `Profile`、`VideoProfile`、`Hud` 是纯 `Copy`、`const fn` 可构造的静态数据结构，只描述“这台车需要什么策略”，不包含定时器、锁、通道或运行态。
-   - 所有连接期状态（按压防抖记录、HUD 缓存与保活时间、Siri 语音轮次、蓝牙音源锁存）全部集中由每连接独占的 `ProfileBehavior` 管理。
+   - `Profile`、`VideoProfile`、`AudioProfile`、`Hud` 是纯 `Copy`、`const fn` 可构造的静态数据结构，只描述“这台车需要什么策略”，不包含定时器、锁、通道或运行态。
+   - 所有连接期状态（按压防抖记录、HUD 缓存与保活时间、语音键/VR 回声防抖、通话导航锁存、蓝牙音源锁存）全部集中由每连接独占的 `ProfileBehavior` 管理。
 3. **纯函数组合覆盖，拒绝 Trait 继承树、宏与一车一状态机**：
    - Rust 的 supertrait 只能约束接口，不能自动合并字段默认值；若用 trait 继承表达 `默认 → 品牌 → 车型`，极易演变成每台车写一套 `SessionBehavior` 实现，导致行为碎片化。
    - 使用普通 `struct` + `const fn` 逐层覆写字段，使“某个渠道号相对基线改了哪些参数”在代码中一目了然，也便于直接编写单元测试断言每层的增量差异。
@@ -87,16 +87,16 @@ CarLife 车机在握手阶段会发送 `HU_INFO` 与 `HU_STATISTIC_INFO`。由�
 | 视频画布尺寸 | 首次 `HU_VIDEO_ENCODER_INIT` 前有效 | 首次 `INIT` 后 `init_format` 锁定；之后再收到新 `ChannelId` 或重复 `INIT` 不改画布 |
 | 视频队列预算与关键帧恢复 | 支持动态更新 | 收到 `ChannelId` 触发 `standard.set_video_recovery(...)` 与 `Session::configure_video_queue()`；尚未完成的 `EncoderReset` 需求会保留 |
 | 活动路线、Ch4 播报与 TBT 订阅 | 支持平滑衔接 | 迟报 `ChannelId` 时保留 `hud.route`、`hud.tts_holds_navi` 与 `tbt_active`；若切换回不支持 `hud` 的 Profile 且仅 TTS 持有导航，自动补发 `NAVI=0` |
-| 语音助手轮次（`Speech`） | 每轮开始时锁定 | 进行中的一轮对话（`Listen`/`Reply` 到 `End`）绝不在中途切换标准/半双工命令序列，新 Profile 从下一轮生效 |
+| 助手轮次与通话音频（`AudioProfile`） | 每轮 / 每通开始时冻结 | `openlife-md` 在 `AssistantCommand::Start` 或非静音 `CallCommand::Start` 时读取一次 `SessionBehavior::audio_profile()`（含 `ProfileBehavior::with_audio_config` 闭包覆盖）并冻结到本轮/本通结束；新的 `ChannelId` 或配置变化仅从下一轮/下一通生效 |
 | 重复 `ChannelId` 变更 | 仅配置变化时重置局部状态 | 仅当 `resolve(channel) != self.profile` 时清空 `held`、`last_voice_key` 与 `hud` 转向缓存 |
 
 ---
 
 ## 3. `Profile` 全字段参考与本田 `20772104` 配置拆解
 
-### 3.1 `Profile`、`VideoProfile` 与 `Hud` 字段总表
+### 3.1 `Profile`、`VideoProfile`、`AudioProfile` 与 `Hud` 字段总表
 
-代码定义见 [crates/openlife-profiles/src/lib.rs](../crates/openlife-profiles/src/lib.rs#L10-L55) 与 [crates/openlife-profiles/src/honda.rs](../crates/openlife-profiles/src/honda.rs#L14-L62)。
+代码定义见 [crates/openlife-profiles/src/lib.rs](../crates/openlife-profiles/src/lib.rs#L10-L63) 与 [crates/openlife-profiles/src/honda.rs](../crates/openlife-profiles/src/honda.rs#L14-L64)。
 
 | 字段 | 类型 | `Profile::generic()` | `honda::hu_20772104()` | 对应的 `SessionBehavior` 接口 | 运行时效果与本田 `20772104` 依据 |
 | --- | --- | --- | --- | --- | --- |
@@ -110,9 +110,11 @@ CarLife 车机在握手阶段会发送 `HU_INFO` 与 `HU_STATISTIC_INFO`。由�
 | `media_max_age` | `Option<Duration>` | `None` | `Some(300ms)` | `media_max_age()` | 过期丢弃超过 300 ms 的排队音乐 PCM（`Format` 与 `Ended` 永不过期），并开启 PCM 本地写确认 |
 | `duplicate_down_window` | `Option<Duration>` | `None` | `Some(150ms)` | `accept_input()` | 未抬起时过滤 150 ms 内同坐标单指重复 `DOWN`（过滤后 `Delegate::event` 仍可观察原始事件） |
 | `hud` | `Option<Hud>` | `None` | `Some(1s, 2s)` | `tts_requires_navi()`, `on_event()`, `next_deadline()` | 启用 HUD 协调：首次 `SHOW` 前补一次 `NAVI=1`；同向同路名且距离未反增 ≥40 m 时按 `update_interval` (1s) 合并；无更新时按 `keepalive_interval` (2s) 周期 `UPDATE` 保活；`TurnPending` 保留屏幕显示但暂停刷新；路线结束立即 `action=3 → NAVI=2`，Ch4 播完不再补 `0`；路名按 24 显示格 / 14 码点 / 31 字节裁剪补空格，空路名补中文 |
-| `assistant_mode` | `AssistantMode` | `VrHalfDuplex` | 继承默认 | `assistant_mode()` | 显式助手轮次在 `Start` 时选定模式，宿主可用 `Some(mode)` 覆盖本轮 |
-| `call_mode` | `CallMode` | `DownlinkOnly` | 继承默认 | `call_mode()` | `CallCommand::start(None, microphone)` 使用车型默认模式，指定模式仅影响当前通话 |
-| `siri_half_duplex` | `bool` | `false` | `true` | `assistant()`, `module_command()`, `accept_module_command()`, `accept_input()`, `vr_running_reported()` | 使用本田 Ch5 半双工 Siri 包序（`Listen` 报 `VR=1 → MIC_START`，`Reply` 报 `MIC_END → VR_INIT`，`End` 报收尾与 `VR=0`）；将 Ch1 `VR=1` 映射为 `Command::Siri`；1500 ms VR 回声抑制 + 500 ms 语音键跨通道防抖；Ch5 普通双向通话不受影响 |
+| `audio.assistant` | `AssistantMode` | `VrHalfDuplex` | 继承默认 | `audio_profile()` | 显式助手轮次在 `AssistantCommand::Start { microphone }` 时冻结模式；宿主可通过 `ProfileBehavior::with_audio_config` 覆盖，仅对后续新轮次生效（不承诺真机全双工） |
+| `audio.call` | `CallMode` | `DownlinkOnly` | 继承默认 | `audio_profile()` | 非静音 `CallCommand::Start { microphone, muted: false }` 冻结该模式；宿主同样可通过 `ProfileBehavior::with_audio_config` 覆盖，`muted: true` 固定走 `CallMode::Muted` |
+| `audio.close_mic_before_direct_reply` | `bool` | `false` | `true` | `audio_profile()` | `VrHalfDuplex` 直接回复前先发 `MIC_RECORD_END` 再发 `VR_INIT`，保留本田 Ch5 半双工包序 |
+| `audio.restart_vr_before_listen` | `bool` | `false` | `true` | `audio_profile()` | `VrHalfDuplex` 从回复切回收音时在 `VR_STOP` 后补发 `VR=0 → VR=1` 再发 `MIC_RECOG_START`，保留本田 Ch5 半双工包序 |
+| `vr_start_as_voice_key` | `bool` | `false` | `true` | `module_command()`, `accept_module_command()`, `accept_input()`, `vr_running_reported()` | 将 Ch1 `VR=1` 映射为 `Command::Siri`，并启用 1500 ms VR 回声抑制与 500 ms 语音键跨通道防抖 |
 | `bluetooth_music`（运行态） | `bool` | 初始 `false` | 可由 `.with_bluetooth_music()` 或 `AUDIO_TRANSMISSION_MODE=1` 置 `true` | `feature_configs()`, `carlife_music()` | 与 `20772104` 组合时关闭 CarLife 音乐通道：初始/控制 `MUSIC` 均回 `0` 且不发 `Play`/`Pause`，Ch3 静音；Ch6 播放硬键与歌曲元数据订阅不受影响 |
 
 ### 3.2 当前实现中仍绑定本田的四处细节（扩展前必读）

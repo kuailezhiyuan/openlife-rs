@@ -214,92 +214,16 @@ async fn honda_hides_and_stops_navigation_before_the_last_prompt_packet() {
     .await;
 }
 
-struct CallModeBehavior(ProfileBehavior, openlife_md::CallMode);
-
-impl SessionBehavior for CallModeBehavior {
-    fn handshake(
-        &mut self,
-        event: openlife_md::HandshakeEvent<'_>,
-    ) -> Vec<openlife_md::HandshakeStep> {
-        self.0.handshake(event)
-    }
-    fn subscriptions(&self) -> Subscriptions {
-        self.0.subscriptions()
-    }
-    fn tts_requires_navi(&self) -> bool {
-        self.0.tts_requires_navi()
-    }
-    fn accept_input(&mut self, now: std::time::Instant, event: &openlife_md::InputEvent) -> bool {
-        self.0.accept_input(now, event)
-    }
-    fn module_command(&self, control: openlife_md::ModuleControl) -> Option<Command> {
-        self.0.module_command(control)
-    }
-    fn accept_module_command(&mut self, now: std::time::Instant, command: Command) -> bool {
-        self.0.accept_module_command(now, command)
-    }
-    fn vr_running_reported(&mut self, now: std::time::Instant) {
-        self.0.vr_running_reported(now);
-    }
-    fn feature_configs(&mut self, configs: &[(String, i32)]) {
-        self.0.feature_configs(configs);
-    }
-    fn carlife_music(&self) -> bool {
-        self.0.carlife_music()
-    }
-    fn media_max_age(&self) -> Option<Duration> {
-        self.0.media_max_age()
-    }
-    fn call_mode(&self) -> openlife_md::CallMode {
-        self.1
-    }
-    fn call_changed(&mut self, mode: Option<openlife_md::CallMode>) {
-        self.0.call_changed(mode);
-    }
-    fn assistant(
-        &mut self,
-        command: openlife_md::AssistantCommand,
-    ) -> Vec<openlife_md::AudioCommand> {
-        self.0.assistant(command)
-    }
-    fn fixed_video_size(&self) -> Option<openlife_md::machine::Size> {
-        self.0.fixed_video_size()
-    }
-    fn video_pause_keepalive(&self) -> Option<Duration> {
-        self.0.video_pause_keepalive()
-    }
-    fn recover_video_on_foreground(&self) -> bool {
-        self.0.recover_video_on_foreground()
-    }
-    fn max_video_frame_bytes(&self) -> Option<usize> {
-        self.0.max_video_frame_bytes()
-    }
-    fn video_queue_limits(&self) -> Option<openlife_md::VideoQueueLimits> {
-        self.0.video_queue_limits()
-    }
-    fn filters_media(&self) -> bool {
-        self.0.filters_media()
-    }
-    fn filter_media(&mut self, track: &mut openlife_md::Track, art: &mut Option<Vec<u8>>) {
-        self.0.filter_media(track, art);
-    }
-    fn on_event(
-        &mut self,
-        now: std::time::Instant,
-        event: openlife_md::SessionEvent,
-    ) -> Vec<openlife_md::SessionAction> {
-        self.0.on_event(now, event)
-    }
-    fn next_deadline(&self) -> Option<std::time::Instant> {
-        self.0.next_deadline()
-    }
+struct AudioSettings {
+    assistant: Option<openlife_md::AssistantMode>,
+    call: Option<openlife_md::CallMode>,
 }
 
 struct AudioHost {
     connected: mpsc::UnboundedSender<SessionHandle>,
     outlet: Arc<openlife_md::outlet::Outlet>,
     bluetooth: bool,
-    call_mode: Option<openlife_md::CallMode>,
+    audio: Arc<Mutex<AudioSettings>>,
     events: Mutex<Vec<Event>>,
     releases: Mutex<usize>,
     report: Arc<openlife_md::report::Report>,
@@ -317,10 +241,16 @@ impl Delegate for AudioHost {
                 media: false,
             })
         };
-        match self.call_mode {
-            Some(mode) => Box::new(CallModeBehavior(base, mode)),
-            None => Box::new(base),
-        }
+        let settings = self.audio.clone();
+        Box::new(base.with_audio_config(move |audio| {
+            let settings = settings.lock().unwrap();
+            if let Some(mode) = settings.assistant {
+                audio.assistant = mode;
+            }
+            if let Some(mode) = settings.call {
+                audio.call = mode;
+            }
+        }))
     }
     fn connected(&self, session: SessionHandle) {
         self.connected.send(session).unwrap();
@@ -411,7 +341,10 @@ async fn replay_host<F: Future<Output = ()>>(
         connected,
         outlet: Default::default(),
         bluetooth,
-        call_mode,
+        audio: Arc::new(Mutex::new(AudioSettings {
+            assistant: None,
+            call: call_mode,
+        })),
         events: Mutex::default(),
         releases: Mutex::default(),
         report: Default::default(),

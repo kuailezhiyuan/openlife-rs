@@ -5,22 +5,18 @@ mod independent;
 use super::*;
 use crate::{
     AssistantCommand::{self, *},
-    AudioCommand::{self, *},
-    CallMode,
+    AssistantMode, AudioProfile, CallMode,
     HostCommand::Assistant,
-    VrStatus,
 };
 use futures_util::FutureExt;
-use std::{collections::VecDeque, io::ErrorKind};
+use std::io::ErrorKind;
 use tokio::io::AsyncReadExt;
 use tokio::sync::mpsc::error::TrySendError;
 
-type AssistantFn = fn(AssistantCommand) -> Vec<AudioCommand>;
-
 struct TestBehavior {
     standard: StandardBehavior,
-    call_modes: Arc<Mutex<VecDeque<CallMode>>>,
-    assistant: Option<AssistantFn>,
+    profile: Arc<Mutex<AudioProfile>>,
+    vr_reports: Arc<Mutex<Vec<std::time::Instant>>>,
 }
 
 impl SessionBehavior for TestBehavior {
@@ -32,26 +28,12 @@ impl SessionBehavior for TestBehavior {
         self.standard.subscriptions()
     }
 
-    fn call_mode(&self) -> CallMode {
-        self.call_modes
-            .lock()
-            .unwrap()
-            .front()
-            .copied()
-            .unwrap_or_default()
+    fn vr_running_reported(&mut self, now: std::time::Instant) {
+        self.vr_reports.lock().unwrap().push(now);
     }
 
-    fn call_changed(&mut self, mode: Option<CallMode>) {
-        if mode.is_none() {
-            self.call_modes.lock().unwrap().pop_front();
-        }
-    }
-
-    fn assistant(&mut self, command: AssistantCommand) -> Vec<AudioCommand> {
-        match self.assistant {
-            Some(f) => f(command),
-            None => self.standard.assistant(command),
-        }
+    fn audio_profile(&self) -> AudioProfile {
+        *self.profile.lock().unwrap()
     }
 
     fn on_event(&mut self, now: std::time::Instant, event: SessionEvent) -> Vec<SessionAction> {
@@ -72,21 +54,24 @@ struct Host {
     releases: Mutex<usize>,
     calls: Mutex<Vec<Option<CallMode>>>,
     turns: Mutex<Vec<Option<crate::AssistantState>>>,
-    call_modes: Arc<Mutex<VecDeque<CallMode>>>,
-    assistant: Option<AssistantFn>,
+    profile: Arc<Mutex<AudioProfile>>,
+    vr_reports: Arc<Mutex<Vec<std::time::Instant>>>,
 }
 
 impl Delegate for Host {
     fn behavior(&self) -> Box<dyn SessionBehavior> {
         Box::new(TestBehavior {
             standard: StandardBehavior::default(),
-            call_modes: self.call_modes.clone(),
-            assistant: self.assistant,
+            profile: self.profile.clone(),
+            vr_reports: self.vr_reports.clone(),
         })
     }
 
     fn connected(&self, session: SessionHandle) {
         if self.pre_submit {
+            session
+                .try_send(Assistant(Start { microphone: false }))
+                .unwrap();
             session.try_send(Assistant(Reply)).unwrap();
         }
         *self.audio.lock().unwrap() = Some(session);
@@ -120,20 +105,23 @@ impl Delegate for Host {
 }
 
 impl Host {
-    fn with_call_mode(mode: CallMode) -> Self {
-        Self::with_call_modes([mode])
+    fn with_call_mode(call: CallMode) -> Self {
+        Self::with_profile(AudioProfile {
+            call,
+            ..Default::default()
+        })
     }
 
-    fn with_call_modes(modes: impl IntoIterator<Item = CallMode>) -> Self {
-        Self {
-            call_modes: Arc::new(Mutex::new(modes.into_iter().collect())),
-            ..Self::default()
-        }
+    fn with_assistant_mode(assistant: AssistantMode) -> Self {
+        Self::with_profile(AudioProfile {
+            assistant,
+            ..Default::default()
+        })
     }
 
-    fn with_assistant(assistant: AssistantFn) -> Self {
+    fn with_profile(profile: AudioProfile) -> Self {
         Self {
-            assistant: Some(assistant),
+            profile: Arc::new(Mutex::new(profile)),
             ..Self::default()
         }
     }
@@ -185,22 +173,20 @@ async fn mic_block(car: &mut Car, bytes: &[u8]) {
 
 #[tokio::test(start_paused = true)]
 async fn capture_alone_delimits_mic_delivery_without_starting_vr() {
-    let host = Host::with_assistant(|cmd| match cmd {
-        Listen => vec![MicStart],
-        End => vec![MicEnd],
-        _ => Vec::new(),
-    });
+    let host = Host::default();
     host.connect(65536, |mut car, audio, mic| async move {
         car.greet(1).await;
         car.expect(MODULE_STATUS).await;
         mic_block(&mut car, &[1, 2]).await;
         assert!(mic.heard.lock().unwrap().is_empty());
-        audio.send(Assistant(Listen)).await.unwrap();
+        audio.send(HostCommand::Microphone(true)).await.unwrap();
+        car.expect(MODULE_STATUS).await;
         assert!(car.expect(MIC_RECOG_START).await.body.is_empty());
         mic_block(&mut car, &[3, 4]).await;
         assert_eq!(mic.next_block().await, [3, 4]);
-        audio.send(Assistant(End)).await.unwrap();
+        audio.send(HostCommand::Microphone(false)).await.unwrap();
         assert!(car.expect(MIC_RECORD_END).await.body.is_empty());
+        car.expect(MODULE_STATUS).await;
         mic_block(&mut car, &[5, 6]).await;
         assert_eq!(*mic.heard.lock().unwrap(), [3, 4]);
         car.expect_silence(Duration::from_millis(50)).await;
@@ -210,128 +196,82 @@ async fn capture_alone_delimits_mic_delivery_without_starting_vr() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn invalid_formats_and_oversized_pcm_do_not_abort_later_commands() {
-    Host::with_assistant(|cmd| match cmd {
-        Listen => vec![VrInit {
-            rate: 0,
-            channels: 1,
-        }],
-        Reply => vec![VrInit {
-            rate: 16000,
-            channels: 0,
-        }],
-        Data { timestamp_ms, data } => vec![VrData { timestamp_ms, data }],
-        End => vec![VrStop],
-        _ => unreachable!("only VR intents reach the profile"),
-    })
-    .connect(65536, |mut car, session, _| async move {
-        car.introduce("20062100").await;
-        session.try_send(Assistant(Listen)).unwrap();
-        session.try_send(Assistant(Reply)).unwrap();
-        session
-            .try_send(Assistant(Data {
-                timestamp_ms: 0,
-                data: vec![0; frame::max_body(frame::VR) as usize + 1],
-            }))
-            .unwrap();
-        session.try_send(Assistant(End)).unwrap();
-        car.expect(VR_STOP).await;
-    })
-    .await
-    .unwrap();
-}
-
-#[tokio::test(start_paused = true)]
-async fn mic_end_leaves_the_vr_module_running_until_explicitly_stopped() {
-    Host::with_assistant(|cmd| match cmd {
-        Listen => vec![MicStart],
-        Reply => vec![SetVrModule(VrStatus::Running)],
-        Data { .. } => vec![MicEnd],
-        End => vec![SetVrModule(VrStatus::Idle)],
-        _ => unreachable!("only VR intents reach the profile"),
-    })
-    .connect(frame::OUTER_HEAD, |mut car, audio, mic| async move {
-        car.greet(1).await;
-        car.expect(MODULE_STATUS).await;
-        audio.try_send(Assistant(Listen)).unwrap();
-        car.expect(MIC_RECOG_START).await;
-        audio.try_send(Assistant(Reply)).unwrap();
-        let status = proto::module_status(proto::VR_MODULE, proto::VR_RUNNING);
-        assert_eq!(car.expect(VR_MODULE_STATUS).await.body, status);
-        assert_eq!(car.expect(MODULE_STATUS).await.body, status);
-        audio
-            .try_send(Assistant(Data {
-                timestamp_ms: 0,
-                data: Vec::new(),
-            }))
-            .unwrap();
-        car.expect(MIC_RECORD_END).await;
-        mic_block(&mut car, &[1, 2]).await;
-        assert!(mic.heard.lock().unwrap().is_empty());
-        audio.try_send(Assistant(End)).unwrap();
-        for service in [VR_MODULE_STATUS, MODULE_STATUS] {
+async fn mic_end_leaves_the_vr_module_running_during_a_half_duplex_reply() {
+    Host::default()
+        .connect(frame::OUTER_HEAD, |mut car, audio, mic| async move {
+            car.greet(1).await;
+            car.expect(MODULE_STATUS).await;
+            audio
+                .try_send(Assistant(Start { microphone: true }))
+                .unwrap();
             assert_eq!(
-                car.expect(service).await.body,
+                car.expect(MODULE_STATUS).await.body,
+                proto::module_status(proto::VR_MODULE, proto::VR_RUNNING)
+            );
+            car.expect(MIC_RECOG_START).await;
+            audio.try_send(Assistant(Reply)).unwrap();
+            car.expect(MIC_RECORD_END).await;
+            assert_eq!(car.expect(VR_INIT).await.body, proto::media_init(16_000, 1));
+            mic_block(&mut car, &[1, 2]).await;
+            assert!(mic.heard.lock().unwrap().is_empty());
+            audio.try_send(Assistant(End)).unwrap();
+            car.expect(VR_STOP).await;
+            assert_eq!(
+                car.expect(MODULE_STATUS).await.body,
                 proto::module_status(proto::VR_MODULE, proto::MODULE_IDLE)
             );
-        }
-    })
-    .await
-    .unwrap();
+        })
+        .await
+        .unwrap();
 }
 
 #[tokio::test(start_paused = true)]
 async fn a_full_pcm_queue_returns_stop_for_ordered_retry() {
-    Host::with_assistant(|cmd| match cmd {
-        Reply => vec![VrInit {
-            rate: 16000,
-            channels: 1,
-        }],
-        Data { timestamp_ms, data } => vec![VrData { timestamp_ms, data }],
-        End => vec![VrStop],
-        _ => Vec::new(),
-    })
-    .connect(65536, |mut car, audio, _| async move {
-        car.introduce("20062100").await;
-        audio.send(Assistant(Reply)).await.unwrap();
-        car.expect(VR_INIT).await;
-        for i in 0..8 {
+    Host::default()
+        .connect(65536, |mut car, audio, _| async move {
+            car.introduce("20062100").await;
             audio
-                .try_send(Assistant(Data {
-                    timestamp_ms: i,
-                    data: vec![i as u8, 0],
-                }))
+                .send(Assistant(Start { microphone: false }))
+                .await
                 .unwrap();
-        }
-        let Err(TrySendError::Full(stop)) = audio.try_send(Assistant(End)) else {
-            panic!("STOP must be returned for retry");
-        };
-        assert_eq!(stop, Assistant(End));
-        audio.send(stop).await.unwrap();
-        for i in 0..8 {
-            let data = car.expect(VR_DATA).await;
-            assert_eq!(data.timestamp_ms, Some(i));
-            assert_eq!(data.body, [i as u8, 0]);
-        }
-        car.expect(VR_STOP).await;
-    })
-    .await
-    .unwrap();
+            audio.send(Assistant(Reply)).await.unwrap();
+            car.expect(MODULE_STATUS).await;
+            car.expect(VR_INIT).await;
+            for i in 0..8 {
+                audio
+                    .try_send(Assistant(Data {
+                        timestamp_ms: i,
+                        data: vec![i as u8, 0],
+                    }))
+                    .unwrap();
+            }
+            let Err(TrySendError::Full(stop)) = audio.try_send(Assistant(End)) else {
+                panic!("STOP must be returned for retry");
+            };
+            assert_eq!(stop, Assistant(End));
+            audio.send(stop).await.unwrap();
+            for i in 0..8 {
+                let data = car.expect(VR_DATA).await;
+                assert_eq!(data.timestamp_ms, Some(i));
+                assert_eq!(data.body, [i as u8, 0]);
+            }
+            car.expect(VR_STOP).await;
+            car.expect(MODULE_STATUS).await;
+        })
+        .await
+        .unwrap();
 }
 
 #[tokio::test(start_paused = true)]
 async fn failed_start_reports_the_write_error_and_retires_queued_commands() {
-    let host = Host::with_assistant(|cmd| match cmd {
-        Listen => vec![MicStart],
-        End => vec![MicEnd],
-        _ => Vec::new(),
-    });
+    let host = Host::default();
     let result = host
         .connect(frame::OUTER_HEAD, |mut car, audio, mic| async move {
             car.greet(1).await;
             car.expect(MODULE_STATUS).await;
-            audio.try_send(Assistant(Listen)).unwrap();
-            audio.try_send(Assistant(End)).unwrap();
+            audio.try_send(HostCommand::Microphone(true)).unwrap();
+            audio.try_send(HostCommand::Microphone(false)).unwrap();
+            car.expect(MODULE_STATUS).await;
             // One byte consumed from the outer header. The inner frame cannot fit.
             car.pipe.read_exact(&mut [0]).await.unwrap();
             assert!(audio.closed().now_or_never().is_none());
@@ -349,16 +289,21 @@ async fn failed_start_reports_the_write_error_and_retires_queued_commands() {
     let stale = host.control();
     host.connect(65536, |mut car, current, _| async move {
         assert_eq!(
-            stale.try_send(Assistant(Listen)),
-            Err(TrySendError::Closed(Assistant(Listen)))
+            stale.try_send(HostCommand::Microphone(true)),
+            Err(TrySendError::Closed(HostCommand::Microphone(true)))
         );
         assert_eq!(
-            stale.send(Assistant(End)).await.unwrap_err().0,
-            Assistant(End)
+            stale
+                .send(HostCommand::Microphone(false))
+                .await
+                .unwrap_err()
+                .0,
+            HostCommand::Microphone(false)
         );
         car.greet(1).await;
         car.expect(MODULE_STATUS).await;
-        current.send(Assistant(Listen)).await.unwrap();
+        current.send(HostCommand::Microphone(true)).await.unwrap();
+        car.expect(MODULE_STATUS).await;
         car.expect(MIC_RECOG_START).await;
     })
     .await
@@ -367,14 +312,12 @@ async fn failed_start_reports_the_write_error_and_retires_queued_commands() {
 
 #[tokio::test(start_paused = true)]
 async fn independent_voice_keeps_the_700_ms_prompt_timeout() {
-    let host = Host::with_assistant(|cmd| match cmd {
-        Listen => vec![MicStart],
-        _ => Vec::new(),
-    });
+    let host = Host::default();
     let sink = host.outlet.sink();
     host.connect(65536, |mut car, session, _| async move {
         car.introduce("20062100").await;
-        session.send(Assistant(Listen)).await.unwrap();
+        session.send(HostCommand::Microphone(true)).await.unwrap();
+        car.expect(MODULE_STATUS).await;
         car.expect(MIC_RECOG_START).await;
         sink.navi(Navi::Format {
             rate: 16000,

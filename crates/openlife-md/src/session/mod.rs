@@ -27,6 +27,7 @@ use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 
 pub(crate) mod assistant;
+mod audio;
 pub(crate) mod behavior;
 pub(crate) mod call;
 mod gps;
@@ -41,8 +42,8 @@ pub(crate) mod video;
 pub(crate) mod voice;
 mod writes;
 
+use audio::Audio;
 use behavior::{HostCommand, SessionBehavior};
-use call::Calls;
 #[cfg(test)]
 use music::position_at;
 use music::Playhead;
@@ -189,14 +190,12 @@ pub(crate) fn clamped(x: i32, y: i32, (width, height): (u32, u32)) -> (u16, u16)
     (x.clamp(0, width - 1) as u16, y.clamp(0, height - 1) as u16)
 }
 
-// While a behavior defers INIT, keep just the first PCM frame here and
-// leave subsequent frames in the bounded Ch4 feed.
+// The first PCM remains in the transaction queue until NAVI is ready.
 enum Prompt {
     Closed,
-    Buffered { timestamp_ms: u32, data: Vec<u8> },
+    Waiting,
+    Writing,
     Playing { deadline: Instant },
-    // Call silence has no prompt deadline. The host explicitly ends the call.
-    CallPending,
     Call,
 }
 
@@ -210,8 +209,7 @@ struct Session<'a, W: Sender> {
     behavior: Box<dyn SessionBehavior>,
     host_rx: mpsc::Receiver<HostCommand>,
     writes: Writes,
-    calls: Calls,
-    speech: assistant::Speech,
+    audio: Audio,
     streaming: watch::Receiver<bool>,
     feeds: Option<Feeds<'a>>,
     subscriptions: subscriptions::State,
@@ -315,7 +313,7 @@ impl<W: Sender> Session<'_, W> {
         let state = SessionState {
             video_active: matches!(self.encoder, Encoder::Playing(_)),
             microphone_active: self.recording.is_some(),
-            prompt_active: !matches!(self.prompt, Prompt::Closed) || self.writes.tts_end.is_some(),
+            prompt_active: !matches!(self.prompt, Prompt::Closed),
         };
         if state != self.notified_state {
             self.notified_state = state;

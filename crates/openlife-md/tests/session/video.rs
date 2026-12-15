@@ -619,7 +619,9 @@ async fn unrelated_prompt_and_keyframe_do_not_wait_for_a_host_module_write() {
                 data: vec![1, 2],
             });
             car.expect(NAVI_TTS_INIT).await;
+            gates.recv().await.unwrap().send(Ok(())).unwrap();
             car.expect(NAVI_TTS_DATA).await;
+            gates.recv().await.unwrap().send(Ok(())).unwrap();
             pending.send(Ok(())).unwrap();
         },
     )

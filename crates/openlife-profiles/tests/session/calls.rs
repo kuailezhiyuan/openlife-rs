@@ -28,7 +28,10 @@ async fn tts_call_keeps_ch4_open_across_silence_and_only_releases_its_own_navi()
                     status(&mut hu, proto::NAVI_MODULE, 1).await;
                 }
                 session
-                    .send(Call(Start { microphone: true }))
+                    .send(Call(Start {
+                        muted: false,
+                        microphone: true,
+                    }))
                     .await
                     .unwrap();
                 status(&mut hu, proto::VR_MODULE, 1).await;
@@ -85,6 +88,10 @@ async fn media_call_retires_siri_then_waits_for_real_capture_demand() {
         CallMode::MediaMic,
         |mut hu, session, _| async move {
             session
+                .send(Assistant(AssistantCommand::Start { microphone: false }))
+                .await
+                .unwrap();
+            session
                 .send(Assistant(AssistantCommand::Reply))
                 .await
                 .unwrap();
@@ -92,7 +99,10 @@ async fn media_call_retires_siri_then_waits_for_real_capture_demand() {
             expect(&mut hu, MIC_RECORD_END).await;
             expect(&mut hu, VR_INIT).await;
             session
-                .send(Call(Start { microphone: false }))
+                .send(Call(Start {
+                    muted: false,
+                    microphone: false,
+                }))
                 .await
                 .unwrap();
             expect(&mut hu, VR_STOP).await;
@@ -103,7 +113,7 @@ async fn media_call_retires_siri_then_waits_for_real_capture_demand() {
                 proto::media_init(48_000, 2)
             );
             session
-                .send(Assistant(AssistantCommand::Listen))
+                .send(Assistant(AssistantCommand::Start { microphone: true }))
                 .await
                 .unwrap();
             session
@@ -121,7 +131,7 @@ async fn media_call_retires_siri_then_waits_for_real_capture_demand() {
             expect(&mut hu, MEDIA_STOP).await;
             status(&mut hu, proto::VR_MODULE, 0).await;
             session
-                .send(Assistant(AssistantCommand::Listen))
+                .send(Assistant(AssistantCommand::Start { microphone: true }))
                 .await
                 .unwrap();
             status(&mut hu, proto::VR_MODULE, 1).await;
@@ -143,7 +153,10 @@ async fn a_late_channel_id_only_changes_the_next_calls_navi_requirement() {
         replay_call(first, CallMode::TtsMic, |mut hu, session, _| async move {
             for channel in [first, next] {
                 session
-                    .send(Call(Start { microphone: true }))
+                    .send(Call(Start {
+                        muted: false,
+                        microphone: true,
+                    }))
                     .await
                     .unwrap();
                 status(&mut hu, proto::VR_MODULE, 1).await;
@@ -167,4 +180,49 @@ async fn a_late_channel_id_only_changes_the_next_calls_navi_requirement() {
         })
         .await;
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn changing_call_mode_mid_call_only_affects_the_next_call() {
+    replay("20772104", |mut hu, session, host| async move {
+        let start = || {
+            Call(Start {
+                muted: false,
+                microphone: true,
+            })
+        };
+        session.send(start()).await.unwrap();
+        status(&mut hu, proto::NAVI_MODULE, 1).await;
+        assert_eq!(
+            expect(&mut hu, NAVI_TTS_INIT).await,
+            proto::media_init(16_000, 1)
+        );
+
+        host.audio.lock().unwrap().call = Some(CallMode::MediaMic);
+        session
+            .send(Call(Pcm {
+                timestamp_ms: 0,
+                data: vec![1, 2],
+            }))
+            .await
+            .unwrap();
+        assert_eq!(expect(&mut hu, NAVI_TTS_DATA).await, [1, 2]);
+        session.send(Call(End)).await.unwrap();
+        expect(&mut hu, NAVI_TTS_END).await;
+        status(&mut hu, proto::NAVI_MODULE, 0).await;
+
+        session.send(start()).await.unwrap();
+        status(&mut hu, proto::VR_MODULE, 1).await;
+        assert_eq!(
+            expect(&mut hu, MEDIA_INIT).await,
+            proto::media_init(48_000, 2)
+        );
+        expect(&mut hu, MIC_RECOG_START).await;
+        session.send(Call(End)).await.unwrap();
+        expect(&mut hu, MIC_RECORD_END).await;
+        expect(&mut hu, MEDIA_STOP).await;
+        status(&mut hu, proto::VR_MODULE, 0).await;
+        sync_input(&mut hu).await;
+    })
+    .await;
 }

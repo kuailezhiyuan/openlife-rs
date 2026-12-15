@@ -195,7 +195,7 @@ async fn cancelled_accessory_can_be_reopened_without_yielding() {
 }
 
 #[tokio::test]
-async fn tcp_call_uses_the_profile_until_the_next_start_and_allows_an_override() {
+async fn tcp_call_freezes_the_profile_until_the_next_start_and_allows_muting() {
     use crate::{CallCommand as C, CallMode, HostCommand::Call};
 
     struct Routing {
@@ -203,19 +203,21 @@ async fn tcp_call_uses_the_profile_until_the_next_start_and_allows_an_override()
         last: Option<CallMode>,
     }
     impl SessionBehavior for Routing {
-        fn call_mode(&self) -> CallMode {
-            self.mode
+        fn audio_profile(&self) -> crate::AudioProfile {
+            crate::AudioProfile {
+                call: self.mode,
+                ..Default::default()
+            }
         }
         fn call_changed(&mut self, mode: Option<CallMode>) {
-            match mode {
-                Some(m) => self.last = Some(m),
-                None if self.last == Some(CallMode::Muted) => self.mode = CallMode::DownlinkOnly,
-                None => {}
+            if mode.is_none() && self.last == Some(CallMode::Muted) {
+                self.mode = CallMode::DownlinkOnly;
             }
+            self.last = mode;
         }
         fn on_event(&mut self, _: std::time::Instant, event: SessionEvent) -> Vec<SessionAction> {
             match event {
-                SessionEvent::ChannelId(Some(_)) => self.mode = CallMode::Muted,
+                SessionEvent::ChannelId(Some(_)) => self.mode = CallMode::TtsMic,
                 SessionEvent::TtsStarting => return vec![SessionAction::EmitTtsInit],
                 _ => {}
             }
@@ -267,7 +269,12 @@ async fn tcp_call_uses_the_profile_until_the_next_start_and_allows_an_override()
             send(&mut tx, CMD, HU_PROTOCOL_VERSION, &[8, 3, 16, 0]).await;
             receive(&mut rx, &[MATCH_STATUS, FOREGROUND, SCREEN_ON, MD_INFO]).await;
             let session = watched.handle();
-            let automatic = || Call(C::Start { microphone: true });
+            let automatic = || {
+                Call(C::Start {
+                    muted: false,
+                    microphone: true,
+                })
+            };
             session.send(automatic()).await.unwrap();
             receive(
                 &mut rx,
@@ -293,9 +300,12 @@ async fn tcp_call_uses_the_profile_until_the_next_start_and_allows_an_override()
             session.send(Call(C::End)).await.unwrap();
             receive(&mut rx, &[MIC_RECORD_END, MEDIA_STOP, MODULE_STATUS]).await;
             for command in [
-                automatic(),
+                Call(C::Start {
+                    muted: true,
+                    microphone: true,
+                }),
                 Call(C::End),
-                Call(C::Start { microphone: true }),
+                automatic(),
                 Call(C::End),
             ] {
                 session.send(command).await.unwrap();

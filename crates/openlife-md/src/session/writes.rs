@@ -15,9 +15,7 @@ const MAX_DEFERRED_ACTIONS: usize = 64;
 #[derive(Default)]
 pub(super) struct Writes {
     pub greeting: Option<Pending<std::vec::IntoIter<super::handshake::HandshakeStep>>>,
-    pub audio: Option<Pending<super::voice::AfterWrite>>,
-    pub audio_tail: std::vec::IntoIter<super::voice::AudioCommand>,
-    pub tts_end: Option<Pending<()>>,
+    pub audio: Option<Pending<()>>,
     pub module: Option<Pending<()>>,
     pub media: Option<Pending<()>>,
     pub idr: Option<Pending<usize>>,
@@ -134,7 +132,7 @@ impl<W: Sender> Session<'_, W> {
                 SessionAction::RequestKeyframe => self.press_keyframe().await?,
                 SessionAction::ResendNowPlaying => self.write_media().await?,
                 SessionAction::EmitTtsInit if independent_prompt => {
-                    self.emit_tts_init().await?;
+                    self.emit_tts_init();
                 }
                 other => {
                     let module_busy = self.writes.module.is_some();
@@ -167,7 +165,7 @@ impl<W: Sender> Session<'_, W> {
                     }
                 }
                 SessionAction::RequestKeyframe => self.press_keyframe().await?,
-                SessionAction::EmitTtsInit => self.emit_tts_init().await?,
+                SessionAction::EmitTtsInit => self.emit_tts_init(),
                 SessionAction::ResendNowPlaying => self.write_media().await?,
             }
         }

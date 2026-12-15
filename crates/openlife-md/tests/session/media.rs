@@ -261,62 +261,52 @@ async fn control_and_speech_precede_alternating_music_and_video_on_each_connecti
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_prompt_and_an_open_assistant_both_make_progress_before_music() {
-    use crate::{AssistantCommand, AudioCommand, HostCommand::Assistant};
-    struct Speech;
-    impl SessionBehavior for Speech {
-        fn assistant(&mut self, command: AssistantCommand) -> Vec<AudioCommand> {
-            match command {
-                AssistantCommand::Reply => vec![AudioCommand::VrInit {
-                    rate: 16_000,
-                    channels: 1,
-                }],
-                AssistantCommand::Data { timestamp_ms, data } => {
-                    vec![AudioCommand::VrData { timestamp_ms, data }]
-                }
-                AssistantCommand::End => vec![AudioCommand::VrStop],
-                AssistantCommand::Listen => Vec::new(),
-            }
-        }
-    }
-    let host = Watched {
-        behavior: Some(Box::new(|| Box::new(Speech))),
-        ..Default::default()
-    };
+async fn the_assistant_discards_stale_prompts_and_new_prompts_precede_music() {
+    use crate::{AssistantCommand::*, HostCommand::Assistant};
+    let host = Watched::default();
     connect(&media_ports(&host), async |mut panel| {
         let car = &mut panel.car;
         car.introduce(OTHER).await;
         let session = host.handle();
         session
-            .send(Assistant(AssistantCommand::Reply))
+            .send(Assistant(Start { microphone: false }))
             .await
             .unwrap();
+        session.send(Assistant(Reply)).await.unwrap();
+        car.expect(MODULE_STATUS).await;
         car.expect(VR_INIT).await;
+        panel.sink.navi(Navi::Pcm {
+            timestamp_ms: 0,
+            data: vec![9, 9],
+        });
         for timestamp_ms in [0, 20, 40] {
-            panel.sink.navi(Navi::Pcm {
-                timestamp_ms,
-                data: vec![1, 2],
-            });
             session
-                .send(Assistant(AssistantCommand::Data {
+                .send(Assistant(Data {
                     timestamp_ms,
                     data: vec![3, 4],
                 }))
                 .await
                 .unwrap();
         }
-        session
-            .send(Assistant(AssistantCommand::End))
-            .await
-            .unwrap();
-        panel.sink.media(Media::Ended);
+        session.send(Assistant(End)).await.unwrap();
         for t in [0, 20, 40] {
             assert_eq!(car.expect(VR_DATA).await.timestamp_ms, Some(t));
         }
         car.expect(VR_STOP).await;
+        car.expect(MODULE_STATUS).await;
+        car.ask(&[0]).await;
+        for timestamp_ms in [0, 20, 40] {
+            panel.sink.navi(Navi::Pcm {
+                timestamp_ms,
+                data: vec![1, 2],
+            });
+        }
+        panel.sink.media(Media::Ended);
         car.expect(NAVI_TTS_INIT).await;
         for t in [0, 20, 40] {
-            assert_eq!(car.expect(NAVI_TTS_DATA).await.timestamp_ms, Some(t));
+            let pcm = car.expect(NAVI_TTS_DATA).await;
+            assert_eq!(pcm.timestamp_ms, Some(t));
+            assert_eq!(pcm.body, [1, 2]);
         }
         car.expect(MEDIA_STOP).await;
     })
@@ -373,7 +363,7 @@ async fn music_waiting_behind_an_unconfirmed_write_can_expire_without_blocking_c
 
 #[tokio::test(start_paused = true)]
 async fn assistant_reply_queued_during_a_large_idr_precedes_more_video_and_music() {
-    use crate::AssistantCommand::{Data, End, Reply};
+    use crate::AssistantCommand::{Data, End, Reply, Start};
     use tokio::io::AsyncReadExt;
     let host = Watched::default();
     let ports = media_ports(&host);
@@ -395,6 +385,7 @@ async fn assistant_reply_queued_during_a_large_idr_precedes_more_video_and_music
             data: vec![4, 5],
         });
         for command in [
+            Start { microphone: false },
             Reply,
             Data {
                 timestamp_ms: 20,

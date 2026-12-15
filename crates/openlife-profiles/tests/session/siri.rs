@@ -78,7 +78,9 @@ async fn voice_sources_share_the_last_accepted_press_and_preserve_raw_events() {
 #[tokio::test(start_paused = true)]
 async fn local_vr_echo_expires_at_1500ms_even_after_idle_and_leaves_the_key_live() {
     replay("20772104", |mut hu, session, host| async move {
-        session.try_send(Assistant(Listen)).unwrap();
+        session
+            .try_send(Assistant(Start { microphone: true }))
+            .unwrap();
         start(&mut hu).await;
         advance(Duration::from_millis(100)).await;
         session.try_send(Assistant(End)).unwrap();
@@ -111,7 +113,10 @@ async fn ordinary_voice_starts_the_echo_window_and_the_snapshot_does_not_extend_
             identify(&mut hu, "20772104").await;
             expect(&mut hu, MODULE_STATUS).await;
             session
-                .try_send(Call(CallCommand::Start { microphone: true }))
+                .try_send(Call(CallCommand::Start {
+                    muted: false,
+                    microphone: true,
+                }))
                 .unwrap();
             for service in [MIC_RECOG_START, VR_MODULE_STATUS, MODULE_STATUS, VR_INIT] {
                 expect(&mut hu, service).await;
@@ -153,8 +158,10 @@ async fn stop(hu: &mut DuplexStream) {
 #[tokio::test(start_paused = true)]
 async fn default_ch5_reply_waits_for_mic_end_and_stop_without_opening_navigation() {
     replay("20772104", |mut hu, session, host| async move {
-        session.try_send(Assistant(Listen)).unwrap();
-        session.try_send(Assistant(Listen)).unwrap();
+        session
+            .try_send(Assistant(Start { microphone: true }))
+            .unwrap();
+        session.try_send(Assistant(Microphone(true))).unwrap();
         start(&mut hu).await;
         mic_block(&mut hu, &[1, 2]).await;
         assert_eq!(*host.mic.lock().unwrap(), [1, 2]);
@@ -190,13 +197,14 @@ async fn default_ch5_reply_waits_for_mic_end_and_stop_without_opening_navigation
 async fn ch5_fast_reply_without_recorder_fences_implicit_mic_and_reopens_capture() {
     replay("20772104", |mut hu, session, host| async move {
         for intent in [
+            Start { microphone: false },
             Reply,
             Reply,
             Data {
                 timestamp_ms: 0,
                 data: vec![22; 640],
             },
-            Listen,
+            Microphone(true),
         ] {
             session.try_send(Assistant(intent)).unwrap();
         }
@@ -222,19 +230,24 @@ async fn ch5_fast_reply_without_recorder_fences_implicit_mic_and_reopens_capture
 async fn late_honda_identification_applies_to_the_next_assistant_turn() {
     replay_audio(false, |mut hu, session, _| async move {
         expect(&mut hu, MODULE_STATUS).await;
-        session.try_send(Assistant(Listen)).unwrap();
+        session
+            .try_send(Assistant(Start { microphone: true }))
+            .unwrap();
         start(&mut hu).await;
         identify(&mut hu, "20772104").await;
 
         session.try_send(Assistant(Reply)).unwrap();
         reply(&mut hu).await;
-        session.try_send(Assistant(Listen)).unwrap();
+        session.try_send(Assistant(Microphone(true))).unwrap();
         expect(&mut hu, VR_STOP).await;
         expect(&mut hu, MIC_RECOG_START).await;
         session.try_send(Assistant(End)).unwrap();
         expect(&mut hu, MIC_RECORD_END).await;
         status(&mut hu, 0).await;
 
+        session
+            .try_send(Assistant(Start { microphone: false }))
+            .unwrap();
         session.try_send(Assistant(Reply)).unwrap();
         status(&mut hu, 1).await;
         reply(&mut hu).await;
@@ -253,7 +266,13 @@ async fn generic_assistant_and_calls_stay_independent() {
             CallMode::VrDuplex,
             |mut hu, session, host| async move {
                 if channel == "20772105" {
-                    for intent in [Reply, Listen, Reply, End] {
+                    for intent in [
+                        Start { microphone: false },
+                        Reply,
+                        Microphone(true),
+                        Reply,
+                        End,
+                    ] {
                         session.try_send(Assistant(intent)).unwrap();
                     }
                     status(&mut hu, 1).await;
@@ -264,7 +283,10 @@ async fn generic_assistant_and_calls_stay_independent() {
                     stop(&mut hu).await;
                 }
                 session
-                    .try_send(Call(CallCommand::Start { microphone: true }))
+                    .try_send(Call(CallCommand::Start {
+                        muted: false,
+                        microphone: true,
+                    }))
                     .unwrap();
                 expect(&mut hu, MIC_RECOG_START).await;
                 expect(&mut hu, VR_MODULE_STATUS).await;
@@ -285,6 +307,9 @@ async fn after_cancellation_late_reply_pcm_is_discarded_and_calls_remain_duplex(
         "20772104",
         CallMode::VrDuplex,
         |mut hu, session, host| async move {
+            session
+                .try_send(Assistant(Start { microphone: false }))
+                .unwrap();
             session.try_send(Assistant(Reply)).unwrap();
             status(&mut hu, 1).await;
             reply(&mut hu).await;
@@ -297,7 +322,10 @@ async fn after_cancellation_late_reply_pcm_is_discarded_and_calls_remain_duplex(
                 .unwrap();
             stop(&mut hu).await;
             session
-                .try_send(Call(CallCommand::Start { microphone: true }))
+                .try_send(Call(CallCommand::Start {
+                    muted: false,
+                    microphone: true,
+                }))
                 .unwrap();
             expect(&mut hu, MIC_RECOG_START).await;
             expect(&mut hu, VR_MODULE_STATUS).await;
@@ -318,27 +346,33 @@ async fn after_cancellation_late_reply_pcm_is_discarded_and_calls_remain_duplex(
 }
 
 #[tokio::test(start_paused = true)]
-async fn explicit_default_preserves_direct_reply_and_honda_relisten_order() {
-    replay("20772104", |mut hu, session, _| async move {
-        for cmd in [
-            Start {
-                mode: None,
-                microphone: false,
-            },
-            Reply,
-            Microphone(true),
-            Reply,
-            ReplyEnded,
-            End,
-        ] {
-            session.send(Assistant(cmd)).await.unwrap();
-        }
+async fn changing_assistant_mode_mid_reply_only_affects_the_next_turn() {
+    replay("20772104", |mut hu, session, host| async move {
+        session
+            .send(Assistant(Start { microphone: false }))
+            .await
+            .unwrap();
+        session.send(Assistant(Reply)).await.unwrap();
         status(&mut hu, 1).await;
         reply(&mut hu).await;
+
+        host.audio.lock().unwrap().assistant = Some(openlife_md::AssistantMode::VrFullDuplex);
+        for cmd in [Microphone(true), Reply, ReplyEnded, End] {
+            session.send(Assistant(cmd)).await.unwrap();
+        }
         stop(&mut hu).await;
         start(&mut hu).await;
         reply(&mut hu).await;
         stop(&mut hu).await;
+
+        for cmd in [Start { microphone: true }, Reply, End] {
+            session.send(Assistant(cmd)).await.unwrap();
+        }
+        start(&mut hu).await;
+        assert_eq!(expect(&mut hu, VR_INIT).await, proto::media_init(16_000, 1));
+        expect(&mut hu, VR_STOP).await;
+        expect(&mut hu, MIC_RECORD_END).await;
+        status(&mut hu, 0).await;
         sync_input(&mut hu).await;
     })
     .await;
@@ -350,6 +384,7 @@ async fn tts_reply_reopens_after_idle_and_releases_only_its_own_navi_before_capt
     for route in [false, true] {
         replay("20772104", |mut hu, session, host| async move {
             let navi = |state| proto::module_status(proto::NAVI_MODULE, state);
+            host.audio.lock().unwrap().assistant = Some(TtsHalfDuplex);
             if route {
                 session
                     .send(HostCommand::Navigation(HostNavigation::RouteStarted(
@@ -359,13 +394,7 @@ async fn tts_reply_reopens_after_idle_and_releases_only_its_own_navi_before_capt
                     .unwrap();
                 assert_eq!(expect(&mut hu, MODULE_STATUS).await, navi(1));
             }
-            for cmd in [
-                Start {
-                    mode: Some(TtsHalfDuplex),
-                    microphone: true,
-                },
-                ReplyAt { rate: 24_000 },
-            ] {
+            for cmd in [Start { microphone: true }, ReplyAt { rate: 24_000 }] {
                 session.send(Assistant(cmd)).await.unwrap();
             }
             start(&mut hu).await;
@@ -415,4 +444,74 @@ async fn tts_reply_reopens_after_idle_and_releases_only_its_own_navi_before_capt
         })
         .await;
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn tts_reselects_the_rate_after_idle_without_interrupting_hud_guidance() {
+    use openlife_md::{
+        AssistantMode::TtsHalfDuplex, HostCommand::Navigation, HostNavigation::*, TurnDetail,
+    };
+
+    replay("20772104", |mut hu, session, host| async move {
+        host.audio.lock().unwrap().assistant = Some(TtsHalfDuplex);
+        let route = RouteId(1);
+        let navi = |state| proto::module_status(proto::NAVI_MODULE, state);
+        session.send(Navigation(RouteStarted(route))).await.unwrap();
+        assert_eq!(expect(&mut hu, MODULE_STATUS).await, navi(1));
+        send(&mut hu, HU_DATA_SUBSCRIBE_START, &[8, 1, 18, 2, 8, 0]).await;
+        let turn = NextTurn {
+            action: 1,
+            next_turn: 7,
+            road_name: "人民路".into(),
+            total_distance: 100,
+            remaining_distance: 80,
+            detail: TurnDetail::TimeSeconds(5),
+        };
+        session
+            .send(Navigation(TurnChanged(route, turn.clone())))
+            .await
+            .unwrap();
+        assert_eq!(expect(&mut hu, MODULE_STATUS).await, navi(1));
+        assert_eq!(
+            NextTurn::decode_time(&expect(&mut hu, NEXT_TURN).await).unwrap(),
+            turn
+        );
+
+        session
+            .send(Assistant(Start { microphone: false }))
+            .await
+            .unwrap();
+        for (command, rate, idle_ms) in [
+            (ReplyAt { rate: 24_000 }, 24_000, 700),
+            (ReplyAt { rate: 22_050 }, 22_050, 700),
+            (Reply, 16_000, 0),
+        ] {
+            session.send(Assistant(command)).await.unwrap();
+            session
+                .send(Assistant(Data {
+                    timestamp_ms: 0,
+                    data: vec![5, 6],
+                }))
+                .await
+                .unwrap();
+            assert_eq!(
+                expect(&mut hu, NAVI_TTS_INIT).await,
+                proto::media_init(rate, 1)
+            );
+            assert_eq!(expect(&mut hu, NAVI_TTS_DATA).await, [5, 6]);
+            let last = tokio::time::Instant::now();
+            if idle_ms == 0 {
+                session.send(Assistant(End)).await.unwrap();
+            }
+            expect(&mut hu, NAVI_TTS_END).await;
+            assert_eq!(last.elapsed(), Duration::from_millis(idle_ms));
+        }
+
+        session.send(Navigation(RouteEnded(route))).await.unwrap();
+        let hide = NextTurn::decode_time(&expect(&mut hu, NEXT_TURN).await).unwrap();
+        assert_eq!(hide.action, 3);
+        assert_eq!(expect(&mut hu, MODULE_STATUS).await, navi(2));
+        sync_input(&mut hu).await;
+    })
+    .await;
 }

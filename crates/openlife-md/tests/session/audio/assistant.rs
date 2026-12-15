@@ -2,13 +2,6 @@ use super::super::transport::{confirm_info, gated_info, Gated};
 use super::*;
 use crate::{AssistantMode::*, AssistantState, CallCommand, HostCommand::Call};
 
-fn duplex(microphone: bool) -> AssistantCommand {
-    Start {
-        mode: Some(VrFullDuplex),
-        microphone,
-    }
-}
-
 fn pcm() -> AssistantCommand {
     Data {
         timestamp_ms: 20,
@@ -18,11 +11,11 @@ fn pcm() -> AssistantCommand {
 
 #[tokio::test(start_paused = true)]
 async fn duplex_directions_and_segments_change_independently() {
-    let host = &Host::default();
+    let host = &Host::with_assistant_mode(VrFullDuplex);
     host.connect(65536, |mut car, session, mic| async move {
         car.introduce("20062100").await;
         for command in [
-            duplex(false),
+            Start { microphone: false },
             Reply,
             Reply,
             Microphone(true),
@@ -70,10 +63,10 @@ async fn duplex_directions_and_segments_change_independently() {
 
 #[tokio::test(start_paused = true)]
 async fn cancelled_empty_turn_releases_without_vr_writes() {
-    let host = &Host::default();
+    let host = &Host::with_assistant_mode(VrFullDuplex);
     host.connect(65536, |mut car, session, _| async move {
         car.introduce("20062100").await;
-        for command in [duplex(false), duplex(true), End] {
+        for command in [Start { microphone: false }, Start { microphone: true }, End] {
             session.send(Assistant(command)).await.unwrap();
         }
         car.expect_silence(Duration::from_millis(20)).await;
@@ -95,7 +88,7 @@ async fn cancelled_empty_turn_releases_without_vr_writes() {
 
 #[tokio::test(start_paused = true)]
 async fn takeover_waits_for_duplex_stop_mic_end_and_idle_before_call_init() {
-    let host = &Host::default();
+    let host = &Host::with_assistant_mode(VrFullDuplex);
     let (tx, mut gates) = tokio::sync::mpsc::channel(1);
     host.connect_with(
         65536,
@@ -104,12 +97,18 @@ async fn takeover_waits_for_duplex_stop_mic_end_and_idle_before_call_init() {
             let info = gated_info(&mut car, &mut gates).await;
             confirm_info(&mut car, info).await;
             for command in [
-                Assistant(duplex(true)),
+                Assistant(Start { microphone: true }),
                 Assistant(Reply),
-                Call(CallCommand::start(Some(CallMode::Muted), false)),
+                Call(CallCommand::Start {
+                    muted: true,
+                    microphone: false,
+                }),
                 Assistant(pcm()),
                 Call(CallCommand::End),
-                Call(CallCommand::start(None, false)),
+                Call(CallCommand::Start {
+                    muted: false,
+                    microphone: false,
+                }),
             ] {
                 session.send(command).await.unwrap();
             }
@@ -125,6 +124,12 @@ async fn takeover_waits_for_duplex_stop_mic_end_and_idle_before_call_init() {
                 car.expect(id).await;
                 let gate = gates.recv().await.unwrap();
                 car.expect_silence(Duration::from_millis(10)).await;
+                if id == VR_STOP {
+                    assert_eq!(
+                        *host.calls.lock().unwrap(),
+                        [Some(CallMode::Muted), None, Some(CallMode::DownlinkOnly)]
+                    );
+                }
                 assert!(!host.turns.lock().unwrap().contains(&None));
                 gate.send(Ok(())).unwrap();
             }
@@ -162,7 +167,10 @@ async fn standalone_recorder_keeps_navigation_and_releases_on_stop_or_takeover()
             car.expect(NAVI_TTS_END).await;
             session
                 .send(if takeover {
-                    Call(CallCommand::start(None, false))
+                    Call(CallCommand::Start {
+                        muted: false,
+                        microphone: false,
+                    })
                 } else {
                     HostCommand::Microphone(false)
                 })
@@ -187,7 +195,7 @@ async fn standalone_recorder_keeps_navigation_and_releases_on_stop_or_takeover()
 
 #[tokio::test(start_paused = true)]
 async fn failed_tts_end_does_not_report_release_or_reopen_mic() {
-    let host = &Host::default();
+    let host = &Host::with_assistant_mode(TtsHalfDuplex);
     let (tx, mut gates) = tokio::sync::mpsc::channel(1);
     let result = host
         .connect_with(
@@ -197,18 +205,16 @@ async fn failed_tts_end_does_not_report_release_or_reopen_mic() {
                 let info = gated_info(&mut car, &mut gates).await;
                 confirm_info(&mut car, info).await;
                 for command in [
-                    Start {
-                        mode: Some(TtsHalfDuplex),
-                        microphone: false,
-                    },
+                    Start { microphone: false },
                     Reply,
                     pcm(),
                     End,
-                    duplex(true),
+                    Start { microphone: true },
                 ] {
                     session.send(Assistant(command)).await.unwrap();
                 }
                 car.expect(NAVI_TTS_INIT).await;
+                gates.recv().await.unwrap().send(Ok(())).unwrap();
                 car.expect(NAVI_TTS_DATA).await;
                 gates.recv().await.unwrap().send(Ok(())).unwrap();
                 car.expect(NAVI_TTS_END).await;
@@ -239,47 +245,84 @@ async fn failed_tts_end_does_not_report_release_or_reopen_mic() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn empty_or_invalid_profile_writes_do_not_announce_playback() {
-    for channels in [None, Some(0)] {
-        let host = &Host::with_assistant(if channels.is_none() {
-            |_| Vec::new()
-        } else {
-            |command| match command {
-                Reply => vec![
-                    ReportVrModule(VrStatus::Running),
-                    VrInit {
-                        rate: 16_000,
-                        channels: 0,
-                    },
-                ],
-                _ => Vec::new(),
-            }
-        });
+async fn commands_outside_a_turn_and_invalid_reply_formats_do_not_announce_playback() {
+    let host = &Host::with_assistant_mode(TtsHalfDuplex);
+    host.connect(65536, |mut car, session, _| async move {
+        car.introduce("20062100").await;
+        for command in [
+            Microphone(true),
+            Reply,
+            pcm(),
+            End,
+            Start { microphone: false },
+            ReplyAt { rate: 0 },
+            ReplyAt { rate: u32::MAX },
+            pcm(),
+            End,
+        ] {
+            session.send(Assistant(command)).await.unwrap();
+        }
+        car.expect_silence(Duration::from_millis(20)).await;
+        assert_eq!(
+            *host.turns.lock().unwrap(),
+            [
+                Some(AssistantState {
+                    mode: TtsHalfDuplex,
+                    microphone_active: false,
+                    reply_active: false,
+                }),
+                None
+            ]
+        );
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn malformed_pcm_is_dropped_without_breaking_the_turn() {
+    for (mode, channel) in [(VrHalfDuplex, frame::VR), (TtsHalfDuplex, frame::TTS)] {
+        let host = &Host::with_assistant_mode(mode);
         host.connect(65536, |mut car, session, _| async move {
             car.introduce("20062100").await;
+            let tts = mode == TtsHalfDuplex;
+            let reply = if tts { ReplyAt { rate: 24_000 } } else { Reply };
             for command in [
-                Start {
-                    mode: None,
-                    microphone: false,
+                Start { microphone: false },
+                reply,
+                Data {
+                    timestamp_ms: 1,
+                    data: Vec::new(),
                 },
-                Reply,
+                Data {
+                    timestamp_ms: 2,
+                    data: vec![1],
+                },
+                Data {
+                    timestamp_ms: 3,
+                    data: vec![0; frame::max_body(channel) as usize + 2],
+                },
                 pcm(),
                 End,
             ] {
                 session.send(Assistant(command)).await.unwrap();
             }
+            if tts {
+                assert_eq!(
+                    car.expect(NAVI_TTS_INIT).await.body,
+                    proto::media_init(24_000, 1)
+                );
+                assert_eq!(car.expect(NAVI_TTS_DATA).await.body, [2, 3]);
+                car.expect(NAVI_TTS_END).await;
+            } else {
+                car.expect(MODULE_STATUS).await;
+                car.expect(VR_INIT).await;
+                assert_eq!(car.expect(VR_DATA).await.body, [2, 3]);
+                car.expect(VR_STOP).await;
+                car.expect(MODULE_STATUS).await;
+            }
             car.expect_silence(Duration::from_millis(20)).await;
-            assert_eq!(
-                *host.turns.lock().unwrap(),
-                [
-                    Some(AssistantState {
-                        mode: VrHalfDuplex,
-                        microphone_active: false,
-                        reply_active: false,
-                    }),
-                    None
-                ]
-            );
+            assert_eq!(host.turns.lock().unwrap().last(), Some(&None));
         })
         .await
         .unwrap();
@@ -287,44 +330,8 @@ async fn empty_or_invalid_profile_writes_do_not_announce_playback() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn oversized_plugin_pcm_does_not_break_the_turn() {
-    let host = &Host::with_assistant(|cmd| match cmd {
-        Reply => vec![VrInit {
-            rate: 16_000,
-            channels: 1,
-        }],
-        Data { timestamp_ms, .. } => vec![VrData {
-            timestamp_ms,
-            data: vec![0; frame::max_body(frame::VR) as usize + 1],
-        }],
-        End => vec![VrStop],
-        _ => Vec::new(),
-    });
-    host.connect(65536, |mut car, session, _| async move {
-        car.introduce("20062100").await;
-        for command in [
-            Start {
-                mode: None,
-                microphone: false,
-            },
-            Reply,
-            pcm(),
-            End,
-        ] {
-            session.send(Assistant(command)).await.unwrap();
-        }
-        car.expect(VR_INIT).await;
-        car.expect(VR_STOP).await;
-        car.expect_silence(Duration::from_millis(20)).await;
-        assert_eq!(host.turns.lock().unwrap().last(), Some(&None));
-    })
-    .await
-    .unwrap();
-}
-
-#[tokio::test(start_paused = true)]
 async fn tts_timeout_counts_from_last_confirmed_pcm_and_does_not_end_turn() {
-    let host = &Host::default();
+    let host = &Host::with_assistant_mode(TtsHalfDuplex);
     let (tx, mut gates) = tokio::sync::mpsc::channel(1);
     host.connect_with(
         65536,
@@ -332,18 +339,11 @@ async fn tts_timeout_counts_from_last_confirmed_pcm_and_does_not_end_turn() {
         |mut car, session, _| async move {
             let info = gated_info(&mut car, &mut gates).await;
             confirm_info(&mut car, info).await;
-            for command in [
-                Start {
-                    mode: Some(TtsHalfDuplex),
-                    microphone: false,
-                },
-                Reply,
-                pcm(),
-                pcm(),
-            ] {
+            for command in [Start { microphone: false }, Reply, pcm(), pcm()] {
                 session.send(Assistant(command)).await.unwrap();
             }
             car.expect(NAVI_TTS_INIT).await;
+            gates.recv().await.unwrap().send(Ok(())).unwrap();
             car.expect(NAVI_TTS_DATA).await;
             gates.recv().await.unwrap().send(Ok(())).unwrap();
             car.expect(NAVI_TTS_DATA).await;
@@ -370,6 +370,51 @@ async fn tts_timeout_counts_from_last_confirmed_pcm_and_does_not_end_turn() {
             assert_eq!(host.turns.lock().unwrap().last(), Some(&None));
         },
     )
+    .await
+    .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn invalid_rate_keeps_playback_and_a_due_timeout_precedes_the_next_format() {
+    let host = &Host::with_assistant_mode(TtsHalfDuplex);
+    host.connect(65536, |mut car, session, _| async move {
+        car.introduce("20062100").await;
+        for cmd in [
+            Start { microphone: false },
+            ReplyAt { rate: 24_000 },
+            pcm(),
+            ReplyAt { rate: 0 },
+        ] {
+            session.send(Assistant(cmd)).await.unwrap();
+        }
+        assert_eq!(
+            car.expect(NAVI_TTS_INIT).await.body,
+            proto::media_init(24_000, 1)
+        );
+        car.expect(NAVI_TTS_DATA).await;
+        car.expect_silence(Duration::from_millis(10)).await;
+        assert!(
+            host.turns
+                .lock()
+                .unwrap()
+                .last()
+                .unwrap()
+                .unwrap()
+                .reply_active
+        );
+        // Queue the next segment before the session is polled at the new time.
+        session
+            .try_send(Assistant(ReplyAt { rate: 22_050 }))
+            .unwrap();
+        session.try_send(Assistant(pcm())).unwrap();
+        tokio::time::advance(Duration::from_millis(691)).await;
+        car.expect(NAVI_TTS_END).await;
+        assert_eq!(
+            car.expect(NAVI_TTS_INIT).await.body,
+            proto::media_init(22_050, 1)
+        );
+        car.expect(NAVI_TTS_DATA).await;
+    })
     .await
     .unwrap();
 }

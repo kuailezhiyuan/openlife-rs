@@ -1,6 +1,6 @@
 use openlife_md::{
-    HandshakeEvent, HostNavigation, KeyframeReason, RouteId, SessionBehavior, SessionEvent::*,
-    StandardBehavior, Subscriptions,
+    AssistantMode, AudioProfile, CallMode, HandshakeEvent, HostNavigation, KeyframeReason, RouteId,
+    SessionBehavior, SessionEvent::*, StandardBehavior, Subscriptions,
 };
 use openlife_profiles::{honda, resolve, Profile, ProfileBehavior};
 use std::time::{Duration, Instant};
@@ -62,12 +62,18 @@ fn channel_updates_preserve_standard_actions_and_throttling() {
             );
         }
         assert_eq!(behavior.profile(), resolve(channel));
+        let honda = channel == Some("20772104");
         assert_eq!(
-            behavior.call_mode(),
-            openlife_profiles::CallMode::DownlinkOnly
+            behavior.audio_profile(),
+            AudioProfile {
+                assistant: AssistantMode::VrHalfDuplex,
+                call: CallMode::DownlinkOnly,
+                close_mic_before_direct_reply: honda,
+                restart_vr_before_listen: honda,
+            }
         );
-        assert_eq!(behavior.tts_requires_navi(), channel == Some("20772104"));
-        if channel != Some("20772104") {
+        assert_eq!(behavior.tts_requires_navi(), honda);
+        if !honda {
             for event in [TtsStarting, TtsEnded] {
                 assert_eq!(
                     behavior.on_event(now, event.clone()),

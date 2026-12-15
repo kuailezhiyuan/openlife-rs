@@ -1,0 +1,365 @@
+//! One audio owner per connection. Commands plan a bounded batch of steps;
+//! only the session drives it, one local write confirmation at a time.
+use super::assistant::{AssistantState, Turn};
+use super::behavior::{HostCommand, SessionEvent};
+use super::call::{Call, CallCommand, CallMode};
+use super::voice::{AssistantCommand, MicOwner, VrStatus};
+use super::{Prompt, Session, TTS_IDLE};
+use crate::{proto, service::*};
+use anyhow::Result;
+use openlife_proto::transport::Sender;
+use std::collections::VecDeque;
+use tokio::{sync::mpsc, time::Instant};
+
+use AudioStep::*;
+use VrStatus::{Idle, Running};
+
+#[derive(Default)]
+pub(super) enum AudioState {
+    #[default]
+    Idle,
+    Recording,
+    Assistant(Turn),
+    Call(Call),
+}
+
+#[derive(Default)]
+pub(super) struct Audio {
+    pub state: AudioState,
+    // A muted call has no claim on the player or recorder.
+    muted_call: bool,
+    pub queue: VecDeque<AudioStep>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum AudioStep {
+    /// Enable [crate::link::Voice::mic] after MIC_RECOG_START is written.
+    MicStart,
+    /// Disable microphone delivery with MIC_RECORD_END.
+    MicEnd,
+    /// Write VR_MODULE_STATUS first, then MODULE_STATUS.
+    SetVrModule(VrStatus),
+    /// Report MODULE_STATUS on Ch1 alone.
+    ReportVrModule(VrStatus),
+    /// Announce a playback format without changing the microphone or module.
+    VrInit {
+        rate: u32,
+        channels: u16,
+    },
+    /// Signed little-endian 16-bit PCM in the announced format.
+    VrData {
+        timestamp_ms: u32,
+        data: Vec<u8>,
+    },
+    /// Stop playback only.
+    VrStop,
+    MediaInit,
+    MediaStop,
+    MediaData {
+        timestamp_ms: u32,
+        data: Vec<u8>,
+    },
+    TtsInit,
+    WriteTtsInit {
+        rate: u32,
+        channels: u16,
+    },
+    TtsData {
+        timestamp_ms: u32,
+        data: Vec<u8>,
+    },
+    TtsEnd,
+    PromptWritten,
+    PromptEnded,
+    WaitNavi,
+    Recording(bool),
+    VrReported(i32),
+    VoiceReleased,
+    AssistantChanged(Option<AssistantState>),
+    CallChanged(Option<CallMode>),
+    WaitMedia,
+}
+
+impl Audio {
+    pub fn in_call(&self) -> bool {
+        matches!(self.state, AudioState::Call(_))
+    }
+
+    pub fn permits_navi(&self) -> bool {
+        matches!(self.state, AudioState::Idle | AudioState::Recording)
+    }
+
+    fn release(&mut self, running: bool, playing: bool) {
+        match std::mem::take(&mut self.state) {
+            AudioState::Recording => {
+                self.queue
+                    .extend([MicEnd, ReportVrModule(Idle), VoiceReleased])
+            }
+            AudioState::Assistant(turn) => turn.end(running, playing, &mut self.queue),
+            AudioState::Idle => {}
+            AudioState::Call(_) => unreachable!("calls release through CallCommand::End"),
+        }
+    }
+}
+
+fn discard<T>(rx: &mut Option<mpsc::Receiver<T>>) {
+    if let Some(rx) = rx {
+        for _ in 0..rx.len() {
+            rx.try_recv().expect("session is the only receiver");
+        }
+    }
+}
+
+impl<W: Sender> Session<'_, W> {
+    pub(super) fn audio_ready(&self) -> bool {
+        self.audio.queue.is_empty()
+            && self.writes.audio.is_none()
+            && !matches!(self.prompt, Prompt::Waiting)
+    }
+
+    pub(super) fn mic_owner(&self) -> MicOwner {
+        if self.audio.in_call() {
+            MicOwner::Call
+        } else {
+            MicOwner::Voice
+        }
+    }
+
+    pub(super) async fn host_command(&mut self, command: Option<HostCommand>) -> Result<()> {
+        let running = self.vr_module == proto::VR_RUNNING;
+        let playing = matches!(self.prompt, Prompt::Playing { .. });
+        match command {
+            Some(HostCommand::Navigation(nav)) => self.dispatch(SessionEvent::Host(nav)).await?,
+            Some(HostCommand::Call(cmd)) => self.plan_call(cmd),
+            None => {
+                self.plan_call(CallCommand::End);
+                if !self.audio.in_call() {
+                    self.audio.release(running, playing);
+                }
+            }
+            _ if self.audio.in_call() => {
+                tracing::debug!("carlife.voice_dropped reason=call_active")
+            }
+            Some(HostCommand::Microphone(on)) => match (&self.audio.state, on) {
+                (AudioState::Idle, true) => {
+                    self.audio.state = AudioState::Recording;
+                    self.audio.queue.extend([ReportVrModule(Running), MicStart]);
+                }
+                (AudioState::Recording, false) => self.audio.release(running, playing),
+                _ => {}
+            },
+            Some(HostCommand::Assistant(AssistantCommand::Start { microphone })) => {
+                if self.audio.permits_navi() {
+                    self.audio.release(running, playing);
+                    self.close_navi();
+                    let mut turn = Turn::new(self.behavior.audio_profile());
+                    self.audio
+                        .queue
+                        .push_back(AssistantChanged(Some(turn.state(false))));
+                    if microphone {
+                        turn.command(
+                            AssistantCommand::Microphone(true),
+                            false,
+                            false,
+                            &mut self.audio.queue,
+                        );
+                    }
+                    self.audio.state = AudioState::Assistant(turn);
+                }
+            }
+            Some(HostCommand::Assistant(command)) => {
+                if let AudioState::Assistant(turn) = &mut self.audio.state {
+                    if command == AssistantCommand::End {
+                        self.audio.release(running, playing);
+                    } else {
+                        turn.command(command, running, playing, &mut self.audio.queue);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn plan_call(&mut self, command: CallCommand) {
+        let audio = &mut self.audio;
+        match command {
+            CallCommand::Start { muted, microphone } if !audio.in_call() && !audio.muted_call => {
+                let mode = if muted {
+                    CallMode::Muted
+                } else {
+                    self.behavior.audio_profile().call
+                };
+                audio.queue.push_back(CallChanged(Some(mode)));
+                if mode == CallMode::Muted {
+                    audio.muted_call = true;
+                    return;
+                }
+                let playing = matches!(self.prompt, Prompt::Playing { .. });
+                if playing && audio.permits_navi() {
+                    audio.queue.push_back(TtsEnd);
+                }
+                audio.release(self.vr_module == proto::VR_RUNNING, playing);
+                if self.media_format.take().is_some() || self.media_streaming {
+                    self.media_streaming = false;
+                    audio.queue.push_back(MediaStop);
+                }
+                let (call, steps) = Call::new(mode, microphone);
+                audio.state = AudioState::Call(call);
+                audio.queue.push_back(WaitMedia);
+                audio.queue.extend(steps);
+            }
+            CallCommand::Start { .. } => {}
+            CallCommand::End if audio.muted_call => {
+                audio.muted_call = false;
+                audio.queue.push_back(CallChanged(None));
+            }
+            CallCommand::End => {
+                if let AudioState::Call(call) = audio.state {
+                    audio.queue.extend(call.end());
+                    if call.mode != CallMode::DownlinkOnly {
+                        audio.queue.push_back(VoiceReleased);
+                    }
+                    audio.queue.push_back(CallChanged(None));
+                }
+            }
+            CallCommand::Microphone(on) => {
+                if let AudioState::Call(call) = &mut audio.state {
+                    audio.queue.extend(call.microphone(on));
+                }
+            }
+            CallCommand::Pcm { timestamp_ms, data } => {
+                if let AudioState::Call(call) = &audio.state {
+                    audio.queue.extend(call.pcm(timestamp_ms, data));
+                }
+            }
+        }
+    }
+
+    // Immediate steps drain in the same iteration. A stalled socket suspends
+    // this queue only, leaving HU input, video and timer processing live.
+    pub(super) async fn advance_audio(&mut self) -> Result<()> {
+        while self.writes.audio.is_none() && !matches!(self.prompt, Prompt::Waiting) {
+            let Some(next) = self.audio.queue.front() else {
+                break;
+            };
+            if self.writes.module.is_some() && matches!(next, WaitNavi) {
+                break;
+            }
+            if self.writes.media.is_some() && matches!(next, MediaStop | WaitMedia) {
+                break;
+            }
+            let step = self.audio.queue.pop_front().unwrap();
+            match step {
+                CallChanged(mode) => {
+                    if mode.is_none() && self.audio.in_call() {
+                        let feeds = self.feeds.as_mut().unwrap();
+                        discard(&mut feeds.media);
+                        discard(&mut feeds.navi);
+                        self.audio.state = AudioState::Idle;
+                    }
+                    self.behavior.call_changed(mode);
+                    self.ports.delegate.call_changed(mode);
+                }
+                WaitMedia => {}
+                AssistantChanged(state) => {
+                    if state.is_none() {
+                        discard(&mut self.feeds.as_mut().unwrap().navi);
+                    }
+                    self.ports.delegate.assistant_changed(state);
+                }
+                VoiceReleased => self.ports.delegate.voice_released(),
+                Recording(on) => {
+                    self.recording = on.then(|| self.mic_owner());
+                    self.notify_state_changed();
+                }
+                TtsInit => {
+                    self.prompt = Prompt::Waiting;
+                    self.notify_state_changed();
+                    self.dispatch(SessionEvent::TtsStarting).await?;
+                }
+                PromptWritten => {
+                    self.prompt = Prompt::Playing {
+                        deadline: Instant::now() + TTS_IDLE,
+                    }
+                }
+                PromptEnded => {
+                    self.prompt = Prompt::Closed;
+                    self.notify_state_changed();
+                    self.dispatch(SessionEvent::TtsEnded).await?;
+                    // A profile may have released NAVI. Finish that write before
+                    // reopening capture, notifying the host or starting a call.
+                    self.audio.queue.push_front(WaitNavi);
+                }
+                WaitNavi => {}
+                WriteTtsInit { rate, channels } => {
+                    if self.audio.in_call() {
+                        self.prompt = Prompt::Call;
+                    }
+                    self.audio_write(NAVI_TTS_INIT, 0, &proto::media_init(rate, channels))
+                        .await?;
+                }
+                TtsData { timestamp_ms, data } => {
+                    if !self.audio.in_call() {
+                        self.prompt = Prompt::Writing;
+                        self.audio.queue.push_front(PromptWritten);
+                    }
+                    self.audio_write(NAVI_TTS_DATA, timestamp_ms, &data).await?;
+                }
+                TtsEnd => {
+                    self.audio.queue.push_front(PromptEnded);
+                    self.audio_write(NAVI_TTS_END, 0, &[]).await?;
+                }
+                MediaInit => {
+                    self.audio_write(MEDIA_INIT, 0, &proto::media_init(48_000, 2))
+                        .await?
+                }
+                MediaData { timestamp_ms, data } => {
+                    self.audio_write(MEDIA_DATA, timestamp_ms, &data).await?
+                }
+                MediaStop => self.audio_write(MEDIA_STOP, 0, &[]).await?,
+                command @ (MicStart | MicEnd) => {
+                    let on = command == MicStart;
+                    self.audio.queue.push_front(Recording(on));
+                    self.audio_write(if on { MIC_RECOG_START } else { MIC_RECORD_END }, 0, &[])
+                        .await?;
+                }
+                command @ (SetVrModule(status) | ReportVrModule(status)) => {
+                    let state = if status == Running {
+                        proto::VR_RUNNING
+                    } else {
+                        proto::MODULE_IDLE
+                    };
+                    let body = proto::module_status(proto::VR_MODULE, state);
+                    if matches!(command, SetVrModule(_)) {
+                        self.audio.queue.push_front(ReportVrModule(status));
+                        self.audio_write(VR_MODULE_STATUS, 0, &body).await?;
+                    } else {
+                        self.audio_write(MODULE_STATUS, 0, &body).await?;
+                        self.audio.queue.push_front(VrReported(state));
+                    }
+                }
+                VrReported(state) => {
+                    self.vr_module = state;
+                    if state == proto::VR_RUNNING {
+                        // A stalled Ch1 writer must not use up the echo window.
+                        self.behavior.vr_running_reported(Instant::now().into_std());
+                    }
+                }
+                VrInit { rate, channels } => {
+                    self.audio_write(VR_INIT, 0, &proto::media_init(rate, channels))
+                        .await?;
+                }
+                VrData { timestamp_ms, data } => {
+                    self.audio_write(VR_DATA, timestamp_ms, &data).await?
+                }
+                VrStop => self.audio_write(VR_STOP, 0, &[]).await?,
+            }
+        }
+        Ok(())
+    }
+
+    async fn audio_write(&mut self, service: u32, timestamp_ms: u32, body: &[u8]) -> Result<()> {
+        self.writes.audio = Some(self.start_write(service, timestamp_ms, body, ()).await?);
+        Ok(())
+    }
+}

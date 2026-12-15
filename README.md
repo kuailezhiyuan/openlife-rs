@@ -72,8 +72,8 @@ The decoder does not infer contacts or synthesize gestures.
 
 Override `Delegate::state_changed(SessionState)` to observe synchronous changes
 to `video_active`, `microphone_active`, and `prompt_active`, and
-`Delegate::voice_released()` to be notified once the final `VR_MODULE_STATUS`
-idle write in an assistant/audio batch completes locally.
+`Delegate::voice_released()` to be notified once the final VR idle write in an
+audio batch completes locally.
 
 Override `SessionBehavior::subscriptions` to opt into navigation (module 0) or
 media metadata (module 2) at connection start—before `HU_STATISTIC_INFO` arrives.
@@ -109,8 +109,8 @@ stream is open. Custom behaviors can:
   (`feature_configs`, `carlife_music`), and defer Ch4 TTS until `NAVI` opens
   (`tts_requires_navi`).
 - Filter physical inputs (`accept_input`), map/filter module controls
-  (`module_command`, `accept_module_command`), and expand unified assistant
-  intents (`assistant`).
+  (`module_command`, `accept_module_command`), and supply per-turn/per-call
+  audio settings (`audio_profile`).
 - Filter a copy of the current track and artwork (`filter_media`), return
   ordered actions from `on_event`, and schedule a monotonic deadline with
   `next_deadline`. Forward unhandled events to a per-connection
@@ -124,24 +124,27 @@ Use `try_send` in callbacks and `send().await` outside the session loop.
 Success means the command was queued. These commands wait until the initial
 module list has been sent.
 
-Send `HostCommand::Assistant(AssistantCommand::Start { mode, microphone })`
-to select a mode for one turn. `None` uses the profile default
-(`VrHalfDuplex` on the built-in profiles). The original `Listen`, `Reply`,
-`Data`, `End` sequence also works without an explicit start.
+Every assistant turn begins with an explicit
+`HostCommand::Assistant(AssistantCommand::Start { microphone })`, which freezes
+the `AudioProfile` returned by `SessionBehavior::audio_profile()` (default
+`VrHalfDuplex` on the built-in profiles) for the duration of that turn.
 
-- `Microphone(bool)` sets capture demand. `Listen` requests capture.
+- `Microphone(bool)` sets capture demand within the active turn.
   In `VrHalfDuplex` and `TtsHalfDuplex`, a reply closes capture and
-  resuming capture stops playback. `VrFullDuplex` allows independent
-  directions, though the car may mute playback while recording.
-- `Reply` selects 16 kHz mono PCM16LE. For `TtsHalfDuplex`, use
-  `ReplyAt { rate }` to select another sample rate. Send
-  `Data { timestamp_ms, data }` with timestamps relative to the reply.
-  The first TTS packet opens Ch4. After 700 ms of silence the player
-  closes and the next packet reopens it.
+  resuming capture stops playback. `VrFullDuplex` controls both directions
+  independently at the protocol level, without guaranteeing real-device full
+  duplex (the head unit may still mute playback while recording).
+- `Reply` selects 16 kHz mono PCM16LE. In `TtsHalfDuplex`, `ReplyAt { rate }`
+  selects another sample rate for a segment. Send `Data { timestamp_ms, data }`
+  with timestamps relative to the reply. The first TTS packet opens Ch4.
+  After 700 ms without a locally confirmed packet the idle player closes.
+  The next packet reopens it at the same rate unless the host first sends
+  a new `ReplyAt` or `Reply` (16 kHz).
 - `ReplyEnded` closes one segment. `End` ends the turn.
-  `Delegate::assistant_changed` reports the explicit turn's mode and
-  locally confirmed capture and playback state. Wait for `None` after
-  teardown or non-muted call takeover. Clear state on `session(false)`.
+  `Delegate::assistant_changed` reports the turn's frozen mode and locally
+  confirmed capture and playback state. `None` marks assistant release. If a call took
+  over, wait for `call_changed(None)` before reopening normal streams. Clear
+  state on `session(false)`.
 
 For standalone capture outside an assistant turn or call, send
 `HostCommand::Microphone(bool)`. It works alongside navigation prompts (`Navi`)
@@ -149,10 +152,12 @@ and reports through `Delegate::state_changed` and `Delegate::voice_released`.
 
 The `Outlet` maintains bounded queues for video (8 frames, preserving keyframes),
 music (`Media`, 28 frames + 2 control slots), navigation prompts (`Navi`,
-8 frames + 2 control slots), duplex call voice (`Voice`, 8 frames), and
-now-playing metadata (`NowPlaying`, 8 items). The session serves control and
-speech before alternating between music and video. After `closed().await`,
-the outlet feeds are available for reconnection.
+8 frames + 2 control slots; supports sample-rate changes via `Navi::Format` and
+closes Ch4 after 700 ms of idle following local write confirmation), and
+now-playing metadata (`NowPlaying`, 8 items). The session serves control,
+ordered audio steps, and navigation prompts before alternating between music
+and video. After `closed().await`, the outlet feeds are available for
+reconnection.
 
 ## Head-unit profiles (`openlife-profiles`)
 
@@ -180,6 +185,10 @@ fn behavior(&self) -> Box<dyn SessionBehavior> {
         })
         // Optional when the host routes music over Bluetooth:
         // .with_bluetooth_music()
+        // Optional per-turn/per-call AudioProfile override:
+        // .with_audio_config(|audio| {
+        //     audio.call = openlife_profiles::CallMode::TtsMic;
+        // })
     )
 }
 ```
@@ -191,9 +200,12 @@ semantics, and a step-by-step guide to adding new brands or head-unit models.
 ## Call audio
 
 Send `HostCommand::Call` over `SessionHandle` to drive a phone call.
-`CallCommand::Start { microphone }` and `CallCommand::start(None, microphone)`
-use the profile's `SessionBehavior::call_mode()` (default `CallMode::DownlinkOnly`).
-Use `CallCommand::start(Some(mode), microphone)` to override it for one call.
+`CallCommand::Start { microphone, muted }` selects `CallMode::Muted` when
+`muted` is `true` (leaving the current audio owner untouched, e.g. for Bluetooth
+calls) and otherwise freezes `SessionBehavior::audio_profile().call` (default
+`CallMode::DownlinkOnly`) for that call. On `ProfileBehavior`, use
+`with_audio_config(|audio| ...)` to override `AudioProfile` defaults for
+subsequent turns and calls without affecting active ones.
 
 | Mode | Downlink channel | PCM16LE format | Microphone |
 | --- | --- | --- | --- |
@@ -205,14 +217,19 @@ Use `CallCommand::start(Some(mode), microphone)` to override it for one call.
 
 Request microphone capture only when the host recorder needs it. Capture uses
 Ch5 VR at 16 kHz mono. Use `mode.playback_format()` for downlink
-resampling.
+resampling. Even in duplex modes, real-device full duplex is not guaranteed by
+the head unit.
 The host sends `CallCommand::Microphone`, `CallCommand::Pcm` and `CallCommand::End`, while `openlife-md` controls the underlying channel and module sequencing.
-`Delegate::call_changed(Some(mode))` reports the chosen mode before playback begins, and `None` fires after local teardown writes complete.
+`Delegate::call_changed(Some(mode))` fires when `Start` is accepted, before playback writes begin; on non-muted takeover of an active assistant turn, `call_changed(Some(mode))` precedes `assistant_changed(None)`, which follows assistant teardown and precedes call player `INIT`.
+`call_changed(None)` fires after final local teardown writes complete.
 Clear call state in `Delegate::session(false)` as well, since a disconnect can interrupt pending writes.
 Non-muted calls take over ordinary media, prompt and voice audio, so wait for `call_changed(None)` before reopening normal streams.
 
 ```rust
-let start = CallCommand::start(Some(CallMode::TtsMic), false);
+let start = CallCommand::Start {
+    microphone: false,
+    muted: false,
+};
 session.send(HostCommand::Call(start)).await?;
 session.send(HostCommand::Call(CallCommand::Microphone(true))).await?;
 session.send(HostCommand::Call(CallCommand::Pcm { timestamp_ms, data })).await?;

@@ -20,7 +20,9 @@ pub const fn hu_20772104() -> Profile {
     // Box NativeServiceState.applicationMicrophone raises VR before MIC_START.
     // docs/CARLIFE_SERVICES_STATUS.md records VR PCM disabling the Honda mic.
     // The Siri handoff from capture to Ch5 playback is a local adaptation.
-    profile.siri_half_duplex = true;
+    profile.audio.close_mic_before_direct_reply = true;
+    profile.audio.restart_vr_before_listen = true;
+    profile.vr_start_as_voice_key = true;
     // HeadSwap DupDownFilter.kt AUTO_WINDOW_MS covers same-point DOWN, DOWN, UP (h725/h864).
     profile.duplicate_down_window = Some(Duration::from_millis(150));
     // HondaCarlifeToCarplay@667481a ProbeModel.forwardNavigationNow updates

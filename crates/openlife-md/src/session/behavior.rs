@@ -2,7 +2,7 @@
 //! actions in order on the same writer that received the event.
 use super::handshake::{HandshakeEvent, HandshakeStep};
 use super::video::{Keyframes, VideoRecovery};
-use super::voice::{AssistantCommand, AudioCommand, VrStatus};
+use super::voice::AssistantCommand;
 use crate::{link::Subscriptions, NextTurn, Track, TurnDetail};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
@@ -117,7 +117,7 @@ pub trait SessionBehavior: Send {
         true
     }
 
-    /// A standalone VR_RUNNING report was submitted on the command channel.
+    /// The local write of a standalone VR_RUNNING report completed.
     fn vr_running_reported(&mut self, _now: Instant) {}
 
     /// HU feature lists may arrive before the channel ID and may be repeated.
@@ -133,23 +133,13 @@ pub trait SessionBehavior: Send {
         None
     }
 
-    /// Audio route for the next call.
-    fn call_mode(&self) -> crate::CallMode {
-        crate::CallMode::default()
+    /// Read once at the beginning of an assistant turn or a call.
+    fn audio_profile(&self) -> crate::AudioProfile {
+        crate::AudioProfile::default()
     }
 
     /// Snapshot any call-specific behavior on admission and clear it after release.
     fn call_changed(&mut self, _mode: Option<crate::CallMode>) {}
-
-    /// Selected once per explicit turn unless the host overrides it.
-    fn assistant_mode(&self) -> crate::AssistantMode {
-        crate::AssistantMode::default()
-    }
-
-    /// Expand one assistant intent into ordered, individually confirmed writes.
-    fn assistant(&mut self, _command: AssistantCommand) -> Vec<AudioCommand> {
-        Vec::new()
-    }
 
     /// Override the first INIT size independently of the frame rate.
     fn fixed_video_size(&self) -> Option<crate::machine::Size> {
@@ -201,15 +191,6 @@ pub trait SessionBehavior: Send {
 pub struct StandardBehavior {
     keyframes: Keyframes,
     tbt_active: bool,
-    speech: AssistantPhase,
-}
-
-#[derive(Default, PartialEq, Eq)]
-enum AssistantPhase {
-    #[default]
-    Waiting,
-    Listening,
-    Replying,
 }
 
 impl StandardBehavior {
@@ -223,50 +204,6 @@ impl StandardBehavior {
 }
 
 impl SessionBehavior for StandardBehavior {
-    fn assistant(&mut self, command: AssistantCommand) -> Vec<AudioCommand> {
-        use AssistantCommand::*;
-        use AudioCommand::*;
-        use VrStatus::*;
-
-        match command {
-            Listen if self.speech != AssistantPhase::Listening => {
-                let writes = if self.speech == AssistantPhase::Replying {
-                    vec![VrStop, MicStart]
-                } else {
-                    vec![ReportVrModule(Running), MicStart]
-                };
-                self.speech = AssistantPhase::Listening;
-                writes
-            }
-            Reply if self.speech != AssistantPhase::Replying => {
-                let mut writes = if self.speech == AssistantPhase::Listening {
-                    vec![MicEnd]
-                } else {
-                    vec![ReportVrModule(Running)]
-                };
-                writes.push(VrInit {
-                    rate: 16_000,
-                    channels: 1,
-                });
-                self.speech = AssistantPhase::Replying;
-                writes
-            }
-            Data { timestamp_ms, data } if self.speech == AssistantPhase::Replying => {
-                vec![VrData { timestamp_ms, data }]
-            }
-            End => {
-                let writes = match self.speech {
-                    AssistantPhase::Listening => vec![MicEnd, ReportVrModule(Idle)],
-                    AssistantPhase::Replying => vec![VrStop, ReportVrModule(Idle)],
-                    AssistantPhase::Waiting => Vec::new(),
-                };
-                self.speech = AssistantPhase::Waiting;
-                writes
-            }
-            _ => Vec::new(),
-        }
-    }
-
     fn next_deadline(&self) -> Option<Instant> {
         self.keyframes.next_deadline()
     }

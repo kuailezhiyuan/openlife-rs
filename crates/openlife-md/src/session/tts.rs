@@ -1,83 +1,77 @@
-//! Ch4 TTS navigation prompt lifecycle.
-
-use anyhow::Result;
-use openlife_proto::media::Navi;
-use openlife_proto::service::*;
-use openlife_proto::transport::Sender;
+//! Ch4 shares the ordered audio queue. Only the first PCM waits for NAVI.
+use super::audio::{AudioState, AudioStep::*};
+use super::{Prompt, Session};
+use crate::frame;
+use openlife_proto::{media::Navi, transport::Sender};
 use tokio::time::Instant;
 
-use super::behavior::SessionEvent;
-use super::voice::AfterWrite;
-use super::{Prompt, Session, TTS_IDLE};
-use crate::proto;
-
 impl<W: Sender> Session<'_, W> {
-    pub(super) async fn send_navi(&mut self, item: Navi) -> Result<()> {
+    pub(super) fn send_navi(&mut self, item: Navi) {
         match item {
             Navi::Format { rate, channels } => {
                 if self.navi_format != Some((rate, channels)) {
-                    self.close_navi().await?;
+                    self.close_navi();
                     self.navi_format = Some((rate, channels));
                 }
-                Ok(())
             }
-            Navi::Pcm { timestamp_ms, data } if matches!(self.prompt, Prompt::Closed) => {
-                self.prompt = Prompt::Buffered { timestamp_ms, data };
-                self.notify_state_changed();
-                self.dispatch(SessionEvent::TtsStarting).await
+            Navi::Pcm { timestamp_ms, data } => {
+                let cap = frame::max_body(frame::TTS);
+                if data.len() > cap as usize {
+                    tracing::warn!(
+                        timestamp_ms,
+                        bytes = data.len(),
+                        cap,
+                        "oversized navigation PCM"
+                    );
+                    return;
+                }
+                if matches!(self.prompt, Prompt::Closed) {
+                    self.audio.queue.push_back(TtsInit);
+                }
+                self.audio.queue.push_back(TtsData { timestamp_ms, data });
             }
-            Navi::Pcm { timestamp_ms, data } => self.prompt_pcm(timestamp_ms, &data).await,
-            Navi::Ended => self.close_navi().await,
+            Navi::Ended => self.close_navi(),
         }
     }
 
-    pub(super) async fn emit_tts_init(&mut self) -> Result<()> {
-        if matches!(self.prompt, Prompt::CallPending) {
-            self.prompt = Prompt::Call;
-            return self
-                .call_write(NAVI_TTS_INIT, 0, &proto::media_init(16_000, 1))
-                .await;
+    pub(super) fn emit_tts_init(&mut self) {
+        if !matches!(self.prompt, Prompt::Waiting) {
+            tracing::warn!("EmitTtsInit without a pending prompt");
+            return;
         }
-        let Prompt::Buffered { timestamp_ms, data } = &mut self.prompt else {
-            tracing::warn!("EmitTtsInit without a buffered prompt");
-            return Ok(());
+        self.prompt = Prompt::Writing;
+        let (rate, channels) = match &self.audio.state {
+            AudioState::Call(_) => (16_000, 1),
+            AudioState::Assistant(turn) => (turn.tts_rate().expect("TTS segment"), 1),
+            _ => self.navi_format.unwrap_or((16_000, 1)),
         };
-        let (timestamp_ms, data) = (*timestamp_ms, std::mem::take(data));
-        let (rate, channels) = self
-            .speech
-            .tts_rate()
-            .map(|rate| (rate, 1))
-            .or(self.navi_format)
-            .unwrap_or((16_000, 1));
-        self.send(NAVI_TTS_INIT, &proto::media_init(rate, channels))
-            .await?;
-        self.prompt_pcm(timestamp_ms, &data).await
+        self.audio.queue.push_front(WriteTtsInit { rate, channels });
     }
 
-    async fn prompt_pcm(&mut self, timestamp_ms: u32, data: &[u8]) -> Result<()> {
-        if self.speech.tts_rate().is_some() {
-            self.writes.audio = Some(
-                self.start_write(NAVI_TTS_DATA, timestamp_ms, data, AfterWrite::PromptPcm)
-                    .await?,
-            );
-        } else {
-            self.send_frame(NAVI_TTS_DATA, timestamp_ms, data).await?;
-            self.arm_prompt_timeout();
+    pub(super) fn close_navi(&mut self) {
+        if matches!(self.prompt, Prompt::Playing { .. }) {
+            self.audio.queue.push_back(TtsEnd);
         }
-        Ok(())
     }
 
-    pub(super) fn arm_prompt_timeout(&mut self) {
-        self.prompt = Prompt::Playing {
-            deadline: Instant::now() + TTS_IDLE,
-        };
-    }
-
-    pub(super) async fn close_navi(&mut self) -> Result<()> {
-        if matches!(self.prompt, Prompt::Playing { .. } | Prompt::Call) {
-            self.writes.tts_end = Some(self.start_write(NAVI_TTS_END, 0, &[], ()).await?);
-            self.prompt = Prompt::Closed;
+    pub(super) fn prompt_deadline(&self) -> Option<Instant> {
+        match self.prompt {
+            Prompt::Playing { deadline } if self.audio_ready() => Some(deadline),
+            _ => None,
         }
-        Ok(())
+    }
+
+    pub(super) fn prompt_timeout(&mut self) {
+        if self
+            .prompt_deadline()
+            .is_some_and(|at| at <= Instant::now())
+        {
+            self.close_navi();
+            if let AudioState::Assistant(turn) = &self.audio.state {
+                self.audio
+                    .queue
+                    .push_back(AssistantChanged(Some(turn.state(false))));
+            }
+        }
     }
 }

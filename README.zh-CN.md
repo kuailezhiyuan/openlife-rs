@@ -82,7 +82,7 @@ openlife-profiles = { git = "https://github.com/kuailezhiyuan/openlife-rs" }
   - `delegate: &dyn Delegate`：生命周期、行为策略（`ProfileBehavior`）、身份、屏幕/渠道参数与同步事件回调
   - `input: Arc<dyn Input>`：接收过滤并解码后的触摸、按键与关键帧请求
   - `home: Arc<Notify>`：触发时向车机发送 `GO_TO_DESKTOP`
-  - `outlet: Arc<Outlet>`：音视频、TTS、双工通话与媒体信息队列（通过 `outlet.sink()` 写入）
+  - `outlet: Arc<Outlet>`：音视频、导航播报（TTS）与媒体信息队列（通过 `outlet.sink()` 写入）
   - `report: Arc<Report>`：线程安全的状态快照，供宿主状态页读取
   - `location: Arc<dyn Location>`：接收车机上报 GPS 转换后的 NMEA 语句块
   - `voice: Arc<dyn Voice>`：接收车机麦克风上行的 16 kHz 单声道 16-bit 小端 PCM
@@ -157,7 +157,7 @@ impl Delegate for AppHost {
     }
 
     fn voice_released(&self) {
-        // 语音批处理中最终的 VR_IDLE 写入完成后触发
+        // 音频批处理中最终的 VR 空闲状态本地写入完成后触发
     }
 }
 
@@ -224,13 +224,14 @@ async fn run_example() -> anyhow::Result<()> {
    - `media = true`：响应模块 `2` 查询，并在首次 `START` 前保持静默、仅在激活期间下发歌曲与进度。
 2. **控制队列与媒体队列**
    - `SessionHandle` 的 FIFO 容量为 8。`HostCommand::Navigation`、`Assistant`、`Microphone` 和 `Call` 在 `MD_INFO` 和初始模块列表发出后按序执行。发送成功仅表示入队。
-   - **`Outlet::sink()`**：用于推入高频媒体与状态流——`video`/`submit_video`（默认 8 帧，优先保留关键帧）、`media`（28 帧 + 2 个控制预留槽，防止 `Format`/`Ended` 被满队列 PCM 挤掉）、`navi`（8 帧 + 2 个控制预留槽，空闲 `700 ms` 自动发 `NAVI_TTS_END`）、`voice`（8 帧，用于双向通话，无空闲超时）、`playing`（8 帧，封面限制 `MAX_ARTWORK` = 30 KiB）以及 `stream(bool)`（切换视频源时清理待发帧并推进代次）。
-3. **语音控制**由宿主发送意图，OpenLife 负责通道写序。回调表示本地写入完成，车机是否实际播放仍需实测。
-   - 助手通过 `HostCommand::Assistant` 发送 `AssistantCommand::Start { mode, microphone }`。`None` 采用车型默认模式，`Some(mode)` 仅覆盖本轮。可选 `VrHalfDuplex`、`TtsHalfDuplex` 和 `VrFullDuplex`。前两种在回复前关闭录音，重新请求收音时先停止回复。第三种允许独立控制两路，车机仍可能在录音时静音。
-   - `Microphone(bool)` 控制本轮收音。`Reply` 后按 16 kHz 单声道 PCM16LE 发送 `Data { timestamp_ms, data }`。TTS 模式可用 `ReplyAt { rate }` 指定采样率，第一帧开启 Ch4，静默 700 ms 后结束播放，后续数据可在同段内续播。`ReplyEnded` 结束单段，`End` 结束整轮。旧的 `Listen → Reply → Data → End` 仍可直接使用。
-   - `Delegate::assistant_changed` 报告显式轮次的实际模式和收放状态。结束或被非静音通话接管后，等 `None` 再恢复普通语音和播报。独立录音用 `HostCommand::Microphone(bool)`，可与普通导航播报共用，关闭后等 `voice_released`。
-   - 通话使用 `HostCommand::Call(CallCommand::start(mode, microphone))`。`None` 继承车型默认值，`Some(mode)` 只覆盖这一通。用 `CallCommand::Microphone`、`Pcm`、`End` 驱动通话，按 `CallMode::playback_format()` 提供音频。等 `call_changed(None)` 再恢复普通音频。断线时在 `session(false)` 清空状态。
-4. **会话写入优先级调度**：事件循环优先服务控制通道与本地写入完成确认，其次交替服务 Ch4 播报与 Ch5 语音，最后在 Ch3 音乐与 Ch2 视频之间交替调度，防止大流量视频饿死控制信令或语音播报。
+   - **`Outlet::sink()`**：用于推入高频媒体与状态流——`video`/`submit_video`（默认 8 帧，优先保留关键帧）、`media`（28 帧 + 2 个控制预留槽，防止 `Format`/`Ended` 被满队列 PCM 挤掉）、`navi`（8 帧 + 2 个控制预留槽，支持通过 `Navi::Format` 切换采样率，本地写入确认后空闲 `700 ms` 自动发 `NAVI_TTS_END`）、`playing`（8 帧，封面限制 `MAX_ARTWORK` = 30 KiB）以及 `stream(bool)`（切换视频源时清理待发帧并推进代次）。
+3. **语音与通话控制**由宿主发送意图，OpenLife 负责通道写序。回调仅表示本地写入完成，不承诺真机全双工，车机实际放音行为仍以实测为准。
+   - 助手与非静音通话在开始时从 `SessionBehavior::audio_profile()` 读取并冻结本轮/本通配置；`ProfileBehavior` 可通过 `.with_audio_config(|audio| ...)` 闭包覆盖 `AudioProfile`，仅作用于后续新轮次或新通话，不影响进行中的会话。
+   - 助手必须先通过 `HostCommand::Assistant` 发送显式 `AssistantCommand::Start { microphone }` 开启一轮（默认 `VrHalfDuplex`），再用 `Microphone(bool)` 控制收音、`Reply`（16 kHz 单声道 PCM16LE）或 `TtsHalfDuplex` 下的 `ReplyAt { rate }`（可切换采样率）发起回复、`Data { timestamp_ms, data }` 发送音频、`ReplyEnded` 结束单段、`End` 结束整轮。`VrHalfDuplex` 与 `TtsHalfDuplex` 在回复前关闭录音、恢复收音前停止回复；`VrFullDuplex` 允许协议层独立控制两路，但车机仍可能在录音时静音。`TtsHalfDuplex` 首帧开启 Ch4，本地写入确认后静默 `700 ms` 关闭播放器，后续数据可在同段内续播。静默关闭后直接发送 `ReplyAt` 可改用新采样率，发送 `Reply` 可恢复 16 kHz。
+   - 独立录音用 `HostCommand::Microphone(bool)`，可与普通导航播报共用，状态通过 `Delegate::state_changed` 和 `Delegate::voice_released` 通知。
+   - 通话通过 `HostCommand::Call(CallCommand::Start { microphone, muted })` 启动：`muted = true` 进入 `CallMode::Muted` 且不打断当前音频归属（如蓝牙通话）；`muted = false` 冻结 `audio_profile().call`（默认 `DownlinkOnly`），随后用 `CallCommand::Microphone`、`Pcm`（按 `CallMode::playback_format()`）、`End` 驱动。
+   - 回调顺序：`Delegate::assistant_changed` 报告显式轮次冻结的模式与本地确认的收放状态；`Delegate::call_changed(Some(mode))` 在受理 `Start` 时先于播放写入触发。非静音通话接管助手轮次时，`call_changed(Some(mode))` 先于 `assistant_changed(None)`（后者在助手收尾写入完成后、通话播放 `INIT` 前触发）。通话接管后需等 `call_changed(None)` 再恢复普通音频流，断线时在 `session(false)` 清空状态。
+4. **会话写入优先级调度**：事件循环优先服务控制通道与本地写入完成确认，其次按序推进音频队列与 Ch4 导航播报，最后在 Ch3 音乐与 Ch2 视频之间交替调度，防止大流量视频饿死控制信令或语音播报。
 5. **输入与事件观测**：无论 `SessionBehavior::accept_input` 是否过滤掉某个输入（例如本田的同点重复按下过滤），`Delegate::event(Event::Input(...))` 始终能观察到原始报文。
 
 ---

@@ -145,7 +145,10 @@ async fn bluetooth_from_host_or_early_features_keeps_keys_metadata_and_speech() 
                 expect(&mut hu, NAVI_TTS_INIT).await;
                 assert_eq!(expect(&mut hu, NAVI_TTS_DATA).await, [1, 2]);
                 session
-                    .send(HostCommand::Call(CallCommand::Start { microphone: true }))
+                    .send(HostCommand::Call(CallCommand::Start {
+                        muted: false,
+                        microphone: true,
+                    }))
                     .await
                     .unwrap();
                 session
@@ -247,7 +250,10 @@ async fn late_bluetooth_cannot_erase_the_player_a_call_must_stop() {
             });
             tokio::time::sleep(Duration::from_millis(10)).await;
             session
-                .send(HostCommand::Call(CallCommand::Start { microphone: false }))
+                .send(HostCommand::Call(CallCommand::Start {
+                    muted: false,
+                    microphone: false,
+                }))
                 .await
                 .unwrap();
             expect(&mut hu, MEDIA_STOP).await;
