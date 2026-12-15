@@ -18,7 +18,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use chrono::{DateTime, FixedOffset, SecondsFormat};
 use openlife_proto::auth;
-use openlife_proto::media::{Media, Navi, Voice};
+use openlife_proto::media::{Media, Navi};
 use openlife_proto::now_playing::{NowPlaying, Track};
 use openlife_proto::service::{VIDEO_DATA, VIDEO_HEARTBEAT};
 use openlife_proto::transport::{Multiplexed, Sender, Transport};
@@ -132,20 +132,16 @@ struct Feeds<'a> {
     video: Option<Arc<Video>>,
     media: Option<mpsc::Receiver<(Instant, Media)>>,
     navi: Option<mpsc::Receiver<Navi>>,
-    voice: Option<mpsc::Receiver<Voice>>,
     playing: Option<mpsc::Receiver<NowPlaying>>,
 }
 
 impl Drop for Feeds<'_> {
     fn drop(&mut self) {
         if let Some(rx) = self.media.take() {
-            self.outlet.release_media(rx);
+            self.outlet.return_media(rx);
         }
         if let Some(rx) = self.navi.take() {
             self.outlet.return_navi(rx);
-        }
-        if let Some(rx) = self.voice.take() {
-            self.outlet.return_voice(rx);
         }
         if let Some(rx) = self.playing.take() {
             self.outlet.return_playing(rx);
@@ -247,14 +243,6 @@ struct Session<'a, W: Sender> {
     /// the one the phone last said, not one to be worked out twice.
     navi_format: Option<(u32, u16)>,
     prompt: Prompt,
-    /// The format the car has been told the voice channel's samples are in. Only
-    /// the downlink's format is announced: the microphone goes back up at a rate
-    /// the car fixed and the phone agreed to separately.
-    voice_format: Option<(u32, u16)>,
-    /// Whether the car currently has a voice player open, which is what
-    /// `MSG_VR_STOP` closes. Unlike a prompt there is no idle timeout: silence
-    /// in a call is silence, not the end of one.
-    voice_open: bool,
     /// Owner of the last confirmed MIC_START, until MIC_END completes.
     recording: Option<voice::MicOwner>,
     notified_state: SessionState,

@@ -69,10 +69,6 @@ async fn media_call_waits_for_music_stop_and_every_cross_channel_write() {
                             data: vec![1, 2],
                         });
                         sink.media(Media::Ended);
-                        sink.voice(Voice::Format {
-                            rate: 16_000,
-                            channels: 1,
-                        });
                     }
                     _ => assert!(message.body.is_empty()),
                 }

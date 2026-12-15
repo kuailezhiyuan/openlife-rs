@@ -138,7 +138,6 @@ async fn cancelling_an_open_session_returns_its_media_and_video_receivers() {
         assert!(outlet.take_video().is_some());
         outlet.return_video();
         outlet.return_media(outlet.take_media().unwrap());
-        outlet.return_voice(outlet.take_voice().unwrap());
         outlet.return_navi(outlet.take_navi().unwrap());
         outlet.return_playing(outlet.take_playing().unwrap());
     }

@@ -202,7 +202,7 @@ async fn only_v2_with_a_nonce_uses_md5_when_a_signer_is_installed() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn the_initial_snapshot_preserves_early_music_and_microphone_activity() {
+async fn the_initial_snapshot_preserves_early_music_activity() {
     let watched = Watched::default();
     let ports = ports(
         Arc::new(Outlet::new()),
@@ -230,16 +230,9 @@ async fn the_initial_snapshot_preserves_early_music_and_microphone_activity() {
         ] {
             car.expect(id).await;
         }
-        sink.voice(Voice::Format {
-            rate: 16000,
-            channels: 1,
-        });
-        for id in [MIC_RECOG_START, VR_MODULE_STATUS, MODULE_STATUS, VR_INIT] {
-            car.expect(id).await;
-        }
         assert_eq!(
             car.expect(MODULE_STATUS).await.body,
-            proto::module_statuses(&[(1, 0), (2, 0), (3, 1), (4, 1), (6, 0)])
+            proto::module_statuses(&[(1, 0), (2, 0), (3, 1), (4, 0), (6, 0)])
         );
     };
     let (result, ()) = tokio::join!(run(device, &machine, None, &ports), peer);

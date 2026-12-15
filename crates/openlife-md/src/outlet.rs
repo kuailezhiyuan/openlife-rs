@@ -1,10 +1,9 @@
 //! The queues towards the car, and their sending halves.
 //!
-//! Five queues: pictures, music, a navigation prompt, the voice channel, and
-//! what the phone is playing. A session takes its receiving halves and gives
-//! them back when it ends, so a car unplugged and plugged back in finds them
-//! where it left them. Between sessions nothing drains them, and the senders
-//! drop rather than wait.
+//! Four queues: pictures, music, a navigation prompt, and what the phone is
+//! playing. A session takes its receiving halves and gives them back when it
+//! ends, so a car unplugged and plugged back in finds them where it left them.
+//! Between sessions nothing drains them, and the senders drop rather than wait.
 //!
 //! Pictures have their own overflow and recovery rules. See `Video`.
 
@@ -15,7 +14,7 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::{mpsc, watch, Notify};
 use tokio::time::Instant;
 
-use openlife_proto::media::{Media, Navi, Voice};
+use openlife_proto::media::{Media, Navi};
 use openlife_proto::now_playing::NowPlaying;
 
 /// How many items may wait for the car. Bounded and dropped past, so a session
@@ -406,21 +405,13 @@ impl Video {
     }
 }
 
-// One Ch3 reader at a time. The public receiver carries plain Media, while
-// the session needs the enqueue time alongside each packet, independent of PTS.
-#[derive(Clone)]
-enum MediaTarget {
-    Direct(mpsc::Sender<Media>),
-    Session(mpsc::Sender<(Instant, Media)>),
-}
-
 pub struct Outlet {
     video: Arc<Video>,
-    media: Arc<Mutex<Option<MediaTarget>>>,
+    media_tx: mpsc::Sender<(Instant, Media)>,
+    media_rx: Mutex<Option<mpsc::Receiver<(Instant, Media)>>>,
+    media_active: Arc<AtomicBool>,
     navi_tx: mpsc::Sender<Navi>,
     navi_rx: Mutex<Option<mpsc::Receiver<Navi>>>,
-    voice_tx: mpsc::Sender<Voice>,
-    voice_rx: Mutex<Option<mpsc::Receiver<Voice>>>,
     playing_tx: mpsc::Sender<NowPlaying>,
     playing_rx: Mutex<Option<mpsc::Receiver<NowPlaying>>>,
     /// Whether the phone's screen stream is open, which decides what the car is
@@ -431,17 +422,17 @@ pub struct Outlet {
 
 impl Outlet {
     pub fn new() -> Self {
+        let (media_tx, media_rx) = mpsc::channel(MEDIA_BACKLOG + PCM_CONTROL_SLOTS);
         let (navi_tx, navi_rx) = mpsc::channel(BACKLOG + PCM_CONTROL_SLOTS);
-        let (voice_tx, voice_rx) = mpsc::channel(BACKLOG);
         let (playing_tx, playing_rx) = mpsc::channel(BACKLOG);
         let (stream_tx, stream_rx) = watch::channel(false);
         Self {
             video: Arc::new(Video::new()),
-            media: Arc::default(),
+            media_tx,
+            media_rx: Mutex::new(Some(media_rx)),
+            media_active: Arc::new(AtomicBool::new(false)),
             navi_tx,
             navi_rx: Mutex::new(Some(navi_rx)),
-            voice_tx,
-            voice_rx: Mutex::new(Some(voice_rx)),
             playing_tx,
             playing_rx: Mutex::new(Some(playing_rx)),
             stream_tx,
@@ -453,9 +444,9 @@ impl Outlet {
     pub fn sink(&self) -> Arc<Sink> {
         Arc::new(Sink {
             video: self.video.clone(),
-            media: self.media.clone(),
+            media: self.media_tx.clone(),
+            media_active: self.media_active.clone(),
             navi: self.navi_tx.clone(),
-            voice: self.voice_tx.clone(),
             playing: self.playing_tx.clone(),
             stream: self.stream_tx.clone(),
             no_video_reader: AtomicBool::new(false),
@@ -463,8 +454,6 @@ impl Outlet {
             media_behind: AtomicBool::new(false),
             no_navi_reader: AtomicBool::new(false),
             navi_behind: AtomicBool::new(false),
-            no_voice_reader: AtomicBool::new(false),
-            voice_behind: AtomicBool::new(false),
             playing_dropped: AtomicBool::new(false),
         })
     }
@@ -524,33 +513,17 @@ impl Outlet {
         self.video.requests()
     }
 
-    pub fn take_media(&self) -> Option<mpsc::Receiver<Media>> {
-        self.claim_media(MediaTarget::Direct)
-    }
-
-    pub(crate) fn take_session_media(&self) -> Option<mpsc::Receiver<(Instant, Media)>> {
-        self.claim_media(MediaTarget::Session)
-    }
-
-    fn claim_media<T>(
-        &self,
-        target: fn(mpsc::Sender<T>) -> MediaTarget,
-    ) -> Option<mpsc::Receiver<T>> {
-        let mut reader = self.media.lock().unwrap();
-        if reader.is_some() {
-            return None;
-        }
-        let (tx, rx) = mpsc::channel(MEDIA_BACKLOG + PCM_CONTROL_SLOTS);
-        *reader = Some(target(tx));
+    pub fn take_media(&self) -> Option<mpsc::Receiver<(Instant, Media)>> {
+        let rx = emptied(self.media_rx.lock().ok()?.take()?);
+        self.media_active.store(true, Ordering::Relaxed);
         Some(rx)
     }
 
-    pub fn return_media(&self, rx: mpsc::Receiver<Media>) {
-        self.release_media(rx);
-    }
-
-    pub(crate) fn release_media<T>(&self, _rx: mpsc::Receiver<T>) {
-        *self.media.lock().unwrap() = None;
+    pub fn return_media(&self, rx: mpsc::Receiver<(Instant, Media)>) {
+        self.media_active.store(false, Ordering::Relaxed);
+        if let Ok(mut guard) = self.media_rx.lock() {
+            *guard = Some(emptied(rx));
+        }
     }
 
     pub fn take_navi(&self) -> Option<mpsc::Receiver<Navi>> {
@@ -559,16 +532,6 @@ impl Outlet {
 
     pub fn return_navi(&self, rx: mpsc::Receiver<Navi>) {
         if let Ok(mut guard) = self.navi_rx.lock() {
-            *guard = Some(rx);
-        }
-    }
-
-    pub fn take_voice(&self) -> Option<mpsc::Receiver<Voice>> {
-        Some(emptied(self.voice_rx.lock().ok()?.take()?))
-    }
-
-    pub fn return_voice(&self, rx: mpsc::Receiver<Voice>) {
-        if let Ok(mut guard) = self.voice_rx.lock() {
             *guard = Some(rx);
         }
     }
@@ -598,9 +561,9 @@ fn emptied<T>(mut rx: mpsc::Receiver<T>) -> mpsc::Receiver<T> {
 /// Where the streams go when the car is the one reading them.
 pub struct Sink {
     video: Arc<Video>,
-    media: Arc<Mutex<Option<MediaTarget>>>,
+    media: mpsc::Sender<(Instant, Media)>,
+    media_active: Arc<AtomicBool>,
     navi: mpsc::Sender<Navi>,
-    voice: mpsc::Sender<Voice>,
     playing: mpsc::Sender<NowPlaying>,
     stream: watch::Sender<bool>,
     /// Each of these is said once. A stream that keeps arriving with nowhere to
@@ -610,8 +573,6 @@ pub struct Sink {
     media_behind: AtomicBool,
     no_navi_reader: AtomicBool,
     navi_behind: AtomicBool,
-    no_voice_reader: AtomicBool,
-    voice_behind: AtomicBool,
     playing_dropped: AtomicBool,
 }
 
@@ -663,34 +624,24 @@ impl Sink {
     }
 
     pub fn media(&self, item: Media) {
+        if !self.media_active.load(Ordering::Relaxed) {
+            if !self.no_media_reader.swap(true, Ordering::Relaxed) {
+                tracing::debug!("carlife.outlet_dropped channel=media reason=no_car");
+            }
+            return;
+        }
         let keep_free = match item {
             Media::Pcm { .. } => PCM_CONTROL_SLOTS,
             Media::Format { .. } | Media::Ended => 0,
         };
-        let guard = self.media.lock().unwrap();
-        match guard.as_ref() {
-            Some(MediaTarget::Session(tx)) => Self::send(
-                tx,
-                (Instant::now(), item),
-                keep_free,
-                "media",
-                &self.no_media_reader,
-                &self.media_behind,
-            ),
-            Some(MediaTarget::Direct(tx)) => Self::send(
-                tx,
-                item,
-                keep_free,
-                "media",
-                &self.no_media_reader,
-                &self.media_behind,
-            ),
-            None => {
-                if !self.no_media_reader.swap(true, Ordering::Relaxed) {
-                    tracing::debug!("carlife.outlet_dropped channel=media reason=no_car");
-                }
-            }
-        }
+        Self::send(
+            &self.media,
+            (Instant::now(), item),
+            keep_free,
+            "media",
+            &self.no_media_reader,
+            &self.media_behind,
+        );
     }
 
     pub fn navi(&self, item: Navi) {
@@ -705,17 +656,6 @@ impl Sink {
             "navi",
             &self.no_navi_reader,
             &self.navi_behind,
-        );
-    }
-
-    pub fn voice(&self, item: Voice) {
-        Self::send(
-            &self.voice,
-            item,
-            0,
-            "voice",
-            &self.no_voice_reader,
-            &self.voice_behind,
         );
     }
 
