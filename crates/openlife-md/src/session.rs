@@ -30,6 +30,10 @@ pub(crate) mod audio;
 pub(crate) mod behavior;
 pub(crate) mod handshake;
 use handshake::HandshakeEvent;
+mod media;
+#[cfg(test)]
+use media::position_at;
+use media::Playhead;
 mod subscriptions;
 pub(crate) mod video;
 mod writes;
@@ -198,6 +202,7 @@ pub(crate) async fn serve(
         navi_module: proto::NAVI_IDLE,
         track: Track::default(),
         art: None,
+        art_dirty: false,
         // Nothing is known about where the song is until the phone says, and
         // the channel has carried nothing until the first sample goes out.
         playhead: None,
@@ -232,173 +237,126 @@ pub(crate) async fn serve(
     // and from here the two look the same: a read that waits for ever. One
     // frame tells them apart — see `probe` — and only where the car has been
     // quiet long enough that there is nothing else it could be doing.
-    let probe_at = Instant::now() + PROBE_QUIET;
+    let mut probe_sleep = std::pin::pin!(tokio::time::sleep_until(Instant::now() + PROBE_QUIET));
     let mut probed = false;
 
     // The panel's bar is on a schedule of its own: it is the media channel's
     // clock rather than the video one's, and a session whose picture is paused
     // still has a song playing behind the panel.
-    let mut progress_at = Instant::now() + PROGRESS_PERIOD;
-    const INPUT_QUOTA: usize = 8;
-    let mut incoming_run = 0;
-    let mut prefer_navi = true;
-    let mut prefer_music = true;
-    let mut incoming_due = 0;
-    let mut host_due = 0;
-    let mut inbound_while_waiting = 0;
-    let mut waiting_host = None;
-    let mut host_open = true;
-    let mut host_voice = false;
-    let mut assistant_active = false;
-    enum Dispatch {
-        Incoming(Option<std::io::Result<frame::Chunk>>),
-        Host(Option<HostCommand>),
-        ModulesDue,
-        Tick,
-        Greeted(Result<std::vec::IntoIter<handshake::HandshakeStep>>),
-        AudioWritten(Result<audio::AfterWrite>),
-        ModuleWritten(Result<()>),
-        PromptEnded(Result<()>),
-    }
+    let mut progress_sleep =
+        std::pin::pin!(tokio::time::sleep_until(Instant::now() + PROGRESS_PERIOD));
+    let mut modules_sleep = std::pin::pin!(tokio::time::sleep(Duration::ZERO));
+    let mut modules_armed: Option<Instant> = None;
+    let mut plugin_sleep = std::pin::pin!(tokio::time::sleep(Duration::ZERO));
+    let mut plugin_armed: Option<Instant> = None;
+    let mut prompt_sleep = std::pin::pin!(tokio::time::sleep(Duration::ZERO));
+    let mut prompt_armed: Option<Instant> = None;
+    let mut video_sleep = std::pin::pin!(tokio::time::sleep(Duration::ZERO));
+    let mut video_armed: Option<Instant> = None;
+
+    let mut sched = LoopSchedule::new();
 
     loop {
-        let deadline = session.video_deadline();
-        let feeds = session.feeds.as_mut().expect("live session owns its feeds");
         let prompt_idle = match session.prompt {
             Prompt::Playing { deadline } => Some(deadline),
             _ => None,
         };
         let modules_due = session.modules_due.as_ref().map(|(at, _)| *at);
         let plugin_deadline = session.behavior.next_deadline().map(Instant::from_std);
-        let poll_host = host_open
-            && session.up
-            && (waiting_host.is_none() || modules_due.is_none())
-            && session.writes.greeting.is_none()
-            && session.writes.audio.is_none()
-            && session.writes.module.is_none();
-        // Count only inputs processed while the timer is due. Traffic before
-        // the deadline must not use up the budget for a queued STOP or cancel.
-        let due = plugin_deadline.is_some_and(|at| at <= Instant::now());
-        if !due {
-            incoming_due = 0;
-            host_due = 0;
-        }
-        // A queued host cancellation is still ahead of Tick while the
-        // preceding FIFO write is pending. Its completion wakes this loop.
-        let host_waiting = waiting_host.is_some() || !session.host_rx.is_empty();
-        let defer_tick = !poll_host && session.up && host_due < INPUT_QUOTA && host_waiting;
-        // Continuous HU input must yield to outgoing feeds. A queued host
-        // command or due Tick has its own STOP budget above and stays first.
-        let yield_input =
-            incoming_run == INPUT_QUOTA && !(poll_host && host_waiting) && (!due || defer_tick);
-        if incoming_run == INPUT_QUOTA {
-            incoming_run = 0;
-        }
-        let allow_video = session.writes.idr.is_none();
-        let allow_music = session.writes.media.is_none();
-        let allow_navi =
-            session.writes.tts_end.is_none() && !matches!(session.prompt, Prompt::Buffered { .. });
-        let allow_voice = !host_voice && !assistant_active && session.writes.audio.is_none();
+        sync_timer(modules_sleep.as_mut(), &mut modules_armed, modules_due);
+        sync_timer(plugin_sleep.as_mut(), &mut plugin_armed, plugin_deadline);
+        sync_lazy_timer(prompt_sleep.as_mut(), &mut prompt_armed, prompt_idle);
+        sync_lazy_timer(
+            video_sleep.as_mut(),
+            &mut video_armed,
+            session.video_deadline(),
+        );
+
+        let guards = sched.step(&session, plugin_deadline, modules_due);
+        let feeds = session.feeds.as_mut().expect("live session owns its feeds");
+
         tokio::select! {
             biased;
             changed = session.streaming.changed() => {
                 changed.context("screen stream publisher disconnected")?;
                 session.observe_stream().await?;
             }
-            // Let buffered STOPs precede commands, but give a waiting command
-            // a turn even if the inbound channel stays continuously readable.
-            next = async {
-                tokio::select! {
-                    biased;
-                    steps = Pending::finish(&mut session.writes.greeting) => Dispatch::Greeted(steps),
-                    written = Pending::finish(&mut session.writes.audio) => Dispatch::AudioWritten(written),
-                    written = Pending::finish(&mut session.writes.module) => Dispatch::ModuleWritten(written),
-                    written = Pending::finish(&mut session.writes.tts_end) => Dispatch::PromptEnded(written),
-                    _ = wait_until(modules_due) => Dispatch::ModulesDue,
-                    arriving = incoming.next(), if !yield_input && (defer_tick || incoming_due < INPUT_QUOTA) && (!poll_host || inbound_while_waiting < INPUT_QUOTA) => Dispatch::Incoming(arriving),
-                    command = async {
-                        match waiting_host.take() {
-                            Some(command) => Some(command),
-                            None => session.host_rx.recv().await,
-                        }
-                    }, if poll_host && host_due < INPUT_QUOTA => Dispatch::Host(command),
-                    _ = wait_until(plugin_deadline), if !defer_tick => Dispatch::Tick,
-                }
-            } => match next {
-                Dispatch::Greeted(steps) => session.run_handshake(steps?).await?,
-                Dispatch::AudioWritten(result) => session.audio_written(result?).await?,
-                Dispatch::ModuleWritten(result) => {
-                    result?;
-                    session.flush_actions().await?;
-                }
-                Dispatch::PromptEnded(result) => {
-                    result?;
-                    session.notify_state_changed();
-                    session.dispatch(SessionEvent::TtsEnded).await?;
-                }
-                Dispatch::Tick => {
-                    // A command may have arrived while the timer slept and
-                    // the blocked FIFO was not being polled.
-                    if !poll_host && session.up && host_due < INPUT_QUOTA && !session.host_rx.is_empty() {
-                        continue;
-                    }
-                    incoming_due = 0;
-                    host_due = 0;
-                    let video_queue_empty = feeds.video.as_ref().is_none_or(|v| v.snapshot().queued_frames == 0);
-                    if session.streaming.has_changed()? {
-                        session.observe_stream().await?;
-                    }
-                    session.dispatch(SessionEvent::Tick { video_queue_empty }).await?;
-                }
-                Dispatch::ModulesDue => {
-                    session.initial_modules().await?;
-                    session.dispatch(SessionEvent::Ready).await?;
-                }
-                Dispatch::Incoming(Some(Ok(chunk))) => {
-                    incoming_run += 1;
-                    incoming_due += usize::from(due);
-                    if poll_host && (waiting_host.is_some() || !session.host_rx.is_empty()) {
-                        inbound_while_waiting += 1;
-                    }
+            steps = Pending::finish(&mut session.writes.greeting) => {
+                session.run_handshake(steps?).await?;
+            }
+            written = Pending::finish(&mut session.writes.audio) => {
+                session.audio_written(written?).await?;
+            }
+            written = Pending::finish(&mut session.writes.module) => {
+                written?;
+                session.flush_actions().await?;
+            }
+            written = Pending::finish(&mut session.writes.tts_end) => {
+                written?;
+                session.notify_state_changed();
+                session.dispatch(SessionEvent::TtsEnded).await?;
+            }
+            _ = &mut modules_sleep, if modules_armed.is_some() => {
+                modules_armed = None;
+                session.initial_modules().await?;
+                session.dispatch(SessionEvent::Ready).await?;
+            }
+            arriving = incoming.next(), if guards.allow_incoming => match arriving {
+                Some(Ok(chunk)) => {
+                    sched.on_incoming(&session, guards.due, guards.poll_host);
                     session.handle(chunk).await?;
                 }
-                Dispatch::Incoming(Some(Err(e))) => return Err(e.into()),
-                Dispatch::Incoming(None) => return Ok(()),
-                Dispatch::Host(command) => {
-                    host_due += usize::from(due);
-                    inbound_while_waiting = 0;
-                    match command {
-                        // A snapshot repeating VR_RUNNING can restart capture during a reply.
-                        Some(command @ (HostCommand::Navigation(_) | HostCommand::Assistant(_))) if modules_due.is_some() => waiting_host = Some(command),
-                        Some(HostCommand::Assistant(intent)) => {
-                            let ending = matches!(intent, audio::AssistantCommand::End);
-                            let writes = session.behavior.assistant(intent);
-                            if !writes.iter().all(audio::AudioCommand::validate) {
-                                continue;
-                            }
+                Some(Err(e)) => return Err(e.into()),
+                None => return Ok(()),
+            },
+            command = recv_host(&mut sched.waiting_host, &mut session.host_rx), if guards.allow_host => {
+                sched.on_host(guards.due);
+                match command {
+                    // A snapshot repeating VR_RUNNING can restart capture during a reply.
+                    Some(command @ (HostCommand::Navigation(_) | HostCommand::Assistant(_))) if modules_due.is_some() => {
+                        sched.waiting_host = Some(command);
+                    }
+                    Some(HostCommand::Assistant(intent)) => {
+                        let ending = matches!(intent, audio::AssistantCommand::End);
+                        let writes = session.behavior.assistant(intent);
+                        if writes.iter().all(audio::AudioCommand::validate) {
                             if ending || !writes.is_empty() {
-                                assistant_active = !ending;
+                                sched.assistant_active = !ending;
                             }
                             if !writes.is_empty() {
                                 session.start_audio(writes).await?;
                             }
                         }
-                        Some(HostCommand::Audio(command)) => {
-                            if !command.validate() {
-                                continue;
-                            }
-                            host_voice = true;
+                    }
+                    Some(HostCommand::Audio(command)) => {
+                        if command.validate() {
+                            sched.host_voice = true;
                             if session.voice_open {
                                 session.start_audio(vec![command]).await?;
                             } else {
                                 session.audio_command(command).await?;
                             }
                         }
-                        Some(HostCommand::Navigation(nav)) => session.dispatch(SessionEvent::Host(nav)).await?,
-                        None => host_open = false,
                     }
+                    Some(HostCommand::Navigation(nav)) => {
+                        session.dispatch(SessionEvent::Host(nav)).await?;
+                    }
+                    None => sched.host_open = false,
                 }
-            },
+            }
+            _ = &mut plugin_sleep, if plugin_armed.is_some() && !guards.defer_tick => {
+                // A command may have arrived while the timer slept and
+                // the blocked FIFO was not being polled.
+                if guards.poll_host || !session.up || sched.host_due >= INPUT_QUOTA || session.host_rx.is_empty() {
+                    plugin_armed = None;
+                    sched.on_tick();
+                    let video_queue_empty = feeds.video.as_ref().is_none_or(|v| v.snapshot().queued_frames == 0);
+                    if session.streaming.has_changed()? {
+                        session.observe_stream().await?;
+                    }
+                    session.dispatch(SessionEvent::Tick { video_queue_empty }).await?;
+                }
+            }
             // Confirm TCP writes independently so a slow socket blocks only its lane.
             written = Pending::finish(&mut session.writes.media) => written?,
             written = Pending::finish(&mut session.writes.idr) => {
@@ -435,56 +393,79 @@ pub(crate) async fn serve(
             },
             // Only a tick moves the schedule forward, so a busy stream of
             // messages cannot starve the video channel.
-            _ = wait_until(deadline) => {
-                session.tick().await?;
-                session.next_tick = Instant::now() + HEARTBEAT;
+            _ = &mut video_sleep, if video_armed.is_some() => {
+                video_armed = None;
+                let now = Instant::now();
+                if let Some(target) = session.video_deadline() {
+                    if target <= now {
+                        session.tick().await?;
+                        session.next_tick = Instant::now() + HEARTBEAT;
+                    } else {
+                        video_armed = Some(target);
+                        video_sleep.as_mut().reset(target);
+                    }
+                }
             }
             // Where the song is, which the car's bar reads. Its own schedule
             // rather than the video tick's: the two channels are told different
             // things and either may be idle while the other is not.
-            _ = tokio::time::sleep_until(progress_at) => {
+            _ = &mut progress_sleep => {
                 session.send_progress().await?;
-                progress_at = Instant::now() + PROGRESS_PERIOD;
+                progress_sleep.as_mut().reset(Instant::now() + PROGRESS_PERIOD);
             }
             // No version has been accepted since the pipe opened. See `probe`.
-            _ = tokio::time::sleep_until(probe_at), if !probed && session.car_version.is_none() && !session.up => {
+            _ = &mut probe_sleep, if !probed && session.car_version.is_none() && !session.up => {
                 probed = true;
                 session.probe().await?;
+            }
+            _ = &mut prompt_sleep, if prompt_armed.is_some() => {
+                prompt_armed = None;
+                if let Prompt::Playing { deadline } = session.prompt {
+                    if deadline <= Instant::now() {
+                        session.close_navi().await?;
+                    } else {
+                        prompt_armed = Some(deadline);
+                        prompt_sleep.as_mut().reset(deadline);
+                    }
+                }
             }
             // P2L gives speech priority over bulk traffic. Let Ch4 and
             // ordinary Ch5 both progress even when the other stays ready.
             speech = next_pair(
-                recv_prompt(feeds.navi.as_mut().filter(|_| allow_navi), prompt_idle),
-                recv_feed(feeds.voice.as_mut().filter(|_| allow_voice)),
-                prefer_navi,
+                recv_feed(feeds.navi.as_mut().filter(|_| guards.allow_navi)),
+                recv_feed(feeds.voice.as_mut().filter(|_| guards.allow_voice)),
+                sched.prefer_navi,
             ) => match speech {
                 Either::Left(Some(item)) => {
-                    prefer_navi = false;
+                    sched.prefer_navi = false;
                     session.send_navi(item).await?;
                 }
                 Either::Right(Some(item)) => {
-                    prefer_navi = true;
+                    sched.prefer_navi = true;
                     session.send_voice(item).await?;
                 }
-                Either::Left(None) => feeds.navi = None,
+                Either::Left(None) => {
+                    feeds.navi = None;
+                    session.close_navi().await?;
+                }
                 Either::Right(None) => feeds.voice = None,
             },
             // Box MdMain.writeLoop: alternate music and video, polling
             // control and speech again before each new selection.
             next = next_pair(
-                recv_feed(feeds.media.as_mut().filter(|_| allow_music)),
-                recv_video(feeds.video.as_ref().filter(|_| allow_video)),
-                prefer_music,
+                recv_feed(feeds.media.as_mut().filter(|_| guards.allow_music)),
+                recv_video(feeds.video.as_ref().filter(|_| guards.allow_video)),
+                sched.prefer_music,
             ) => match next {
                 Either::Left(Some((queued_at, item))) => {
                     let max_age = session.behavior.media_max_age();
                     // A discarded packet does not consume music's turn.
                     if matches!(item, Media::Pcm { .. }) && max_age.is_some_and(|limit| queued_at.elapsed() > limit) {
                         tracing::debug!(age_ms = queued_at.elapsed().as_millis(), "carlife.media_expired");
-                        continue;
+                    } else {
+                        sched.prefer_music = false;
+                        session.send_media(item, max_age.is_some()).await?;
                     }
-                    prefer_music = false;
-                    session.send_media(item, max_age.is_some()).await?;
                 }
                 Either::Left(None) => feeds.media = None,
                 Either::Right((generation, frame)) => {
@@ -492,14 +473,171 @@ pub(crate) async fn serve(
                         session.observe_stream().await?;
                     }
                     if outlet.video_generation() == generation {
-                        prefer_music = true;
+                        sched.prefer_music = true;
                         session.writes.idr = session.send_video(frame).await?.map(|write| Pending::idr(write, generation));
                     }
                 }
             },
             // Nothing else was ready. Resume reading the HU immediately.
-            _ = std::future::ready(()), if yield_input => {}
+            _ = std::future::ready(()), if guards.yield_input => {}
         }
+    }
+}
+
+const INPUT_QUOTA: usize = 8;
+
+struct LoopSchedule {
+    incoming_run: usize,
+    incoming_due: usize,
+    host_due: usize,
+    inbound_while_waiting: usize,
+    waiting_host: Option<HostCommand>,
+    host_open: bool,
+    host_voice: bool,
+    assistant_active: bool,
+    prefer_navi: bool,
+    prefer_music: bool,
+}
+
+struct StepGuards {
+    poll_host: bool,
+    due: bool,
+    defer_tick: bool,
+    yield_input: bool,
+    allow_incoming: bool,
+    allow_host: bool,
+    allow_video: bool,
+    allow_music: bool,
+    allow_navi: bool,
+    allow_voice: bool,
+}
+
+impl LoopSchedule {
+    fn new() -> Self {
+        Self {
+            incoming_run: 0,
+            incoming_due: 0,
+            host_due: 0,
+            inbound_while_waiting: 0,
+            waiting_host: None,
+            host_open: true,
+            host_voice: false,
+            assistant_active: false,
+            prefer_navi: true,
+            prefer_music: true,
+        }
+    }
+
+    fn step<W: Sender>(
+        &mut self,
+        session: &Session<'_, W>,
+        plugin_deadline: Option<Instant>,
+        modules_due: Option<Instant>,
+    ) -> StepGuards {
+        let poll_host = self.host_open
+            && session.up
+            && (self.waiting_host.is_none() || modules_due.is_none())
+            && session.writes.greeting.is_none()
+            && session.writes.audio.is_none()
+            && session.writes.module.is_none();
+        // Count only inputs processed while the timer is due. Traffic before
+        // the deadline must not use up the budget for a queued STOP or cancel.
+        let due = plugin_deadline.is_some_and(|at| at <= Instant::now());
+        if !due {
+            self.incoming_due = 0;
+            self.host_due = 0;
+        }
+        // A queued host cancellation is still ahead of Tick while the
+        // preceding FIFO write is pending. Its completion wakes this loop.
+        let host_waiting = self.waiting_host.is_some() || !session.host_rx.is_empty();
+        let defer_tick = !poll_host && session.up && self.host_due < INPUT_QUOTA && host_waiting;
+        // Continuous HU input must yield to outgoing feeds. A queued host
+        // command or due Tick has its own STOP budget above and stays first.
+        let yield_input = self.incoming_run == INPUT_QUOTA
+            && !(poll_host && host_waiting)
+            && (!due || defer_tick);
+        if self.incoming_run == INPUT_QUOTA {
+            self.incoming_run = 0;
+        }
+        StepGuards {
+            poll_host,
+            due,
+            defer_tick,
+            yield_input,
+            allow_incoming: !yield_input
+                && (defer_tick || self.incoming_due < INPUT_QUOTA)
+                && (!poll_host || self.inbound_while_waiting < INPUT_QUOTA),
+            allow_host: poll_host && self.host_due < INPUT_QUOTA,
+            allow_video: session.writes.idr.is_none(),
+            allow_music: session.writes.media.is_none(),
+            allow_navi: session.writes.tts_end.is_none()
+                && !matches!(session.prompt, Prompt::Buffered { .. }),
+            allow_voice: !self.host_voice
+                && !self.assistant_active
+                && session.writes.audio.is_none(),
+        }
+    }
+
+    fn on_incoming<W: Sender>(&mut self, session: &Session<'_, W>, due: bool, poll_host: bool) {
+        self.incoming_run += 1;
+        self.incoming_due += usize::from(due);
+        if poll_host && (self.waiting_host.is_some() || !session.host_rx.is_empty()) {
+            self.inbound_while_waiting += 1;
+        }
+    }
+
+    fn on_host(&mut self, due: bool) {
+        self.host_due += usize::from(due);
+        self.inbound_while_waiting = 0;
+    }
+
+    fn on_tick(&mut self) {
+        self.incoming_due = 0;
+        self.host_due = 0;
+    }
+}
+
+fn sync_timer(
+    sleep: std::pin::Pin<&mut tokio::time::Sleep>,
+    armed: &mut Option<Instant>,
+    target: Option<Instant>,
+) {
+    if *armed != target {
+        *armed = target;
+        if let Some(at) = target {
+            sleep.reset(at);
+        }
+    }
+}
+
+fn sync_lazy_timer(
+    sleep: std::pin::Pin<&mut tokio::time::Sleep>,
+    armed: &mut Option<Instant>,
+    target: Option<Instant>,
+) {
+    match (*armed, target) {
+        (None, Some(at)) => {
+            *armed = Some(at);
+            sleep.reset(at);
+        }
+        (Some(cur), Some(at)) if at < cur => {
+            *armed = Some(at);
+            sleep.reset(at);
+        }
+        (Some(_), None) => {
+            *armed = None;
+        }
+        _ => {}
+    }
+}
+
+async fn recv_host(
+    waiting: &mut Option<HostCommand>,
+    rx: &mut mpsc::Receiver<HostCommand>,
+) -> Option<HostCommand> {
+    match waiting.take() {
+        Some(command) => Some(command),
+        None => rx.recv().await,
     }
 }
 
@@ -673,17 +811,6 @@ async fn next_pair<A, B>(
     }
 }
 
-async fn recv_prompt(
-    feed: Option<&mut mpsc::Receiver<Navi>>,
-    idle: Option<Instant>,
-) -> Option<Navi> {
-    tokio::select! {
-        biased;
-        item = recv_feed(feed) => item,
-        _ = wait_until(idle) => Some(Navi::Ended),
-    }
-}
-
 async fn recv_video(video: Option<&Arc<Video>>) -> (usize, Frame) {
     match video {
         Some(video) => video.recv_tagged().await,
@@ -711,29 +838,6 @@ async fn recv_feed<T>(feed: Option<&mut mpsc::Receiver<T>>) -> Option<T> {
         Some(rx) => rx.recv().await,
         None => std::future::pending().await,
     }
-}
-
-/// An absent deadline leaves the select branch disabled.
-async fn wait_until(deadline: Option<Instant>) {
-    match deadline {
-        Some(at) => tokio::time::sleep_until(at).await,
-        None => std::future::pending().await,
-    }
-}
-
-/// Where in the song it is playing, and whether it is still moving through it.
-///
-/// The phone says a position when it says anything at all about playback, and
-/// nothing between those moments; the car's bar is drawn from a position at a
-/// moment of its own, so the two are kept together here.
-#[derive(Clone, Copy)]
-struct Playhead {
-    /// Milliseconds into the song when the phone said so.
-    elapsed: Duration,
-    /// The moment that reading belongs to.
-    at: Instant,
-    /// Whether the song was playing then.
-    moving: bool,
 }
 
 // While a behavior defers INIT, keep just the first PCM frame here and
@@ -812,6 +916,7 @@ struct Session<'a, W: Sender> {
     /// apart from the track because it arrives as a file of its own, after the
     /// update that named the song and names none itself.
     art: Option<Vec<u8>>,
+    art_dirty: bool,
     /// Where in the song it is playing, as of the moment the phone said so.
     playhead: Option<Playhead>,
     /// The position the car was last given, so a bar that has stopped moving is
@@ -1609,586 +1714,6 @@ impl<W: Sender> Session<'_, W> {
             })
     }
 
-    async fn start_video(&mut self) -> Result<()> {
-        let now = Instant::now();
-        // Pictures produced during PAUSE never reached the decoder.
-        if matches!(self.encoder, Encoder::Paused(_)) && self.behavior.recover_video_on_foreground()
-        {
-            self.awaiting_idr = true;
-        }
-        self.reset_video_timeline();
-        self.encoder = Encoder::Playing(now);
-        self.status.with(|s| s.carlife.encoding = true);
-        self.ports.outlet.encoding(true);
-        self.notify_state_changed();
-        self.dispatch(SessionEvent::VideoEncoder(VideoEncoderState::Started))
-            .await?;
-        self.channel_touched = Some(now);
-        self.next_tick = now;
-        self.request_keyframe(KeyframeReason::EncoderStart).await
-    }
-
-    fn video_deadline(&self) -> Option<Instant> {
-        match self.encoder {
-            Encoder::Playing(_) => Some(self.next_tick),
-            Encoder::Paused(last) if self.car_version.is_some_and(|(major, _)| major >= 2) => self
-                .behavior
-                .video_pause_keepalive()
-                .map(|interval| last + interval),
-            _ => None,
-        }
-    }
-
-    async fn tick(&mut self) -> Result<()> {
-        if let Encoder::Paused(last) = &mut self.encoder {
-            *last = Instant::now();
-            let timestamp = self.session_start.elapsed().as_millis() as u32;
-            return self.send_frame(VIDEO_DATA, timestamp, &[]).await;
-        }
-        let idle = self
-            .channel_touched
-            .is_none_or(|touched| touched.elapsed() >= HEARTBEAT);
-        if idle {
-            self.channel_touched = Some(Instant::now());
-            self.send(VIDEO_HEARTBEAT, &[]).await
-        } else {
-            Ok(())
-        }
-    }
-
-    /// Writes one frame into a pipe the car has not used, and says what became
-    /// of it.
-    ///
-    /// What a write costs is the only thing this side can learn about the other:
-    /// it completes once the host has read the endpoint, and it does not while
-    /// nobody is reading. So a car that configured the device and then went
-    /// quiet is told apart by one frame — a host that takes it is a host that is
-    /// listening and waiting to be spoken to, and one that leaves it queued
-    /// never opened the pipe at all. The frame is a video heartbeat: the
-    /// emptiest message the protocol has, and one a head unit that has not
-    /// started the encoder drops.
-    ///
-    /// A timeout can leave a partial outer frame on the wire. Retire the
-    /// connection instead of appending a new header to that partial body.
-    async fn probe(&mut self) -> Result<()> {
-        tokio::time::timeout(PROBE_WAIT, self.send(VIDEO_HEARTBEAT, &[]))
-            .await
-            .context("CarLife idle probe timed out")??;
-        tracing::info!("carlife.probe result=sent");
-        Ok(())
-    }
-
-    fn video_frame_limit(&self) -> usize {
-        let protocol_limit = frame::max_body(frame::VIDEO) as usize;
-        self.behavior
-            .max_video_frame_bytes()
-            .map_or(protocol_limit, |limit| limit.min(protocol_limit))
-    }
-
-    fn configure_video_queue(&self) {
-        if let Some(video) = &self.feeds.as_ref().expect("live session").video {
-            video.set_limits(self.behavior.video_queue_limits(), self.video_frame_limit());
-        }
-    }
-
-    fn reset_video_timeline(&mut self) {
-        // Advancing the queue generation also retires unconfirmed writes.
-        if let Some(video) = &self.feeds.as_ref().expect("live session").video {
-            video.discard_pending();
-        }
-    }
-
-    /// One picture from the CarPlay side, on the video channel.
-    ///
-    /// A frame that arrives before the car has started the encoder, or while it
-    /// has it paused, is dropped rather than queued: the car is not expecting
-    /// pictures then, and one held back would arrive attached to a timestamp
-    /// measured from a start that has since been reset.
-    async fn send_video(&mut self, frame: Frame) -> Result<Option<WriteCompletion>> {
-        let Encoder::Playing(started_at) = self.encoder else {
-            return Ok(None);
-        };
-        // Includes pictures queued before the head unit identified itself.
-        let cap = self.video_frame_limit();
-        if frame.data.len() > cap {
-            tracing::warn!(
-                bytes = frame.data.len(),
-                cap,
-                "carlife.video.frame_too_large"
-            );
-            self.awaiting_idr = true;
-            self.request_keyframe(KeyframeReason::FrameTooLarge).await?;
-            return Ok(None);
-        }
-        if self.awaiting_idr && !frame.keyframe && !frame.data.is_empty() {
-            return Ok(None);
-        }
-        let timestamp_ms = started_at.elapsed().as_millis() as u32;
-        let chunk = frame::Chunk {
-            channel: frame::VIDEO,
-            body: frame::encode(frame::VIDEO, VIDEO_DATA, timestamp_ms, &frame.data),
-        };
-        let write = if frame.keyframe && !frame.data.is_empty() {
-            self.writer.start_confirmed(chunk).await.map(Some)
-        } else {
-            self.writer.send(chunk).await.map(|()| None)
-        };
-        match write {
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                tracing::warn!(%error, "carlife.video.queue_full");
-                if self.behavior.video_queue_limits().is_some() && !frame.data.is_empty() {
-                    self.awaiting_idr = true;
-                }
-                self.request_keyframe(KeyframeReason::TransportBackpressure)
-                    .await?;
-                Ok(None)
-            }
-            result => {
-                let completion = result.context("send video frame")?;
-                self.channel_touched = Some(Instant::now());
-                Ok(completion)
-            }
-        }
-    }
-
-    async fn observe_stream(&mut self) -> Result<()> {
-        let open = *self.streaming.borrow_and_update();
-        self.dispatch(SessionEvent::VideoStream(open)).await
-    }
-
-    async fn request_keyframe(&mut self, reason: KeyframeReason) -> Result<()> {
-        if !matches!(self.encoder, Encoder::Playing(_))
-            || self.feeds.as_ref().expect("live session").video.is_none()
-        {
-            return Ok(());
-        }
-        // START and a stream change can be ready in the same select round.
-        if self.streaming.has_changed()? {
-            self.observe_stream().await?;
-        }
-        self.dispatch(SessionEvent::VideoKeyframeDemand(reason))
-            .await
-    }
-
-    /// What a phone sends as a song starts, in the order it reaches the car.
-    ///
-    /// The player first — the format, a stop, and the same format again, the
-    /// stop being what puts down a player the car may still be holding from the
-    /// song before — and then the module that plays it, idle and then running.
-    /// The module statuses come last because that is where they land when a
-    /// phone sends them: they go through the command channel's queue while the
-    /// media messages are written to their socket directly, so a start that
-    /// names the module first arrives with it last.
-    async fn start_song(&mut self, (rate, channels): (u32, u16)) -> Result<()> {
-        let body = proto::media_init(rate, channels);
-        self.send(MEDIA_INIT, &body).await?;
-        self.send(MEDIA_STOP, &[]).await?;
-        self.send(MEDIA_INIT, &body).await?;
-        self.report_music(proto::MUSIC_IDLE).await?;
-        self.report_music(proto::MUSIC_RUNNING).await
-    }
-
-    /// One thing the phone's audio produced, on the media channel.
-    ///
-    /// A stream that opens is a song starting, and gets what a start gets. The
-    /// second message for a stream already open in the format it names is the
-    /// same player announced twice, and says nothing: a stream that opens after
-    /// a silence — which is every start, since the silence put the format down —
-    /// is the case this is here for.
-    async fn send_media(&mut self, item: Media, confirm_pcm: bool) -> Result<()> {
-        if !self.behavior.carlife_music() {
-            self.media_format = None;
-            self.media_streaming = false;
-            return Ok(());
-        }
-        match item {
-            Media::Format { rate, channels } => {
-                if self.media_format == Some((rate, channels)) {
-                    return Ok(());
-                }
-                tracing::info!(
-                    "carlife.msg.send service_type={} sampleRate={rate} channelConfig={channels} \
-                     sampleFormat=16",
-                    names::ServiceType(MEDIA_INIT)
-                );
-                self.media_format = Some((rate, channels));
-                self.status
-                    .with(|s| s.carlife.media = Some((rate, channels)));
-                self.start_song((rate, channels)).await
-            }
-            Media::Pcm { timestamp_ms, data } => {
-                // The media channel takes no reply, so this is the one place
-                // this side can say the phone's sound reached the wire — with
-                // the timestamp it went out on, which is the field a car that
-                // plays none of it may be reading as something else.
-                if !self.media_streaming {
-                    self.media_streaming = true;
-                    tracing::info!(
-                        "carlife.media_streaming timeStamp={timestamp_ms} bytes={}",
-                        data.len()
-                    );
-                }
-                // Keep waiting PCM in the timed queue, not behind a stalled
-                // TCP write. USB already completes a whole packet inline.
-                if !confirm_pcm {
-                    return self.send_frame(MEDIA_DATA, timestamp_ms, &data).await;
-                }
-                if let Some(chunk) = outgoing(MEDIA_DATA, timestamp_ms, &data) {
-                    let write = self
-                        .writer
-                        .start_confirmed(chunk)
-                        .await
-                        .context("send music PCM")?;
-                    self.writes.media = Some(Pending::media(write));
-                }
-                Ok(())
-            }
-            // The phone stopped playing. Saying so is what lets the car put down
-            // what it took up for the stream rather than hold it over silence.
-            Media::Ended => {
-                self.media_format = None;
-                self.media_streaming = false;
-                self.send(MEDIA_STOP, &[]).await
-            }
-        }
-    }
-
-    async fn send_navi(&mut self, item: Navi) -> Result<()> {
-        match item {
-            Navi::Format { rate, channels } => {
-                if self.navi_format != Some((rate, channels)) {
-                    self.close_navi().await?;
-                    self.navi_format = Some((rate, channels));
-                }
-                Ok(())
-            }
-            Navi::Pcm { timestamp_ms, data } if matches!(self.prompt, Prompt::Closed) => {
-                self.prompt = Prompt::Buffered { timestamp_ms, data };
-                self.notify_state_changed();
-                self.dispatch(SessionEvent::TtsStarting).await
-            }
-            Navi::Pcm { timestamp_ms, data } => self.prompt_pcm(timestamp_ms, &data).await,
-            Navi::Ended => self.close_navi().await,
-        }
-    }
-
-    async fn emit_tts_init(&mut self) -> Result<()> {
-        let Prompt::Buffered { timestamp_ms, data } = &mut self.prompt else {
-            tracing::warn!("EmitTtsInit without a buffered prompt");
-            return Ok(());
-        };
-        let (timestamp_ms, data) = (*timestamp_ms, std::mem::take(data));
-        let (rate, channels) = self.navi_format.unwrap_or((16_000, 1));
-        self.send(NAVI_TTS_INIT, &proto::media_init(rate, channels))
-            .await?;
-        self.prompt_pcm(timestamp_ms, &data).await
-    }
-
-    async fn prompt_pcm(&mut self, timestamp_ms: u32, data: &[u8]) -> Result<()> {
-        self.send_frame(NAVI_TTS_DATA, timestamp_ms, data).await?;
-        self.prompt = Prompt::Playing {
-            deadline: Instant::now() + TTS_IDLE,
-        };
-        Ok(())
-    }
-
-    async fn close_navi(&mut self) -> Result<()> {
-        if matches!(self.prompt, Prompt::Playing { .. }) {
-            self.writes.tts_end = Some(self.start_write(NAVI_TTS_END, 0, &[], ()).await?);
-            self.prompt = Prompt::Closed;
-        }
-        Ok(())
-    }
-
-    // A call and an assistant share the same confirmed microphone and VR writes.
-    async fn start_audio(&mut self, mut writes: Vec<audio::AudioCommand>) -> Result<()> {
-        use audio::{AudioCommand::*, VrStatus};
-        if self.voice_open {
-            self.voice_open = false;
-            writes.splice(..0, [VrStop, MicEnd, SetVrModule(VrStatus::Idle)]);
-        }
-        let mut commands = writes.into_iter();
-        let Some(first) = commands.next() else {
-            return Ok(());
-        };
-        self.writes.audio_tail = commands;
-        self.audio_command(first).await
-    }
-
-    async fn send_voice(&mut self, item: Voice) -> Result<()> {
-        use audio::{AudioCommand::*, VrStatus};
-        match item {
-            Voice::Format { rate, channels } => {
-                if self.voice_open && self.voice_format == Some((rate, channels)) {
-                    return Ok(());
-                }
-                self.voice_format = Some((rate, channels));
-            }
-            Voice::Pcm { timestamp_ms, data } if self.voice_open => {
-                return self.send_frame(VR_DATA, timestamp_ms, &data).await;
-            }
-            Voice::Ended => return self.start_audio(Vec::new()).await,
-            Voice::Pcm { .. } => {}
-        }
-        let (rate, channels) = self.voice_format.unwrap_or((16_000, 1));
-        let mut writes = vec![
-            MicStart,
-            SetVrModule(VrStatus::Running),
-            VrInit { rate, channels },
-        ];
-        if let Voice::Pcm { timestamp_ms, data } = item {
-            let pcm = VrData { timestamp_ms, data };
-            if pcm.validate() {
-                writes.push(pcm);
-            }
-        }
-        self.start_audio(writes).await?;
-        self.voice_open = true;
-        Ok(())
-    }
-
-    /// One thing the phone said it is playing, folded into what is known and
-    /// then written out.
-    ///
-    /// The phone describes one attribute at a time and the car's message is the
-    /// whole song, so every update sends the song as it now stands: the panel
-    /// redraws once per attribute, which is what the phone's own panel does
-    /// with the same messages. An update that says nothing new is not worth a
-    /// message.
-    ///
-    /// The cover art is the one thing that is not a field of that message's
-    /// subject: it is a file, it arrives after the song it belongs to, and a
-    /// song the panel has not been told about is not one to attach it to yet.
-    ///
-    /// It is held until the phone sends another, or until a song that carries a
-    /// length says a new one has started — see the arm below for why that is
-    /// the only moment at which a stale cover can be told from an early one.
-    async fn send_playing(&mut self, item: NowPlaying) -> Result<()> {
-        match item {
-            NowPlaying::Track(update) => {
-                // A length is sent for a song and never for a change of play
-                // state, and it arrives with the rest of the new song rather
-                // than after it — so it is what says here that a song has
-                // started. The cover that is held belongs to the one before
-                // it: a file transfer names no song, so there is no later
-                // moment at which the two could be told apart, and a new song
-                // that arrives without a picture would otherwise wear the last
-                // one's. It goes down here, and the song goes out without a
-                // cover until its own arrives.
-                let started = update.duration_s.is_some();
-                let before = self.track.clone();
-                self.track.merge(update);
-                if self.track == before && !started {
-                    return Ok(());
-                }
-                if started {
-                    self.art = None;
-                }
-            }
-            // Where the song is, which is a message of its own rather than part
-            // of the song's. It is kept rather than sent: the phone reports it
-            // when it changes and not on a clock, and `send_progress` is what
-            // turns a reading into the position the car draws right now.
-            NowPlaying::Position(position) => {
-                let had_reading = self.playhead.is_some();
-                let was_moving = self.playhead.is_some_and(|playhead| playhead.moving);
-                // A reading with no play state is about the position alone:
-                // the song is doing what the last message said it was, and
-                // taking it for paused here would stop the bar until the phone
-                // said otherwise.
-                let moving = position.playing.unwrap_or(was_moving);
-                self.playhead = Some(Playhead {
-                    elapsed: Duration::from_millis(u64::from(position.elapsed_ms)),
-                    at: Instant::now(),
-                    moving,
-                });
-                // The phone decides when to send these, so how often it does —
-                // and what one costs across a pause or a drag — is not
-                // something this side can know any other way. Off for now: it
-                // arrives once a second for the length of a song.
-                // tracing::debug!(
-                //     "carlife.media_position elapsed={} playing={moving} stated={}",
-                //     position.elapsed_ms,
-                //     position.playing.is_some()
-                // );
-                // A change of play state is the media channel's news: the car's
-                // own pause, and a resume only after a pause — a song that
-                // started with the channel is not one being resumed, and was
-                // told as the stream opened. The phone repeats the state with
-                // every reading, so only a change of it is worth a message.
-                if let Some(playing) = position.playing {
-                    if playing == was_moving {
-                        return Ok(());
-                    }
-                    let music = self.behavior.carlife_music();
-                    if music && playing && had_reading {
-                        self.send(MEDIA_RESUME_PLAY, &[]).await?;
-                        // And then a start again, everything a start gets: a
-                        // player the car put down for the pause is one it is
-                        // given back the way it was given it. A resume with no
-                        // stream open has no format to announce, and is the
-                        // message on its own.
-                        if let Some(format) = self.media_format {
-                            self.start_song(format).await?;
-                        }
-                    } else if music && !playing {
-                        self.send(MEDIA_PAUSE, &[]).await?;
-                    }
-                    self.status.with(|s| s.now_playing.playing = Some(playing));
-                }
-                return Ok(());
-            }
-            NowPlaying::Artwork(image) => {
-                // The car reads the song and its cover from one command-channel
-                // message, and the reference keeps a cover under 30 KB for it.
-                // A cover too large for that has already been re-encoded by the
-                // program, so what arrives here is either small enough or not
-                // going to be. This is the backstop: the song still goes, the
-                // cover does not, and the message stays one the car can take.
-                if image.len() > proto::MAX_ARTWORK {
-                    tracing::warn!(
-                        "carlife.media_cover_dropped bytes={} cap_bytes={}",
-                        image.len(),
-                        proto::MAX_ARTWORK
-                    );
-                    return Ok(());
-                }
-                // A file transfer that carried nothing is the phone saying this
-                // song has no picture. It is not ignored: it takes the place of
-                // the cover that is held — which is what puts the last song's
-                // down — and the message that follows carries the field empty,
-                // which is what the phone sends for a song it has no picture
-                // for.
-                if self.art.as_deref() == Some(image.as_slice()) {
-                    return Ok(());
-                }
-                if image.is_empty() {
-                    tracing::debug!("carlife.media_cover_empty action=send_empty");
-                }
-                self.art = Some(image);
-            }
-        }
-
-        // An app name on its own is not a song, and the panel is better left
-        // with the last song it was told than emptied by the play state.
-        if !self.track.is_silent() {
-            self.publish_song();
-        }
-        self.write_media().await
-    }
-
-    /// Tells the car what the module playing the song is doing.
-    ///
-    /// One message per state, on the command channel, and the line the log
-    /// carries for it — in the car's own field names, so the two can be read
-    /// side by side. Both states of a start go out this way, one after the
-    /// other, before the media channel is told anything.
-    async fn report_music(&mut self, state: i32) -> Result<()> {
-        tracing::info!(
-            "carlife.msg.send service_type={} cnt=1 moduleID_0={}({}) statusID_0={state}({})",
-            names::ServiceType(MODULE_STATUS),
-            proto::MUSIC_MODULE,
-            names::module(proto::MUSIC_MODULE),
-            names::module_state(proto::MUSIC_MODULE, state)
-        );
-        let body = proto::module_status(proto::MUSIC_MODULE, state);
-        self.send(MODULE_STATUS, &body).await
-    }
-
-    /// Puts the song on the status page, which is the one place anyone but the
-    /// car can see it.
-    ///
-    /// Reported before the message is written rather than after: the page is a
-    /// report of what is playing, not of what has been written to the socket.
-    fn publish_song(&self) {
-        let track = &self.track;
-        self.status.with(|s| {
-            s.now_playing.source = track.source.clone();
-            s.now_playing.song = track.song.clone();
-            s.now_playing.artist = track.artist.clone();
-            s.now_playing.album = track.album.clone();
-            s.now_playing.duration_s = track.duration_s;
-        });
-    }
-
-    /// Filter a fresh copy on every send, including explicit replays.
-    async fn write_media(&mut self) -> Result<()> {
-        let mut track = self.track.clone();
-        let mut art = self.art.clone();
-        self.behavior.filter_media(&mut track, &mut art);
-        let cover = art
-            .as_deref()
-            .filter(|v| v.len() <= proto::MAX_ARTWORK)
-            .unwrap_or_default();
-        self.status.artwork_changed(cover.to_vec());
-        if !self.subscriptions.media_enabled() || self.track.is_silent() {
-            return Ok(());
-        }
-        let song = track.song.as_deref().unwrap_or_default();
-        let artist = track.artist.as_deref().unwrap_or_default();
-        let album = track.album.as_deref().unwrap_or_default();
-        // The source the car is given is a stamp, not the app: see
-        // `proto::media_info`. The size rather than a flag, so this line and the
-        // car's own can be put side by side: the panel takes the picture from
-        // this message and nothing else, so a size that does not match is the
-        // whole difference.
-        //
-        // `debug` rather than `info`: an app that puts its lyrics in the title
-        // has the phone sending a new one per line, so this is per-event detail
-        // however much it looks like one line per song.
-        let source = proto::source_stamp();
-        tracing::debug!(
-            "carlife.msg.send service_type={} source={source} song={song:?} artist={artist:?} \
-             album={album:?} albumArt_kb={:.1} duration={}",
-            names::ServiceType(MEDIA_INFO),
-            cover.len() as f64 / 1024.0,
-            track.duration_s.unwrap_or(0)
-        );
-        let body = proto::media_info(&track, cover, &source);
-        self.send(MEDIA_INFO, &body).await
-    }
-
-    /// Tells the car where the song is.
-    ///
-    /// What the car draws its bar from is a position, so what it is given is the
-    /// one the phone reported plus the time since: between two reports the song
-    /// keeps playing, and a bar redrawn from the last reading alone would stand
-    /// still until the next. A paused song is told where it stopped, which is
-    /// the reading alone, and told it once — the number does not move, and the
-    /// car is not given the same position twice.
-    async fn send_progress(&mut self) -> Result<()> {
-        if !self.subscriptions.media_enabled() {
-            return Ok(());
-        }
-        let Some(playhead) = self.playhead else {
-            return Ok(());
-        };
-        if self.track.is_silent() {
-            return Ok(());
-        }
-        let ms = position_at(playhead, Instant::now(), self.track.duration_s);
-        if self.progress_sent == Some(ms) {
-            return Ok(());
-        }
-        // The first one is a line: the media channel takes no reply, so a
-        // position written is the only evidence this side has that the song
-        // reached the panel's bar at all.
-        if self.progress_sent.is_none() {
-            tracing::info!(
-                "carlife.msg.send service_type={} progressBar={ms} duration={}",
-                names::ServiceType(MEDIA_PROGRESS_BAR),
-                self.track.duration_s.unwrap_or(0)
-            );
-        }
-        self.progress_sent = Some(ms);
-        let body = proto::media_progress_bar(ms as i32);
-        self.send(MEDIA_PROGRESS_BAR, &body).await?;
-        // The page draws the bar the car was given, so what it is handed is the
-        // number that went out rather than one computed again for it.
-        self.status.with(|s| s.now_playing.progress_ms = Some(ms));
-        Ok(())
-    }
-
     /// One message out on the channel encoded in its service ID.
     async fn send(&mut self, service_type: u32, body: &[u8]) -> Result<()> {
         self.send_frame(service_type, 0, body).await
@@ -2224,26 +1749,6 @@ fn outgoing(service: u32, timestamp: u32, body: &[u8]) -> Option<frame::Chunk> {
         channel,
         body: frame::encode(channel, service, timestamp, body),
     })
-}
-
-/// Where the panel's bar belongs at `now`, from what the phone last said.
-///
-/// The phone's reading is where the song was when it said so, so what is told is
-/// that reading plus the time since while the song is moving, and the reading
-/// alone while it is not: a paused bar stays where it was put. A position past
-/// the length is a song that has finished rather than one gone on, so it is held
-/// there — the length being known only when the phone has said it.
-fn position_at(playhead: Playhead, now: Instant, length_s: Option<i32>) -> u32 {
-    let elapsed = if playhead.moving {
-        playhead.elapsed + now.saturating_duration_since(playhead.at)
-    } else {
-        playhead.elapsed
-    };
-    let ms = elapsed.as_millis().min(u128::from(u32::MAX)) as u32;
-    match length_s.filter(|seconds| *seconds > 0) {
-        Some(seconds) => ms.min((seconds as u32).saturating_mul(1_000)),
-        None => ms,
-    }
 }
 
 /// The fix as it is compared between reports: the clock fields cleared, because

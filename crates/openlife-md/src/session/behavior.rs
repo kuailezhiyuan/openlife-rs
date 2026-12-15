@@ -163,6 +163,11 @@ pub trait SessionBehavior: Send {
         None
     }
 
+    /// Whether `filter_media` inspects or modifies outgoing track/artwork.
+    fn filters_media(&self) -> bool {
+        false
+    }
+
     /// Only the outgoing copy is mutable. The original is retained for replay.
     fn filter_media(&mut self, _track: &mut Track, _art: &mut Option<Vec<u8>>) {}
 
