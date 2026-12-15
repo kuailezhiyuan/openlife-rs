@@ -1,6 +1,12 @@
 //! A single request budget for explicit demands, retries and idle refreshes.
 use super::behavior::{KeyframeReason, SessionAction, SessionEvent, VideoEncoderState};
+use super::{Encoder, Result, Sender, Session, HEARTBEAT, PROBE_WAIT};
+use crate::outlet::Frame;
+use crate::{frame, service::*};
+use anyhow::Context;
+use openlife_proto::transport::WriteCompletion;
 use std::time::{Duration, Instant};
+use tokio::time::Instant as TokioInstant;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VideoRecovery {
@@ -96,5 +102,168 @@ impl Keyframes {
             return vec![SessionAction::RequestKeyframe];
         }
         Vec::new()
+    }
+}
+
+impl<W: Sender> Session<'_, W> {
+    pub(super) async fn start_video(&mut self) -> Result<()> {
+        let now = TokioInstant::now();
+        // Pictures produced during PAUSE never reached the decoder.
+        if matches!(self.encoder, Encoder::Paused(_)) && self.behavior.recover_video_on_foreground()
+        {
+            self.awaiting_idr = true;
+        }
+        self.reset_video_timeline();
+        self.encoder = Encoder::Playing(now);
+        self.status.with(|s| s.carlife.encoding = true);
+        self.ports.outlet.encoding(true);
+        self.notify_state_changed();
+        self.dispatch(SessionEvent::VideoEncoder(VideoEncoderState::Started))
+            .await?;
+        self.channel_touched = Some(now);
+        self.next_tick = now;
+        self.request_keyframe(KeyframeReason::EncoderStart).await
+    }
+
+    pub(super) fn video_deadline(&self) -> Option<TokioInstant> {
+        match self.encoder {
+            Encoder::Playing(_) => Some(self.next_tick),
+            Encoder::Paused(last) if self.car_version.is_some_and(|(major, _)| major >= 2) => self
+                .behavior
+                .video_pause_keepalive()
+                .map(|interval| last + interval),
+            _ => None,
+        }
+    }
+
+    pub(super) async fn tick(&mut self) -> Result<()> {
+        if let Encoder::Paused(last) = &mut self.encoder {
+            *last = TokioInstant::now();
+            let timestamp = self.session_start.elapsed().as_millis() as u32;
+            return self.send_frame(VIDEO_DATA, timestamp, &[]).await;
+        }
+        let idle = self
+            .channel_touched
+            .is_none_or(|touched| touched.elapsed() >= HEARTBEAT);
+        if idle {
+            self.channel_touched = Some(TokioInstant::now());
+            self.send(VIDEO_HEARTBEAT, &[]).await
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Writes one frame into a pipe the car has not used, and says what became
+    /// of it.
+    ///
+    /// What a write costs is the only thing this side can learn about the other:
+    /// it completes once the host has read the endpoint, and it does not while
+    /// nobody is reading. So a car that configured the device and then went
+    /// quiet is told apart by one frame — a host that takes it is a host that is
+    /// listening and waiting to be spoken to, and one that leaves it queued
+    /// never opened the pipe at all. The frame is a video heartbeat: the
+    /// emptiest message the protocol has, and one a head unit that has not
+    /// started the encoder drops.
+    ///
+    /// A timeout can leave a partial outer frame on the wire. Retire the
+    /// connection instead of appending a new header to that partial body.
+    pub(super) async fn probe(&mut self) -> Result<()> {
+        tokio::time::timeout(PROBE_WAIT, self.send(VIDEO_HEARTBEAT, &[]))
+            .await
+            .context("CarLife idle probe timed out")??;
+        tracing::info!("carlife.probe result=sent");
+        Ok(())
+    }
+
+    pub(super) fn video_frame_limit(&self) -> usize {
+        let protocol_limit = frame::max_body(frame::VIDEO) as usize;
+        self.behavior
+            .max_video_frame_bytes()
+            .map_or(protocol_limit, |limit| limit.min(protocol_limit))
+    }
+
+    pub(super) fn configure_video_queue(&self) {
+        if let Some(video) = &self.feeds.as_ref().expect("live session").video {
+            video.set_limits(self.behavior.video_queue_limits(), self.video_frame_limit());
+        }
+    }
+
+    pub(super) fn reset_video_timeline(&mut self) {
+        // Advancing the queue generation also retires unconfirmed writes.
+        if let Some(video) = &self.feeds.as_ref().expect("live session").video {
+            video.discard_pending();
+        }
+    }
+
+    /// One picture from the CarPlay side, on the video channel.
+    ///
+    /// A frame that arrives before the car has started the encoder, or while it
+    /// has it paused, is dropped rather than queued: the car is not expecting
+    /// pictures then, and one held back would arrive attached to a timestamp
+    /// measured from a start that has since been reset.
+    pub(super) async fn send_video(&mut self, frame: Frame) -> Result<Option<WriteCompletion>> {
+        let Encoder::Playing(started_at) = self.encoder else {
+            return Ok(None);
+        };
+        // Includes pictures queued before the head unit identified itself.
+        let cap = self.video_frame_limit();
+        if frame.data.len() > cap {
+            tracing::warn!(
+                bytes = frame.data.len(),
+                cap,
+                "carlife.video.frame_too_large"
+            );
+            self.awaiting_idr = true;
+            self.request_keyframe(KeyframeReason::FrameTooLarge).await?;
+            return Ok(None);
+        }
+        if self.awaiting_idr && !frame.keyframe && !frame.data.is_empty() {
+            return Ok(None);
+        }
+        let timestamp_ms = started_at.elapsed().as_millis() as u32;
+        let chunk = frame::Chunk {
+            channel: frame::VIDEO,
+            body: frame::encode(frame::VIDEO, VIDEO_DATA, timestamp_ms, &frame.data),
+        };
+        let write = if frame.keyframe && !frame.data.is_empty() {
+            self.writer.start_confirmed(chunk).await.map(Some)
+        } else {
+            self.writer.send(chunk).await.map(|()| None)
+        };
+        match write {
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                tracing::warn!(%error, "carlife.video.queue_full");
+                if self.behavior.video_queue_limits().is_some() && !frame.data.is_empty() {
+                    self.awaiting_idr = true;
+                }
+                self.request_keyframe(KeyframeReason::TransportBackpressure)
+                    .await?;
+                Ok(None)
+            }
+            result => {
+                let completion = result.context("send video frame")?;
+                self.channel_touched = Some(TokioInstant::now());
+                Ok(completion)
+            }
+        }
+    }
+
+    pub(super) async fn observe_stream(&mut self) -> Result<()> {
+        let open = *self.streaming.borrow_and_update();
+        self.dispatch(SessionEvent::VideoStream(open)).await
+    }
+
+    pub(super) async fn request_keyframe(&mut self, reason: KeyframeReason) -> Result<()> {
+        if !matches!(self.encoder, Encoder::Playing(_))
+            || self.feeds.as_ref().expect("live session").video.is_none()
+        {
+            return Ok(());
+        }
+        // START and a stream change can be ready in the same select round.
+        if self.streaming.has_changed()? {
+            self.observe_stream().await?;
+        }
+        self.dispatch(SessionEvent::VideoKeyframeDemand(reason))
+            .await
     }
 }

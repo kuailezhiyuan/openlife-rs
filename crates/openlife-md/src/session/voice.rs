@@ -1,6 +1,9 @@
 //! Independent microphone, VR module and playback writes on the session FIFO.
-use super::{Result, Sender, Session};
+use super::Session;
 use crate::{frame, proto, service::*};
+use anyhow::Result;
+use openlife_proto::media::Voice;
+use openlife_proto::transport::Sender;
 
 /// Explicit assistant intent from the host. A wake key alone never selects a direction.
 /// The standard assistant alternates capture and playback. For phone calls
@@ -166,6 +169,54 @@ impl<W: Sender> Session<'_, W> {
         if let Some(next) = self.writes.audio_tail.next() {
             self.audio_command(next).await?;
         }
+        Ok(())
+    }
+}
+
+impl<W: Sender> Session<'_, W> {
+    pub(super) async fn start_audio(&mut self, mut writes: Vec<AudioCommand>) -> Result<()> {
+        use AudioCommand::*;
+        if self.voice_open {
+            self.voice_open = false;
+            writes.splice(..0, [VrStop, MicEnd, SetVrModule(VrStatus::Idle)]);
+        }
+        let mut commands = writes.into_iter();
+        let Some(first) = commands.next() else {
+            return Ok(());
+        };
+        self.writes.audio_tail = commands;
+        self.audio_command(first).await
+    }
+
+    pub(super) async fn send_voice(&mut self, item: Voice) -> Result<()> {
+        use AudioCommand::*;
+        match item {
+            Voice::Format { rate, channels } => {
+                if self.voice_open && self.voice_format == Some((rate, channels)) {
+                    return Ok(());
+                }
+                self.voice_format = Some((rate, channels));
+            }
+            Voice::Pcm { timestamp_ms, data } if self.voice_open => {
+                return self.send_frame(VR_DATA, timestamp_ms, &data).await;
+            }
+            Voice::Ended => return self.start_audio(Vec::new()).await,
+            Voice::Pcm { .. } => {}
+        }
+        let (rate, channels) = self.voice_format.unwrap_or((16_000, 1));
+        let mut writes = vec![
+            MicStart,
+            SetVrModule(VrStatus::Running),
+            VrInit { rate, channels },
+        ];
+        if let Voice::Pcm { timestamp_ms, data } = item {
+            let pcm = VrData { timestamp_ms, data };
+            if pcm.validate() {
+                writes.push(pcm);
+            }
+        }
+        self.start_audio(writes).await?;
+        self.voice_open = true;
         Ok(())
     }
 }

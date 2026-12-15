@@ -1,21 +1,18 @@
-//! Media, navigation prompt, voice, and video stream delivery for a session.
+//! Ch3 MEDIA music streaming, playback state and now-playing metadata.
 
-use super::{
-    audio, outgoing, Context, Encoder, Frame, KeyframeReason, Media, Navi, NowPlaying, Pending,
-    Prompt, Result, Sender, Session, SessionEvent, Track, VideoEncoderState, Voice,
-    WriteCompletion, HEARTBEAT, MEDIA_DATA, MEDIA_INFO, MEDIA_INIT, MEDIA_PAUSE,
-    MEDIA_PROGRESS_BAR, MEDIA_RESUME_PLAY, MEDIA_STOP, MODULE_STATUS, NAVI_TTS_DATA, NAVI_TTS_END,
-    NAVI_TTS_INIT, PROBE_WAIT, TTS_IDLE, VIDEO_DATA, VIDEO_HEARTBEAT, VR_DATA,
-};
-use openlife_proto::{frame, names, proto};
 use std::time::Duration;
+
+use anyhow::{Context, Result};
+use openlife_proto::media::Media;
+use openlife_proto::now_playing::{NowPlaying, Track};
+use openlife_proto::service::*;
+use openlife_proto::transport::Sender;
 use tokio::time::Instant;
 
-/// Where in the song it is playing, and whether it is still moving through it.
-///
-/// The phone says a position when it says anything at all about playback, and
-/// nothing between those moments; the car's bar is drawn from a position at a
-/// moment of its own, so the two are kept together here.
+use super::writes::Pending;
+use super::{outgoing, Session};
+use crate::{names, proto};
+
 #[derive(Clone, Copy)]
 pub(super) struct Playhead {
     /// Milliseconds into the song when the phone said so.
@@ -27,167 +24,6 @@ pub(super) struct Playhead {
 }
 
 impl<W: Sender> Session<'_, W> {
-    pub(super) async fn start_video(&mut self) -> Result<()> {
-        let now = Instant::now();
-        // Pictures produced during PAUSE never reached the decoder.
-        if matches!(self.encoder, Encoder::Paused(_)) && self.behavior.recover_video_on_foreground()
-        {
-            self.awaiting_idr = true;
-        }
-        self.reset_video_timeline();
-        self.encoder = Encoder::Playing(now);
-        self.status.with(|s| s.carlife.encoding = true);
-        self.ports.outlet.encoding(true);
-        self.notify_state_changed();
-        self.dispatch(SessionEvent::VideoEncoder(VideoEncoderState::Started))
-            .await?;
-        self.channel_touched = Some(now);
-        self.next_tick = now;
-        self.request_keyframe(KeyframeReason::EncoderStart).await
-    }
-
-    pub(super) fn video_deadline(&self) -> Option<Instant> {
-        match self.encoder {
-            Encoder::Playing(_) => Some(self.next_tick),
-            Encoder::Paused(last) if self.car_version.is_some_and(|(major, _)| major >= 2) => self
-                .behavior
-                .video_pause_keepalive()
-                .map(|interval| last + interval),
-            _ => None,
-        }
-    }
-
-    pub(super) async fn tick(&mut self) -> Result<()> {
-        if let Encoder::Paused(last) = &mut self.encoder {
-            *last = Instant::now();
-            let timestamp = self.session_start.elapsed().as_millis() as u32;
-            return self.send_frame(VIDEO_DATA, timestamp, &[]).await;
-        }
-        let idle = self
-            .channel_touched
-            .is_none_or(|touched| touched.elapsed() >= HEARTBEAT);
-        if idle {
-            self.channel_touched = Some(Instant::now());
-            self.send(VIDEO_HEARTBEAT, &[]).await
-        } else {
-            Ok(())
-        }
-    }
-
-    /// Writes one frame into a pipe the car has not used, and says what became
-    /// of it.
-    ///
-    /// What a write costs is the only thing this side can learn about the other:
-    /// it completes once the host has read the endpoint, and it does not while
-    /// nobody is reading. So a car that configured the device and then went
-    /// quiet is told apart by one frame — a host that takes it is a host that is
-    /// listening and waiting to be spoken to, and one that leaves it queued
-    /// never opened the pipe at all. The frame is a video heartbeat: the
-    /// emptiest message the protocol has, and one a head unit that has not
-    /// started the encoder drops.
-    ///
-    /// A timeout can leave a partial outer frame on the wire. Retire the
-    /// connection instead of appending a new header to that partial body.
-    pub(super) async fn probe(&mut self) -> Result<()> {
-        tokio::time::timeout(PROBE_WAIT, self.send(VIDEO_HEARTBEAT, &[]))
-            .await
-            .context("CarLife idle probe timed out")??;
-        tracing::info!("carlife.probe result=sent");
-        Ok(())
-    }
-
-    pub(super) fn video_frame_limit(&self) -> usize {
-        let protocol_limit = frame::max_body(frame::VIDEO) as usize;
-        self.behavior
-            .max_video_frame_bytes()
-            .map_or(protocol_limit, |limit| limit.min(protocol_limit))
-    }
-
-    pub(super) fn configure_video_queue(&self) {
-        if let Some(video) = &self.feeds.as_ref().expect("live session").video {
-            video.set_limits(self.behavior.video_queue_limits(), self.video_frame_limit());
-        }
-    }
-
-    pub(super) fn reset_video_timeline(&mut self) {
-        // Advancing the queue generation also retires unconfirmed writes.
-        if let Some(video) = &self.feeds.as_ref().expect("live session").video {
-            video.discard_pending();
-        }
-    }
-
-    /// One picture from the CarPlay side, on the video channel.
-    ///
-    /// A frame that arrives before the car has started the encoder, or while it
-    /// has it paused, is dropped rather than queued: the car is not expecting
-    /// pictures then, and one held back would arrive attached to a timestamp
-    /// measured from a start that has since been reset.
-    pub(super) async fn send_video(&mut self, frame: Frame) -> Result<Option<WriteCompletion>> {
-        let Encoder::Playing(started_at) = self.encoder else {
-            return Ok(None);
-        };
-        // Includes pictures queued before the head unit identified itself.
-        let cap = self.video_frame_limit();
-        if frame.data.len() > cap {
-            tracing::warn!(
-                bytes = frame.data.len(),
-                cap,
-                "carlife.video.frame_too_large"
-            );
-            self.awaiting_idr = true;
-            self.request_keyframe(KeyframeReason::FrameTooLarge).await?;
-            return Ok(None);
-        }
-        if self.awaiting_idr && !frame.keyframe && !frame.data.is_empty() {
-            return Ok(None);
-        }
-        let timestamp_ms = started_at.elapsed().as_millis() as u32;
-        let chunk = frame::Chunk {
-            channel: frame::VIDEO,
-            body: frame::encode(frame::VIDEO, VIDEO_DATA, timestamp_ms, &frame.data),
-        };
-        let write = if frame.keyframe && !frame.data.is_empty() {
-            self.writer.start_confirmed(chunk).await.map(Some)
-        } else {
-            self.writer.send(chunk).await.map(|()| None)
-        };
-        match write {
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                tracing::warn!(%error, "carlife.video.queue_full");
-                if self.behavior.video_queue_limits().is_some() && !frame.data.is_empty() {
-                    self.awaiting_idr = true;
-                }
-                self.request_keyframe(KeyframeReason::TransportBackpressure)
-                    .await?;
-                Ok(None)
-            }
-            result => {
-                let completion = result.context("send video frame")?;
-                self.channel_touched = Some(Instant::now());
-                Ok(completion)
-            }
-        }
-    }
-
-    pub(super) async fn observe_stream(&mut self) -> Result<()> {
-        let open = *self.streaming.borrow_and_update();
-        self.dispatch(SessionEvent::VideoStream(open)).await
-    }
-
-    pub(super) async fn request_keyframe(&mut self, reason: KeyframeReason) -> Result<()> {
-        if !matches!(self.encoder, Encoder::Playing(_))
-            || self.feeds.as_ref().expect("live session").video.is_none()
-        {
-            return Ok(());
-        }
-        // START and a stream change can be ready in the same select round.
-        if self.streaming.has_changed()? {
-            self.observe_stream().await?;
-        }
-        self.dispatch(SessionEvent::VideoKeyframeDemand(reason))
-            .await
-    }
-
     /// What a phone sends as a song starts, in the order it reaches the car.
     ///
     /// The player first — the format, a stop, and the same format again, the
@@ -276,106 +112,6 @@ impl<W: Sender> Session<'_, W> {
                 Ok(())
             }
         }
-    }
-
-    pub(super) async fn send_navi(&mut self, item: Navi) -> Result<()> {
-        match item {
-            Navi::Format { rate, channels } => {
-                if self.navi_format != Some((rate, channels)) {
-                    self.close_navi().await?;
-                    self.navi_format = Some((rate, channels));
-                }
-                Ok(())
-            }
-            Navi::Pcm { timestamp_ms, data } if matches!(self.prompt, Prompt::Closed) => {
-                self.prompt = Prompt::Buffered { timestamp_ms, data };
-                self.notify_state_changed();
-                self.dispatch(SessionEvent::TtsStarting).await
-            }
-            Navi::Pcm { timestamp_ms, data } => self.prompt_pcm(timestamp_ms, &data).await,
-            Navi::Ended => self.close_navi().await,
-        }
-    }
-
-    pub(super) async fn emit_tts_init(&mut self) -> Result<()> {
-        if matches!(self.prompt, Prompt::CallPending) {
-            self.prompt = Prompt::Call;
-            return self
-                .call_write(NAVI_TTS_INIT, 0, &proto::media_init(16_000, 1))
-                .await;
-        }
-        let Prompt::Buffered { timestamp_ms, data } = &mut self.prompt else {
-            tracing::warn!("EmitTtsInit without a buffered prompt");
-            return Ok(());
-        };
-        let (timestamp_ms, data) = (*timestamp_ms, std::mem::take(data));
-        let (rate, channels) = self.navi_format.unwrap_or((16_000, 1));
-        self.send(NAVI_TTS_INIT, &proto::media_init(rate, channels))
-            .await?;
-        self.prompt_pcm(timestamp_ms, &data).await
-    }
-
-    async fn prompt_pcm(&mut self, timestamp_ms: u32, data: &[u8]) -> Result<()> {
-        self.send_frame(NAVI_TTS_DATA, timestamp_ms, data).await?;
-        self.prompt = Prompt::Playing {
-            deadline: Instant::now() + TTS_IDLE,
-        };
-        Ok(())
-    }
-
-    pub(super) async fn close_navi(&mut self) -> Result<()> {
-        if matches!(self.prompt, Prompt::Playing { .. } | Prompt::Call) {
-            self.writes.tts_end = Some(self.start_write(NAVI_TTS_END, 0, &[], ()).await?);
-            self.prompt = Prompt::Closed;
-        }
-        Ok(())
-    }
-
-    // A call and an assistant share the same confirmed microphone and VR writes.
-    pub(super) async fn start_audio(&mut self, mut writes: Vec<audio::AudioCommand>) -> Result<()> {
-        use audio::{AudioCommand::*, VrStatus};
-        if self.voice_open {
-            self.voice_open = false;
-            writes.splice(..0, [VrStop, MicEnd, SetVrModule(VrStatus::Idle)]);
-        }
-        let mut commands = writes.into_iter();
-        let Some(first) = commands.next() else {
-            return Ok(());
-        };
-        self.writes.audio_tail = commands;
-        self.audio_command(first).await
-    }
-
-    pub(super) async fn send_voice(&mut self, item: Voice) -> Result<()> {
-        use audio::{AudioCommand::*, VrStatus};
-        match item {
-            Voice::Format { rate, channels } => {
-                if self.voice_open && self.voice_format == Some((rate, channels)) {
-                    return Ok(());
-                }
-                self.voice_format = Some((rate, channels));
-            }
-            Voice::Pcm { timestamp_ms, data } if self.voice_open => {
-                return self.send_frame(VR_DATA, timestamp_ms, &data).await;
-            }
-            Voice::Ended => return self.start_audio(Vec::new()).await,
-            Voice::Pcm { .. } => {}
-        }
-        let (rate, channels) = self.voice_format.unwrap_or((16_000, 1));
-        let mut writes = vec![
-            MicStart,
-            SetVrModule(VrStatus::Running),
-            VrInit { rate, channels },
-        ];
-        if let Voice::Pcm { timestamp_ms, data } = item {
-            let pcm = VrData { timestamp_ms, data };
-            if pcm.validate() {
-                writes.push(pcm);
-            }
-        }
-        self.start_audio(writes).await?;
-        self.voice_open = true;
-        Ok(())
     }
 
     /// One thing the phone said it is playing, folded into what is known and

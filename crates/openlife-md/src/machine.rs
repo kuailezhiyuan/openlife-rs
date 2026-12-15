@@ -139,6 +139,21 @@ impl Machine {
     }
 }
 
+/// A size and rate a head unit's make is served at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Preset {
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+}
+
+/// One entry of the table, as the CarLife half uses it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ChannelEntry {
+    /// The size and rate the phone is asked for, when the entry names one.
+    pub preset: Option<Preset>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -205,5 +220,10 @@ mod tests {
             machine.data_file("carlife_md_rsa_private.pem"),
             PathBuf::from("/etc/cp2cl/carlife_md_rsa_private.pem")
         );
+    }
+
+    #[test]
+    fn a_panel_with_no_entry_is_served_what_the_car_asked_for() {
+        assert!(ChannelEntry::default().preset.is_none());
     }
 }
