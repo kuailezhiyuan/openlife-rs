@@ -19,6 +19,18 @@ pub struct NextTurn {
     pub detail: TurnDetail,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NextTurnUpdate {
+    /// 1 show, 2 update, 3 hide.
+    pub action: i32,
+    pub next_turn: Option<i32>,
+    pub road_name: Option<String>,
+    pub total_distance: Option<i32>,
+    pub remaining_distance: Option<i32>,
+    pub time_seconds: Option<i32>,
+    pub icon: Option<Vec<u8>>,
+}
+
 impl NextTurn {
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::new();
@@ -47,6 +59,33 @@ impl NextTurn {
             &fields,
             TurnDetail::Icon(fields.entries(6).last()?.to_vec()),
         )
+    }
+
+    /// Decode a turn update, including short `action = 3` hide messages (`[0x08, 0x03]`).
+    pub fn decode_update(body: &[u8]) -> Option<NextTurnUpdate> {
+        let fields = Reader::parse(body)?;
+        let action = fields.int(1)?;
+        if !(1..=3).contains(&action) {
+            return None;
+        }
+        let next_turn = fields.int(2);
+        if action != 3 && next_turn.is_none() {
+            return None;
+        }
+        let road_name = fields
+            .bytes(3)
+            .map(|b| std::str::from_utf8(b).map(str::to_owned))
+            .transpose()
+            .ok()?;
+        Some(NextTurnUpdate {
+            action,
+            next_turn,
+            road_name,
+            total_distance: fields.int(4),
+            remaining_distance: fields.int(5),
+            time_seconds: fields.last_int(6),
+            icon: fields.entries(6).last().map(|b| b.to_vec()),
+        })
     }
 
     fn read(fields: &Reader<'_>, detail: TurnDetail) -> Option<Self> {

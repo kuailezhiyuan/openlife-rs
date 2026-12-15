@@ -9,42 +9,94 @@ use axum::{
     routing::get,
     Router,
 };
-use openlife_hu::{Command, Config, Event};
+use openlife_hu::{
+    usb::{connect_with, connect_with_retry, ReconnectPolicy, UsbConfig},
+    Command, Config, Event,
+};
 use openlife_proto::{
-    service::*, transport::Transport, Field, Fields, InputEvent, PackedTouch, Point, PointAction,
-    Pointer, TouchAction,
+    proto::MobileIdentity, service::*, transport::Transport, Field, Fields, InputEvent,
+    PackedTouch, Point, PointAction, Pointer, TouchAction,
 };
 use serde::Deserialize;
 use serde_json::json;
-use std::{net::IpAddr, sync::Arc, time::Duration};
+use std::{
+    io,
+    net::{IpAddr, Ipv4Addr},
+    sync::Arc,
+    time::Duration,
+};
 use tokio::{
+    net::UdpSocket,
     sync::{mpsc, Mutex},
     time::timeout,
 };
 
+#[derive(Debug, PartialEq, Eq)]
 enum Target {
-    Usb(Option<String>),
+    Usb {
+        serial: Option<String>,
+        allow_aoa_switch: bool,
+        retry: bool,
+    },
     Tcp(IpAddr),
+    Discover,
 }
 #[derive(Deserialize)]
 struct Version {
     version: String,
 }
 
+fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Target> {
+    let args: Vec<String> = args.into_iter().collect();
+    match args.first().map(String::as_str) {
+        Some("--usb") => {
+            let mut serial = None;
+            let mut allow_aoa_switch = false;
+            let mut retry = false;
+            for arg in &args[1..] {
+                match arg.as_str() {
+                    "--aoa" => allow_aoa_switch = true,
+                    "--retry" => retry = true,
+                    s if !s.starts_with('-') && !s.is_empty() && serial.is_none() => {
+                        serial = Some(s.to_owned());
+                        allow_aoa_switch = true;
+                    }
+                    _ => bail!(
+                        "usage: openlife-hu-web (--usb [SERIAL] [--aoa] [--retry] | --host IP | --discover)"
+                    ),
+                }
+            }
+            Ok(Target::Usb {
+                serial,
+                allow_aoa_switch,
+                retry,
+            })
+        }
+        Some("--host") if args.len() == 2 => Ok(Target::Tcp(args[1].parse()?)),
+        Some("--discover") if args.len() == 1 => Ok(Target::Discover),
+        _ => bail!(
+            "usage: openlife-hu-web (--usb [SERIAL] [--aoa] [--retry] | --host IP | --discover)"
+        ),
+    }
+}
+
+async fn discover_host() -> io::Result<IpAddr> {
+    let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 7999)).await?;
+    let mut packet = [0; 12];
+    loop {
+        let (n, source) = socket.recv_from(&mut packet).await?;
+        if &packet[..n] == b"CarlifeHost" {
+            return Ok(source.ip());
+        }
+    }
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
-    let args: Vec<_> = std::env::args().skip(1).collect();
-    let target = match args.as_slice() {
-        [flag] if flag == "--usb" => Target::Usb(None),
-        [flag, serial] if flag == "--usb" && !serial.is_empty() => {
-            Target::Usb(Some(serial.clone()))
-        }
-        [flag, ip] if flag == "--host" => Target::Tcp(ip.parse()?),
-        _ => bail!("usage: openlife-hu-web --usb [SERIAL] | --host IP"),
-    };
+    let target = parse_args(std::env::args().skip(1))?;
     let default = match target {
-        Target::Usb(_) => "2.0",
-        Target::Tcp(_) => "4.2",
+        Target::Usb { .. } => "2.0",
+        Target::Tcp(_) | Target::Discover => "4.2",
     };
     let page = include_str!("../index.html").replace("__DEFAULT_VERSION__", default);
     let app = Router::new()
@@ -98,24 +150,50 @@ async fn connect(ws: &mut WebSocket, target: &Mutex<Target>, version: (i32, i32)
         .context("设备被其他页面占用")?;
     let config = Config {
         version,
-        resume_usb: matches!(*target, Target::Usb(_)),
+        resume_usb: matches!(*target, Target::Usb { .. }),
         features: &[("MULTI_TOUCH", 1), ("CONTENT_ENCRYPTION", 0)],
         ..Config::default()
     };
     eprintln!("Connecting {}.{}", version.0, version.1);
     match &*target {
-        Target::Usb(serial) => {
-            bridge(
-                ws,
-                openlife_hu::usb::connect(serial.as_deref()).await?,
-                config,
-            )
-            .await
+        Target::Usb {
+            serial,
+            allow_aoa_switch,
+            retry,
+        } => {
+            let usb_config = UsbConfig {
+                serial: serial.clone(),
+                allow_aoa_switch: *allow_aoa_switch,
+                ..UsbConfig::default()
+            };
+            let transport = if *retry {
+                let policy = ReconnectPolicy {
+                    max_attempts: Some(15),
+                    ..ReconnectPolicy::default()
+                };
+                connect_with_retry(&policy, || connect_with(usb_config.clone())).await?
+            } else {
+                connect_with(usb_config).await?
+            };
+            bridge(ws, transport, config).await
         }
         Target::Tcp(ip) => {
             bridge(
                 ws,
                 openlife_tcp::connect(openlife_tcp::default_addresses(*ip), Duration::from_secs(5))
+                    .await?,
+                config,
+            )
+            .await
+        }
+        Target::Discover => {
+            let ip = timeout(Duration::from_secs(10), discover_host())
+                .await
+                .context("no CarlifeHost beacon on UDP 7999")??;
+            eprintln!("Discovered CarLife host at {ip}");
+            bridge(
+                ws,
+                openlife_tcp::connect(openlife_tcp::default_addresses(ip), Duration::from_secs(5))
                     .await?,
                 config,
             )
@@ -146,21 +224,34 @@ async fn bridge(ws: &mut WebSocket, connection: impl Transport, config: Config<'
             input=ws.recv()=>match input.transpose()? {
                 None|Some(Message::Close(_))=>break,
                 Some(Message::Text(text))=>{
-                    let event=touch(&text,size.context("waiting for video format")?)?;
-                    tx.try_send(Command::Input(event)).context("queue touch")?;
+                    let command = parse_ws_command(&text, size)?;
+                    tx.try_send(command).context("queue command")?;
                 }
-                Some(Message::Binary(_))=>bail!("expected touch JSON"),
+                Some(Message::Binary(_))=>bail!("expected JSON command"),
                 _=>(),
             },
             Some(event)=incoming.recv()=>{
                 let msg=match event {
-                    Event::Ready{video,..}=>{
-                        eprintln!("Ready {video:?}");
+                    Event::Ready{mobile, video}=>{
+                        eprintln!("Ready {video:?} {mobile:?}");
                         size=Some((video.width,video.height));
-                        Message::Text(json!({"ready":[video.width,video.height,video.frame_rate]}).to_string().into())
+                        Message::Text(ready_json(&mobile, video.width, video.height, video.frame_rate).into())
                     }
                     Event::Video{mut data,..}=>{data.insert(0,2);Message::Binary(data.into())}
-                    Event::Audio(msg)=>match pcm(&mut audio,msg)?{Some(data)=>Message::Binary(data.into()),None=>continue},
+                    Event::Audio(msg)=>{
+                        let prev = audio;
+                        let payload = pcm(&mut audio, msg)?;
+                        if audio != prev {
+                            let summary = audio_summary(&audio);
+                            timeout(Duration::from_secs(2), ws.send(Message::Text(json!({"audio":summary}).to_string().into())))
+                                .await
+                                .context("browser stalled")??;
+                        }
+                        match payload {
+                            Some(data)=>Message::Binary(data.into()),
+                            None=>continue,
+                        }
+                    }
                 };
                 timeout(Duration::from_secs(2),ws.send(msg)).await.context("browser stalled")??;
             }
@@ -219,6 +310,57 @@ fn pcm(formats: &mut [(u32, u8); 3], msg: openlife_proto::Message) -> Result<Opt
         packet.extend(msg.body);
     }
     Ok(Some(packet))
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+enum WsControl {
+    Key { code: i32 },
+    Control { action: String },
+}
+
+fn parse_ws_command(text: &str, size: Option<(i32, i32)>) -> Result<Command> {
+    if let Ok(ctrl) = serde_json::from_str::<WsControl>(text) {
+        return match ctrl {
+            WsControl::Key { code } => Ok(Command::Input(InputEvent::Key(code))),
+            WsControl::Control { action } => match action.as_str() {
+                "pause" => Ok(Command::Pause),
+                "resume" => Ok(Command::Resume),
+                _ => bail!("unknown control action: {action}"),
+            },
+        };
+    }
+    let event = touch(text, size.context("waiting for video format")?)?;
+    Ok(Command::Input(event))
+}
+
+fn ready_json(mobile: &MobileIdentity, width: i32, height: i32, frame_rate: i32) -> String {
+    json!({
+        "ready": [width, height, frame_rate],
+        "mobile": {
+            "brand": mobile.device.brand,
+            "model": mobile.device.model,
+            "os": mobile.device.os,
+            "manufacturer": mobile.manufacturer,
+            "carlifeVersion": mobile.carlife_version,
+        }
+    })
+    .to_string()
+}
+
+fn audio_summary(formats: &[(u32, u8); 3]) -> String {
+    let names = ["MEDIA", "TTS", "VR"];
+    let active: Vec<String> = formats
+        .iter()
+        .zip(names)
+        .filter(|((rate, _), _)| *rate > 0)
+        .map(|((rate, ch), name)| format!("{name} {}kHz/{}ch", *rate as f32 / 1000.0, ch))
+        .collect();
+    if active.is_empty() {
+        "音频空闲".into()
+    } else {
+        active.join(" · ")
+    }
 }
 
 #[derive(Deserialize)]

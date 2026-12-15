@@ -60,3 +60,54 @@ fn independent_audio_lanes_and_stop() {
     );
     assert!(send(MEDIA_DATA, vec![1, 2]).is_err());
 }
+
+#[test]
+fn parses_usb_aoa_retry_and_discover_args() {
+    assert_eq!(
+        parse_args(["--usb", "--aoa", "--retry"].into_iter().map(String::from)).unwrap(),
+        Target::Usb {
+            serial: None,
+            allow_aoa_switch: true,
+            retry: true,
+        }
+    );
+    assert_eq!(
+        parse_args(["--usb", "ABC123"].into_iter().map(String::from)).unwrap(),
+        Target::Usb {
+            serial: Some("ABC123".into()),
+            allow_aoa_switch: true,
+            retry: false,
+        }
+    );
+    assert_eq!(
+        parse_args(["--discover"].into_iter().map(String::from)).unwrap(),
+        Target::Discover
+    );
+    assert!(parse_args(["--host"].into_iter().map(String::from)).is_err());
+}
+
+#[test]
+fn parses_key_and_pause_resume_ws_commands() {
+    assert!(matches!(
+        parse_ws_command(r#"{"kind":"key","code":14}"#, None).unwrap(),
+        Command::Input(InputEvent::Key(14))
+    ));
+    assert!(matches!(
+        parse_ws_command(r#"{"kind":"control","action":"pause"}"#, Some((1280, 720))).unwrap(),
+        Command::Pause
+    ));
+    assert!(matches!(
+        parse_ws_command(r#"{"kind":"control","action":"resume"}"#, Some((1280, 720))).unwrap(),
+        Command::Resume
+    ));
+    assert!(parse_ws_command(r#"{"kind":"control","action":"bad"}"#, None).is_err());
+}
+
+#[test]
+fn formats_audio_summary() {
+    assert_eq!(audio_summary(&[(0, 0); 3]), "音频空闲");
+    assert_eq!(
+        audio_summary(&[(44100, 2), (16000, 1), (0, 0)]),
+        "MEDIA 44.1kHz/2ch · TTS 16kHz/1ch"
+    );
+}

@@ -5,10 +5,13 @@ Run from this directory with Rust and libusb. The HTML is embedded in the binary
 ```sh
 # One attached USB accessory
 cargo run --locked -- --usb
-# A supported box still in ADB mode (temporarily disconnects ADB)
+# Switch a single attached Android phone into AOA mode and retry while waiting
+cargo run --locked -- --usb --aoa --retry
+# A supported box or phone selected by serial (temporarily disconnects ADB)
 cargo run --locked -- --usb "$(adb -d get-serialno)"
-# A TCP MD on a trusted network
+# A TCP MD on a trusted network, or discovered via UDP 7999 CarlifeHost beacon
 cargo run --locked -- --host 192.168.1.20
+cargo run --locked -- --discover
 ```
 
 Open `http://127.0.0.1:8080` in a browser with H.264 WebCodecs support and

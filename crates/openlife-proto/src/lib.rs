@@ -17,7 +17,7 @@ pub use frame::{Chunk, Message};
 pub use input::{InputEvent, PackedTouch, Point, PointAction, Pointer};
 pub use media::{Media, Navi, Voice};
 pub use names::ServiceType;
-pub use navigation::{NextTurn, TurnDetail};
+pub use navigation::{NextTurn, NextTurnUpdate, TurnDetail};
 pub use now_playing::{NowPlaying, Position, Track};
 pub use press::{Command, TouchContact};
 pub use proto::{

@@ -1,4 +1,4 @@
-use openlife_proto::{NextTurn, TurnDetail};
+use openlife_proto::{NextTurn, NextTurnUpdate, TurnDetail};
 
 const BASE: [u8; 10] = [8, 2, 16, 7, 26, 0, 32, 40, 40, 9];
 #[test]
@@ -31,4 +31,36 @@ fn required_fields_and_bounds() {
         assert!(NextTurn::decode_time(bad).is_none());
     }
     assert!(NextTurn::decode_icon(&[&BASE[..], &[50, 3, 1]].concat()).is_none());
+}
+
+#[test]
+fn flexible_update_accepts_short_cancel_and_partial_fields() {
+    assert_eq!(
+        NextTurn::decode_update(&[0x08, 0x03]),
+        Some(NextTurnUpdate {
+            action: 3,
+            next_turn: None,
+            road_name: None,
+            total_distance: None,
+            remaining_distance: None,
+            time_seconds: None,
+            icon: None,
+        })
+    );
+    assert!(NextTurn::decode_update(&[0x08, 0x02]).is_none());
+    assert!(NextTurn::decode_update(&[0x08, 0x00]).is_none());
+
+    let dual = [&BASE[..], &[48, 12, 50, 2, 255, 0]].concat();
+    assert_eq!(
+        NextTurn::decode_update(&dual),
+        Some(NextTurnUpdate {
+            action: 2,
+            next_turn: Some(7),
+            road_name: Some(String::new()),
+            total_distance: Some(40),
+            remaining_distance: Some(9),
+            time_seconds: Some(12),
+            icon: Some(vec![255, 0]),
+        })
+    );
 }

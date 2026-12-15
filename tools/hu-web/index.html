@@ -11,7 +11,9 @@
   h1 { color:#f2f6fa; margin:0 auto 0 0; font-size:18px; letter-spacing:.03em }
   button, select { font:inherit; background:#202830; color:#eef5fa; border:1px solid #384450; border-radius:8px; padding:8px 12px; cursor:pointer }
   button { background:#70e4c5; color:#072a23; border-color:transparent; font-weight:600; min-width:80px }
-  button:hover, select:hover { filter:brightness(1.15) }
+  button.sec { background:#202830; color:#eef5fa; border:1px solid #384450; font-weight:500; min-width:auto; padding:6px 10px }
+  button:disabled { opacity:.45; cursor:not-allowed; filter:none }
+  button:hover:not(:disabled), select:hover { filter:brightness(1.15) }
   main { position:relative; display:grid; grid-template-columns:minmax(0,1fr); place-items:center; margin:16px 0; background:#050709; border-radius:12px; overflow:hidden }
   canvas { width:100%; height:auto; max-height:calc(100dvh - 150px); max-width:calc((100dvh - 150px) * var(--ratio, 1.77778)); touch-action:none; user-select:none }
   #hint { position:absolute; text-align:center; padding:1em; pointer-events:none; overflow-wrap:anywhere }
@@ -33,7 +35,16 @@
   <div id="hint" role="status">点击「连接」开始投屏</div>
 </main>
 <footer>
-  <span id="state">未连接</span><span id="fps">— FPS</span>
+  <span id="state">未连接</span>
+  <span id="mobile"></span>
+  <span id="audio">音频空闲</span>
+  <span id="fps">— FPS</span>
+  <button class="sec ctrl" data-key="14" disabled>返回</button>
+  <button class="sec ctrl" data-key="1" disabled>主页</button>
+  <button class="sec ctrl" data-key="7" disabled>上一曲</button>
+  <button class="sec ctrl" data-key="6" disabled>下一曲</button>
+  <button class="sec ctrl" data-key="33" disabled>语音</button>
+  <button class="sec" id="pause" disabled>暂停</button>
   <label><input id="sound" type="checkbox" checked>音频</label>
 </footer>
 <script>
@@ -42,8 +53,23 @@ const $ = id => document.getElementById(id);
 const canvas = $('screen'), ctx = canvas.getContext('2d'), version = $('version');
 const initial = '__DEFAULT_VERSION__';
 if ([...version.options].some(o => o.value === initial)) version.value = initial;
-let socket, audio, decoder, gain, timer, frames, codec, sps, pps, playing;
+let socket, audio, decoder, gain, timer, frames, codec, sps, pps, playing, paused;
 const tracks = new Map();
+const ctrls = [...document.querySelectorAll('.ctrl')];
+function setCtrls(enabled) {
+  for (const b of ctrls) b.disabled = !enabled;
+  $('pause').disabled = !enabled;
+  if (!enabled) { paused = false; $('pause').textContent = '暂停'; }
+}
+for (const b of ctrls) b.onclick = () => {
+  if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify({kind:'key', code:Number(b.dataset.key)}));
+};
+$('pause').onclick = () => {
+  if (socket?.readyState !== WebSocket.OPEN) return;
+  paused = !paused;
+  socket.send(JSON.stringify({kind:'control', action:paused ? 'pause' : 'resume'}));
+  $('pause').textContent = paused ? '恢复' : '暂停';
+};
 
 function video(data) {
   let key = false, slice = false, hasSps = false, hasPps = false;
@@ -186,8 +212,11 @@ function disconnect(message = '已断开连接') {
   $('hint').textContent = message;
   $('state').className = '';
   $('state').textContent = '未连接';
+  $('mobile').textContent = '';
+  $('audio').textContent = '音频空闲';
   $('connect').textContent = '连接';
   $('fps').textContent = '— FPS';
+  setCtrls(false);
 }
 function connect() {
   disconnect('等待车机画面…');
@@ -222,12 +251,17 @@ function connect() {
         if (typeof data === 'string') {
           const msg = JSON.parse(data);
           if (msg.error) throw Error(msg.error);
+          if (msg.audio !== undefined) { $('audio').textContent = msg.audio; return; }
           version.disabled = false;
           const [w,h,fps] = msg.ready;
           canvas.width = w; canvas.height = h;
           canvas.style.setProperty('--ratio', w/h);
           $('state').textContent = `已连接 · ${w} × ${h} · 目标 ${fps} FPS`;
           $('state').className = 'live';
+          const m = msg.mobile || {};
+          const label = [m.brand, m.model, m.carlifeVersion].filter(Boolean).join(' ');
+          $('mobile').textContent = label ? `· ${label}` : '';
+          setCtrls(true);
           frames = 0;
           let last = performance.now();
           clearInterval(timer);

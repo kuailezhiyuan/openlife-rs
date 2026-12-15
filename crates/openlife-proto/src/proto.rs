@@ -351,6 +351,14 @@ pub fn frame_rate(rate: i32) -> Vec<u8> {
     out
 }
 
+/// `MSG_CMD_HU_THEME_CHANGE` — `CarlifeThemeChange { required int32 themeModes = 1; }`.
+/// `0` is light mode, `1` is night mode.
+pub fn theme_change(night: bool) -> Vec<u8> {
+    let mut out = Vec::new();
+    put_int(&mut out, 1, i32::from(night));
+    out
+}
+
 /// `MSG_MEDIA_INIT` — the media channel's `CarlifeMusicInit`, which is what the
 /// PCM that follows is. All three fields are required by the phone's own schema,
 /// so all three are written.
@@ -892,6 +900,86 @@ pub fn decode_frame_rate(body: &[u8]) -> Option<i32> {
     int_of(body, 1).map(|value| value as i32)
 }
 
+/// `MSG_CMD_HU_THEME_CHANGE`: returns `Some(true)` for night, `Some(false)` for light.
+pub fn decode_theme_change(body: &[u8]) -> Option<bool> {
+    match int_of(body, 1)? {
+        0 => Some(false),
+        1 => Some(true),
+        _ => None,
+    }
+}
+
+/// Decoded `CarlifeMediaInfo` entry from `MSG_CMD_MEDIA_INFO`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MediaInfo {
+    pub source: Option<String>,
+    pub song: Option<String>,
+    pub artist: Option<String>,
+    pub album: Option<String>,
+    pub album_art: Option<Vec<u8>>,
+    pub duration: Option<i32>,
+    pub playlist_count: Option<i32>,
+    pub song_id: Option<String>,
+    pub mode: Option<i32>,
+}
+
+fn decode_media_info_entry(body: &[u8]) -> Option<MediaInfo> {
+    let mut entry = MediaInfo::default();
+    let mut fields = Fields::new(body);
+    let mut saw_field = false;
+    while let Some(field) = fields.next_field() {
+        saw_field = true;
+        match field {
+            Field::Bytes { number: 1, value } => {
+                entry.source = Some(std::str::from_utf8(value).ok()?.to_owned());
+            }
+            Field::Bytes { number: 2, value } => {
+                entry.song = Some(std::str::from_utf8(value).ok()?.to_owned());
+            }
+            Field::Bytes { number: 3, value } => {
+                entry.artist = Some(std::str::from_utf8(value).ok()?.to_owned());
+            }
+            Field::Bytes { number: 4, value } => {
+                entry.album = Some(std::str::from_utf8(value).ok()?.to_owned());
+            }
+            Field::Bytes { number: 5, value } => {
+                entry.album_art = Some(value.to_vec());
+            }
+            Field::Varint { number: 6, value } => {
+                entry.duration = Some(value as i32);
+            }
+            Field::Varint { number: 7, value } => {
+                entry.playlist_count = Some(value as i32);
+            }
+            Field::Bytes { number: 8, value } => {
+                entry.song_id = Some(std::str::from_utf8(value).ok()?.to_owned());
+            }
+            Field::Varint { number: 9, value } => {
+                entry.mode = Some(value as i32);
+            }
+            _ => {}
+        }
+    }
+    saw_field.then_some(entry)
+}
+
+/// Decode `MSG_CMD_MEDIA_INFO` from either a direct `CarlifeMediaInfo` or a
+/// wrapped `CarlifeMediaInfoList` (`cnt` + repeated `mediaInfo`).
+pub fn decode_media_info(body: &[u8]) -> Option<Vec<MediaInfo>> {
+    let mut fields = Fields::new(body);
+    let first = fields.next_field()?;
+    if let Field::Varint { number: 1, .. } = first {
+        let mut list = Vec::new();
+        while let Some(field) = fields.next_field() {
+            if let Field::Bytes { number: 2, value } = field {
+                list.push(decode_media_info_entry(value)?);
+            }
+        }
+        return Some(list);
+    }
+    Some(vec![decode_media_info_entry(body)?])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1421,5 +1509,40 @@ mod tests {
         // there and has to be right.
         assert_eq!(int_of(&answer, 1), Some(2));
         assert_eq!(int_of(&answer, 2), None, "the entries are not ints");
+    }
+
+    #[test]
+    fn theme_change_round_trips_light_and_night() {
+        assert_eq!(theme_change(false), vec![0x08, 0x00]);
+        assert_eq!(theme_change(true), vec![0x08, 0x01]);
+        assert_eq!(decode_theme_change(&theme_change(false)), Some(false));
+        assert_eq!(decode_theme_change(&theme_change(true)), Some(true));
+        assert_eq!(decode_theme_change(&[0x08, 0x02]), None);
+    }
+
+    #[test]
+    fn decode_media_info_handles_direct_and_wrapped_list() {
+        let track = Track {
+            source: None,
+            song: Some("Song".into()),
+            artist: Some("Artist".into()),
+            album: Some("Album".into()),
+            duration_s: Some(180),
+        };
+        let direct = media_info(&track, &[1, 2, 3], "com.example");
+        let parsed = decode_media_info(&direct).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].source.as_deref(), Some("com.example"));
+        assert_eq!(parsed[0].song.as_deref(), Some("Song"));
+        assert_eq!(parsed[0].artist.as_deref(), Some("Artist"));
+        assert_eq!(parsed[0].album.as_deref(), Some("Album"));
+        assert_eq!(parsed[0].album_art.as_deref(), Some(&[1, 2, 3][..]));
+        assert_eq!(parsed[0].duration, Some(180));
+        assert_eq!(parsed[0].song_id.as_deref(), Some(SONG_ID_NONE));
+
+        let mut wrapped = Vec::new();
+        put_int(&mut wrapped, 1, 1);
+        put_bytes(&mut wrapped, 2, &direct);
+        assert_eq!(decode_media_info(&wrapped), Some(parsed));
     }
 }

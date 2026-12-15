@@ -61,10 +61,35 @@ pub struct Message {
     pub body: Vec<u8>,
 }
 
+/// Wire header format for channel 7 (`VEHICLE` / `DATA`, TCP port 9440).
+///
+/// Only Xiaomi CarWith (HyperCar `f35a6531`) has been observed using 8-byte
+/// `Data8` headers here; Baidu CarLife (`CarLifeVehicleLib`), PC HU
+/// `car_data_sender` (`966b0e67`), HeadSwap, and WheelPlay all use 12-byte
+/// `Vehicle12` headers. Other OEM CarLife-compat implementations remain
+/// unverified, so `Vehicle12` stays the default and `Data8` is opt-in per
+/// dialect.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Channel7Mode {
+    /// Standard CarLife vehicle channel: 12-byte header with timestamp.
+    #[default]
+    Vehicle12,
+    /// Xiaomi CarWith DATA channel on port 9440: 8-byte command-style header,
+    /// allowing command (`0x0001_xxxx`) and vehicle (`0x0007_xxxx`) service
+    /// numbers.
+    Data8,
+}
+
 /// How long the CarLife header is on this channel.
 pub fn head_len(channel: u32) -> usize {
+    head_len_for(channel, Channel7Mode::Vehicle12)
+}
+
+/// How long the CarLife header is on this channel under `mode`.
+pub fn head_len_for(channel: u32, mode: Channel7Mode) -> usize {
     match channel {
         CMD | TOUCH => 8,
+        VEHICLE if mode == Channel7Mode::Data8 => 8,
         _ => 12,
     }
 }
@@ -95,8 +120,26 @@ pub fn from_car(service_type: u32) -> bool {
 
 /// Builds a message: its channel's header, then the body.
 pub fn encode(channel: u32, service_type: u32, timestamp_ms: u32, body: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(head_len(channel) + body.len());
-    match head_len(channel) {
+    encode_for(
+        channel,
+        Channel7Mode::Vehicle12,
+        service_type,
+        timestamp_ms,
+        body,
+    )
+}
+
+/// Builds a message using the given channel-7 header mode.
+pub fn encode_for(
+    channel: u32,
+    mode: Channel7Mode,
+    service_type: u32,
+    timestamp_ms: u32,
+    body: &[u8],
+) -> Vec<u8> {
+    let size = head_len_for(channel, mode);
+    let mut out = Vec::with_capacity(size + body.len());
+    match size {
         8 => {
             out.extend_from_slice(&(body.len() as u16).to_be_bytes());
             // The reserved half-word is filled with zero on the way out, which
@@ -118,7 +161,16 @@ pub async fn read_inner<R: AsyncRead + Unpin>(
     reader: &mut R,
     channel: u32,
 ) -> io::Result<Option<Chunk>> {
-    let size = head_len(channel);
+    read_inner_for(reader, channel, Channel7Mode::Vehicle12).await
+}
+
+/// Read one inner message from a dedicated channel using the given channel-7 mode.
+pub async fn read_inner_for<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    channel: u32,
+    mode: Channel7Mode,
+) -> io::Result<Option<Chunk>> {
+    let size = head_len_for(channel, mode);
     let mut header = [0; 12];
     match fill(reader, &mut header[..size]).await? {
         0 => return Ok(None),
@@ -132,7 +184,7 @@ pub async fn read_inner<R: AsyncRead + Unpin>(
             body: header[..size].to_vec(),
         }));
     }
-    let total = inner_size(channel, &header[..size])?;
+    let total = inner_size_for(channel, mode, &header[..size])?;
     let mut body = vec![0; total];
     body[..size].copy_from_slice(&header[..size]);
     reader.read_exact(&mut body[size..]).await?;
@@ -141,7 +193,12 @@ pub async fn read_inner<R: AsyncRead + Unpin>(
 
 /// Validate an exact message boundary before sending on a dedicated stream.
 pub fn validate_inner(channel: u32, bytes: &[u8]) -> io::Result<()> {
-    if inner_size(channel, bytes)? != bytes.len() {
+    validate_inner_for(channel, Channel7Mode::Vehicle12, bytes)
+}
+
+/// Validate an exact message boundary under the given channel-7 mode.
+pub fn validate_inner_for(channel: u32, mode: Channel7Mode, bytes: &[u8]) -> io::Result<()> {
+    if inner_size_for(channel, mode, bytes)? != bytes.len() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "inner length mismatch",
@@ -150,8 +207,8 @@ pub fn validate_inner(channel: u32, bytes: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
-fn inner_size(channel: u32, bytes: &[u8]) -> io::Result<usize> {
-    let size = head_len(channel);
+fn inner_size_for(channel: u32, mode: Channel7Mode, bytes: &[u8]) -> io::Result<usize> {
+    let size = head_len_for(channel, mode);
     if !(CMD..=VEHICLE).contains(&channel) || bytes.len() < size {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -159,9 +216,16 @@ fn inner_size(channel: u32, bytes: &[u8]) -> io::Result<usize> {
         ));
     }
     let service = u32::from_be_bytes(bytes[size - 4..size].try_into().unwrap());
-    // PC HU car_data_sender (966b0e67) uses command service numbers on port 9440.
-    let sensor = channel == VEHICLE && matches!(service, 0x1800f..=0x18013 | 0x18029 | 0x10029);
-    if service >> 16 != channel && !sensor {
+    let allowed = match (channel, mode) {
+        (VEHICLE, Channel7Mode::Data8) => matches!(service >> 16, CMD | VEHICLE),
+        (VEHICLE, Channel7Mode::Vehicle12) => {
+            // PC HU car_data_sender (966b0e67) uses command service numbers on port 9440.
+            service >> 16 == VEHICLE
+                || matches!(service, 0x1800f..=0x18013 | 0x18029 | 0x10029)
+        }
+        _ => service >> 16 == channel,
+    };
+    if !allowed {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!("service {service:#x} on channel {channel}"),
@@ -190,7 +254,12 @@ fn body_length(size: usize, bytes: &[u8]) -> u32 {
 /// `None` means the header describes a body that is not all there, or a body
 /// larger than the channel allows — either way the chunk is not usable.
 pub fn decode(channel: u32, message: &[u8]) -> Option<Message> {
-    let head_len = head_len(channel);
+    decode_for(channel, Channel7Mode::Vehicle12, message)
+}
+
+/// Splits a message back into its header and body under the given channel-7 mode.
+pub fn decode_for(channel: u32, mode: Channel7Mode, message: &[u8]) -> Option<Message> {
+    let head_len = head_len_for(channel, mode);
     if message.len() < head_len {
         return None;
     }
