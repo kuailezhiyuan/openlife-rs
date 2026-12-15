@@ -2,8 +2,8 @@ use super::*;
 use crate::{
     link::Subscriptions,
     subscription::{MEDIA, TURN_BY_TURN},
-    AudioCommand,
-    HostCommand::Navigation,
+    CallCommand,
+    HostCommand::{Call, Navigation},
     HostNavigation::*,
     NextTurn,
     SessionEvent::{Host as FromHost, Ready, TbtSubscription},
@@ -125,7 +125,7 @@ async fn ready_waits_for_the_whole_initial_report_and_releases_queued_commands_i
     host.connect(frame::OUTER_HEAD, |mut car, session| async move {
         session.try_send(Navigation(RouteStarted(ROUTE))).unwrap();
         session
-            .try_send(HostCommand::Audio(AudioCommand::MicStart))
+            .try_send(Call(CallCommand::Start { microphone: false }))
             .unwrap();
         car.greet(2).await;
         tokio::time::advance(Duration::from_millis(500)).await;
@@ -136,7 +136,7 @@ async fn ready_waits_for_the_whole_initial_report_and_releases_queued_commands_i
             proto::module_statuses(&[(1, 0), (2, 0), (3, 0), (4, 0), (6, 0), (8, 0), (9, 0)])
         );
         module(&mut car, proto::NAVI_RUNNING).await;
-        car.expect(MIC_RECOG_START).await;
+        car.expect(NAVI_TTS_INIT).await;
         assert_eq!(
             *host.events.lock().unwrap(),
             [Ready, FromHost(RouteStarted(ROUTE))]
@@ -200,11 +200,14 @@ async fn clones_share_eight_ordered_slots_for_turns_module_changes_and_audio() {
                 other.try_send(change(distance)).unwrap();
             }
             let Err(TrySendError::Full(stop)) =
-                session.try_send(HostCommand::Audio(AudioCommand::VrStop))
+                session.try_send(Call(CallCommand::Start { microphone: false }))
             else {
-                panic!("audio shares the full navigation queue");
+                panic!("call shares the full navigation queue");
             };
-            assert!(matches!(stop, HostCommand::Audio(AudioCommand::VrStop)));
+            assert!(matches!(
+                stop,
+                Call(CallCommand::Start { microphone: false })
+            ));
             assert!(other.send(change(99)).now_or_never().is_none());
             let retry = session.send(stop);
             tokio::pin!(retry);
@@ -214,7 +217,7 @@ async fn clones_share_eight_ordered_slots_for_turns_module_changes_and_audio() {
             for distance in (1..=7).rev() {
                 assert_eq!(car.expect(NEXT_TURN).await.body, turn(distance).encode());
             }
-            car.expect(VR_STOP).await;
+            car.expect(NAVI_TTS_INIT).await;
             other.send(Navigation(RouteEnded(ROUTE))).await.unwrap();
             module(&mut car, proto::NAVI_IDLE).await;
         })
@@ -361,6 +364,10 @@ impl SessionBehavior for TimedTurn {
         }
     }
 
+    fn assistant(&mut self, _: crate::AssistantCommand) -> Vec<crate::AudioCommand> {
+        vec![crate::AudioCommand::VrStop]
+    }
+
     fn on_event(&mut self, now: std::time::Instant, event: SessionEvent) -> Vec<SessionAction> {
         match event {
             TbtSubscription(true) => self.0 = Some(now + Duration::from_millis(100)),
@@ -470,7 +477,7 @@ async fn queued_route_end_precedes_tick_while_vr_write_is_pending() {
         start(&mut car).await;
         watched
             .handle()
-            .try_send(HostCommand::Audio(AudioCommand::VrStop))
+            .try_send(HostCommand::Assistant(crate::AssistantCommand::End))
             .unwrap();
         car.expect(VR_STOP).await;
         let pending = gates.recv().await.unwrap();

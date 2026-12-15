@@ -1,7 +1,8 @@
 //! CarLife phone greeting from 5e80069, based on the wire behavior of
 //! YegorkaPomidorka/headswap c531d54507fc512badfcce82034ef62d53f6cf6b.
 //! Neither HU_INFO nor a channel ID is required to start the session.
-use super::{Session, SessionEvent};
+use super::behavior::SessionEvent;
+use super::Session;
 use anyhow::{ensure, Result};
 use openlife_proto::{auth, frame, proto, service::*, transport::Sender};
 use std::time::Duration;

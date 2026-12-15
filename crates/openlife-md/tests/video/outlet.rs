@@ -433,3 +433,53 @@ fn reconnect_does_not_inherit_a_drop_being_published() {
     }
     assert!(requests.has_changed().unwrap());
 }
+
+#[test]
+fn queued_bytes_stays_in_sync_across_push_pop_evict_and_discard() {
+    let outlet = Outlet::new();
+    let video = outlet.take_video().unwrap();
+    let sink = outlet.sink();
+
+    let assert_consistent = |video: &Video| {
+        let waiting = video.waiting();
+        let sum: usize = waiting.frames.iter().map(|(f, _)| f.data.len()).sum();
+        assert_eq!(waiting.queued_bytes, sum);
+    };
+
+    // Push beyond BACKLOG without limits to exercise oldest-delta eviction.
+    for i in 0..(BACKLOG + 3) {
+        let keyframe = i == 0;
+        let len = 10 + i * 5;
+        assert_eq!(
+            sink.submit_video(vec![i as u8; len], keyframe),
+            VideoAdmission::Queued
+        );
+        assert_consistent(&video);
+    }
+
+    // Pop one frame.
+    assert!(video.try_recv().is_some());
+    assert_consistent(&video);
+
+    // Enable byte/age limits and trigger byte-pressure clear_chain + fresh IDR.
+    video.set_limits(
+        Some(VideoQueueLimits {
+            max_bytes: 100,
+            max_age: Duration::from_secs(5),
+        }),
+        usize::MAX,
+    );
+    assert_eq!(
+        sink.submit_video(vec![9; 90], false),
+        VideoAdmission::Dropped
+    );
+    assert_consistent(&video);
+
+    assert_eq!(sink.submit_video(vec![7; 60], true), VideoAdmission::Queued);
+    assert_consistent(&video);
+
+    // Discard resets queued_bytes to 0.
+    video.discard_pending();
+    assert_eq!(video.waiting().queued_bytes, 0);
+    assert_consistent(&video);
+}

@@ -194,3 +194,118 @@ async fn cancelled_accessory_can_be_reopened_without_yielding() {
         drop(session);
     }
 }
+
+#[tokio::test]
+async fn tcp_call_uses_the_profile_until_the_next_start_and_allows_an_override() {
+    use crate::{CallCommand as C, CallMode, HostCommand::Call};
+
+    struct Routing {
+        mode: CallMode,
+        last: Option<CallMode>,
+    }
+    impl SessionBehavior for Routing {
+        fn call_mode(&self) -> CallMode {
+            self.mode
+        }
+        fn call_changed(&mut self, mode: Option<CallMode>) {
+            match mode {
+                Some(m) => self.last = Some(m),
+                None if self.last == Some(CallMode::Muted) => self.mode = CallMode::DownlinkOnly,
+                None => {}
+            }
+        }
+        fn on_event(&mut self, _: std::time::Instant, event: SessionEvent) -> Vec<SessionAction> {
+            match event {
+                SessionEvent::ChannelId(Some(_)) => self.mode = CallMode::Muted,
+                SessionEvent::TtsStarting => return vec![SessionAction::EmitTtsInit],
+                _ => {}
+            }
+            Vec::new()
+        }
+    }
+    // Different TCP sockets can arrive in either order. Check ordering within
+    // each socket here. Gated tests cover cross-socket local write completion.
+    async fn receive(rx: &mut impl Receiver, services: &[u32]) {
+        let mut pending = services.to_vec();
+        while !pending.is_empty() {
+            let chunk = rx.recv().await.unwrap().unwrap();
+            let frame = frame::decode(chunk.channel, &chunk.body).unwrap();
+            let index = pending
+                .iter()
+                .position(|id| id >> 16 == chunk.channel)
+                .unwrap();
+            assert_eq!(frame.service_type, pending.remove(index));
+        }
+    }
+    tokio::time::timeout(LIMIT, async {
+        let listener = Listeners::bind(addresses(Ipv4Addr::LOCALHOST.into(), [0; 7]))
+            .await
+            .unwrap();
+        let addrs = listener.local_addresses().unwrap();
+        let (device, peer) =
+            tokio::try_join!(listener.accept(LIMIT), connect(addrs, LIMIT)).unwrap();
+        let watched = Watched {
+            behavior: Some(Box::new(|| {
+                Box::new(Routing {
+                    mode: CallMode::MediaMic,
+                    last: None,
+                })
+            })),
+            ..Default::default()
+        };
+        let mic = Mic::new();
+        let mut ports = ports(
+            quiet(),
+            &watched,
+            home(),
+            Arc::new(Report::new()),
+            no_location(),
+        );
+        ports.voice = mic.clone();
+        let machine = Machine::default();
+        let hu = async {
+            let (mut rx, mut tx) = peer.split();
+            send(&mut tx, CMD, HU_PROTOCOL_VERSION, &[8, 3, 16, 0]).await;
+            receive(&mut rx, &[MATCH_STATUS, FOREGROUND, SCREEN_ON, MD_INFO]).await;
+            let session = watched.handle();
+            let automatic = || Call(C::Start { microphone: true });
+            session.send(automatic()).await.unwrap();
+            receive(
+                &mut rx,
+                &[MODULE_STATUS, MODULE_STATUS, MEDIA_INIT, MIC_RECOG_START],
+            )
+            .await;
+            send(&mut tx, CMD, HU_STATISTIC_INFO, &statistics("20062100")).await;
+            receive(
+                &mut rx,
+                &[MD_AUTHEN_RESULT, FEATURE_CONFIG_REQUEST, CAR_DATA_SUBSCRIBE],
+            )
+            .await;
+            session
+                .send(Call(C::Pcm {
+                    timestamp_ms: 20,
+                    data: vec![1, 2, 3, 4],
+                }))
+                .await
+                .unwrap();
+            receive(&mut rx, &[MEDIA_DATA]).await;
+            send(&mut tx, frame::VR, VR_MIC_DATA, &[9, 10]).await;
+            assert_eq!(mic.next_block().await, [9, 10]);
+            session.send(Call(C::End)).await.unwrap();
+            receive(&mut rx, &[MIC_RECORD_END, MEDIA_STOP, MODULE_STATUS]).await;
+            for command in [
+                automatic(),
+                Call(C::End),
+                Call(C::Start { microphone: true }),
+                Call(C::End),
+            ] {
+                session.send(command).await.unwrap();
+            }
+            receive(&mut rx, &[NAVI_TTS_INIT, NAVI_TTS_END]).await;
+        };
+        let (result, ()) = tokio::join!(run_transport(device, &machine, None, &ports), hu);
+        result.unwrap();
+    })
+    .await
+    .unwrap();
+}

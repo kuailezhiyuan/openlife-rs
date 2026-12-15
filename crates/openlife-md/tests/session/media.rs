@@ -28,6 +28,10 @@ impl SessionBehavior for Filter {
         vec![SessionAction::ResendNowPlaying]
     }
 
+    fn filters_media(&self) -> bool {
+        true
+    }
+
     fn filter_media(&mut self, track: &mut Track, art: &mut Option<Vec<u8>>) {
         match self.channel.as_deref() {
             Some(LIMITED) => {

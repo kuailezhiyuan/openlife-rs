@@ -1,11 +1,16 @@
 //! HU subscriptions to phone data. Vehicle data has the opposite direction
 //! and a separate command family.
-use super::{listed, Event, Result, Sender, Session, SessionEvent};
+use super::behavior::SessionEvent;
+use super::inbound::listed;
+use super::Session;
+use crate::link::Event;
 use crate::{
     link::Subscriptions,
     service::*,
     subscription::{self, MEDIA, TURN_BY_TURN},
 };
+use anyhow::Result;
+use openlife_proto::transport::Sender;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Status {
