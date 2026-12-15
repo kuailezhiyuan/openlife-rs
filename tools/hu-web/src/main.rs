@@ -15,7 +15,10 @@ use openlife_hu::{
     Command, Config, Event, HandshakeDialect,
 };
 use openlife_proto::{
-    frame, names::ServiceType, proto::MobileIdentity, service::*,
+    frame,
+    names::ServiceType,
+    proto::MobileIdentity,
+    service::*,
     transport::{Receiver, Sender, Transport},
     Chunk, Field, Fields, InputEvent, PackedTouch, Point, PointAction, Pointer, TouchAction,
 };
@@ -223,10 +226,7 @@ fn parse_profile(version: &str) -> Option<RequestedProfile> {
     }
 }
 
-fn build_features(
-    base: &'static [(&'static str, i32)],
-    is_usb: bool,
-) -> Vec<(&'static str, i32)> {
+fn build_features(base: &'static [(&'static str, i32)], is_usb: bool) -> Vec<(&'static str, i32)> {
     let mut features = base.to_vec();
     features.push(("I_FRAME_INTERVAL", 300));
     if is_usb {

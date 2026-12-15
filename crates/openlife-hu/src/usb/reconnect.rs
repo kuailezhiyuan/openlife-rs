@@ -29,10 +29,7 @@ impl ReconnectPolicy {
 }
 
 /// Retry `connect` with exponential backoff until it succeeds or `max_attempts` is reached.
-pub async fn connect_with_retry<T, F, Fut>(
-    policy: &ReconnectPolicy,
-    mut connect: F,
-) -> Result<T>
+pub async fn connect_with_retry<T, F, Fut>(policy: &ReconnectPolicy, mut connect: F) -> Result<T>
 where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = Result<T>>,

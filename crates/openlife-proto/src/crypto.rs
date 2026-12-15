@@ -29,9 +29,15 @@ impl ContentCipher {
     pub fn new(key: Vec<u8>) -> Result<Self, &'static str> {
         let bits = key.len() * 8;
         let schedule = match key.len() {
-            16 => AesSchedule::Aes128(aes::Aes128::new_from_slice(&key).expect("validated 16B key")),
-            24 => AesSchedule::Aes192(aes::Aes192::new_from_slice(&key).expect("validated 24B key")),
-            32 => AesSchedule::Aes256(aes::Aes256::new_from_slice(&key).expect("validated 32B key")),
+            16 => {
+                AesSchedule::Aes128(aes::Aes128::new_from_slice(&key).expect("validated 16B key"))
+            }
+            24 => {
+                AesSchedule::Aes192(aes::Aes192::new_from_slice(&key).expect("validated 24B key"))
+            }
+            32 => {
+                AesSchedule::Aes256(aes::Aes256::new_from_slice(&key).expect("validated 32B key"))
+            }
             _ => return Err("invalid AES key length"),
         };
         Ok(Self { schedule, bits })

@@ -15,9 +15,12 @@ pub struct UsbDeviceCandidate {
 
 pub(super) fn is_peripheral_interface_classes(classes: &[u8]) -> bool {
     !classes.is_empty()
-        && classes
-            .iter()
-            .all(|c| matches!(c, 0x01 | 0x02 | 0x03 | 0x07 | 0x08 | 0x09 | 0x0a | 0x0e | 0xe0))
+        && classes.iter().all(|c| {
+            matches!(
+                c,
+                0x01 | 0x02 | 0x03 | 0x07 | 0x08 | 0x09 | 0x0a | 0x0e | 0xe0
+            )
+        })
 }
 
 fn is_peripheral_only(device: &UsbDeviceCandidate) -> bool {
@@ -31,7 +34,10 @@ fn describe_candidates(devices: &[UsbDeviceCandidate], indices: &[usize]) -> Str
             let d = &devices[i];
             match d.serial.as_deref() {
                 Some(s) => format!("{:04x}:{:04x} (serial={s})", d.vid, d.pid),
-                None => format!("{:04x}:{:04x} (bus={} addr={})", d.vid, d.pid, d.bus, d.address),
+                None => format!(
+                    "{:04x}:{:04x} (bus={} addr={})",
+                    d.vid, d.pid, d.bus, d.address
+                ),
             }
         })
         .collect::<Vec<_>>()
@@ -170,9 +176,7 @@ pub struct SelectedInterface {
 }
 
 /// Select the unique `ff/ff/00` AOA interface and its bulk IN/OUT endpoints.
-pub fn select_accessory_interface(
-    interfaces: &[InterfaceCandidate],
-) -> Result<SelectedInterface> {
+pub fn select_accessory_interface(interfaces: &[InterfaceCandidate]) -> Result<SelectedInterface> {
     let mut selected = None;
     for alt in interfaces {
         if (alt.class_code, alt.sub_class_code, alt.protocol_code) != (0xff, 0xff, 0) {

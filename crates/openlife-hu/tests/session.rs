@@ -531,8 +531,11 @@ async fn early_md_info_and_system_plain_30_complete_without_challenge() {
         ..Default::default()
     };
     peer.send(MD_INFO, &partial.encode()).await;
-    peer.send(MATCH_STATUS, &proto::protocol_version_match_status(proto::MATCH))
-        .await;
+    peer.send(
+        MATCH_STATUS,
+        &proto::protocol_version_match_status(proto::MATCH),
+    )
+    .await;
     peer.expect(HU_STATISTIC_INFO).await;
     peer.expect(HU_INFO).await;
     peer.expect(HU_VIDEO_ENCODER_INIT).await;
@@ -570,8 +573,11 @@ async fn system_plain_32_acknowledges_admission_and_starts_video() {
         task,
     };
     peer.expect(HU_PROTOCOL_VERSION).await;
-    peer.send(MATCH_STATUS, &proto::protocol_version_match_status(proto::MATCH))
-        .await;
+    peer.send(
+        MATCH_STATUS,
+        &proto::protocol_version_match_status(proto::MATCH),
+    )
+    .await;
     peer.send(MD_INFO, &proto::MobileIdentity::default().encode())
         .await;
     peer.expect(HU_STATISTIC_INFO).await;
@@ -618,8 +624,11 @@ async fn carwith_41_encrypted_handshake_and_video() {
         task,
     };
     peer.expect(HU_PROTOCOL_VERSION).await;
-    peer.send(MATCH_STATUS, &proto::protocol_version_match_status(proto::MATCH))
-        .await;
+    peer.send(
+        MATCH_STATUS,
+        &proto::protocol_version_match_status(proto::MATCH),
+    )
+    .await;
     let mobile = proto::MobileIdentity {
         device: DeviceInfo {
             brand: "Xiaomi".into(),
@@ -728,8 +737,11 @@ async fn system_plain_32_accepts_early_admission_before_md_info() {
         task,
     };
     peer.expect(HU_PROTOCOL_VERSION).await;
-    peer.send(MATCH_STATUS, &proto::protocol_version_match_status(proto::MATCH))
-        .await;
+    peer.send(
+        MATCH_STATUS,
+        &proto::protocol_version_match_status(proto::MATCH),
+    )
+    .await;
     // Admission arrives before MD_INFO.
     peer.send(MD_AUTHEN_RESULT, &proto::authen_result(true))
         .await;
@@ -777,8 +789,11 @@ async fn carwith_41_accepts_md_authen_result_after_challenge_response() {
         task,
     };
     peer.expect(HU_PROTOCOL_VERSION).await;
-    peer.send(MATCH_STATUS, &proto::protocol_version_match_status(proto::MATCH))
-        .await;
+    peer.send(
+        MATCH_STATUS,
+        &proto::protocol_version_match_status(proto::MATCH),
+    )
+    .await;
     let mobile = proto::MobileIdentity {
         device: DeviceInfo {
             brand: "Redmi".into(),
@@ -850,8 +865,11 @@ async fn carwith_41_accepts_md_authen_result_after_challenge_response() {
 #[tokio::test]
 async fn standard_accepts_early_md_authen_result_before_md_info() {
     let mut peer = Peer::start().await;
-    peer.send(MATCH_STATUS, &proto::protocol_version_match_status(proto::MATCH))
-        .await;
+    peer.send(
+        MATCH_STATUS,
+        &proto::protocol_version_match_status(proto::MATCH),
+    )
+    .await;
     peer.send(MD_AUTHEN_RESULT, &proto::authen_result(true))
         .await;
     let mobile = proto::MobileIdentity {
@@ -920,8 +938,11 @@ async fn carwith_41_accepts_early_md_authen_result_before_md_info() {
         task,
     };
     peer.expect(HU_PROTOCOL_VERSION).await;
-    peer.send(MATCH_STATUS, &proto::protocol_version_match_status(proto::MATCH))
-        .await;
+    peer.send(
+        MATCH_STATUS,
+        &proto::protocol_version_match_status(proto::MATCH),
+    )
+    .await;
     peer.send(MD_AUTHEN_RESULT, &proto::authen_result(true))
         .await;
     let mobile = proto::MobileIdentity {

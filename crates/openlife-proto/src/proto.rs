@@ -1752,18 +1752,21 @@ mod tests {
         assert_eq!(
             decoded_fcl,
             FeatureConfigList {
-                features: vec![
-                    ("CONNECT_TYPE".into(), 2),
-                    ("I_FRAME_INTERVAL".into(), 300),
-                ],
+                features: vec![("CONNECT_TYPE".into(), 2), ("I_FRAME_INTERVAL".into(), 300),],
                 hu_bt_audio_support: Some(false),
                 hu_bt_name: Some("CarLife_HU".into()),
                 hu_bt_mac: Some("00:11:22:33:44:55".into()),
             }
         );
 
-        assert_eq!(decode_time_sync(&time_sync(1_700_000_000)), Some(1_700_000_000));
-        assert_eq!(decode_error_code(&error_code("E_TIMEOUT")), Some("E_TIMEOUT"));
+        assert_eq!(
+            decode_time_sync(&time_sync(1_700_000_000)),
+            Some(1_700_000_000)
+        );
+        assert_eq!(
+            decode_error_code(&error_code("E_TIMEOUT")),
+            Some("E_TIMEOUT")
+        );
         assert_eq!(decode_gear_info(&gear_info(3)), Some(3));
 
         let oil = OilInfo {

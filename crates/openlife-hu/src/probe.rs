@@ -246,15 +246,13 @@ impl DialectSelection {
                     recheck,
                     on_exhaustion,
                 } => self.recheck_plain(recheck, on_exhaustion),
-                ProbeStage::Plain32Backoff { recheck, until } if now >= until => {
-                    match recheck {
-                        Some(dialect) => {
-                            self.delayed_recovery_used = true;
-                            self.recheck_plain(dialect, dialect)
-                        }
-                        None => self.begin_restart_probe(),
+                ProbeStage::Plain32Backoff { recheck, until } if now >= until => match recheck {
+                    Some(dialect) => {
+                        self.delayed_recovery_used = true;
+                        self.recheck_plain(dialect, dialect)
                     }
-                }
+                    None => self.begin_restart_probe(),
+                },
                 ProbeStage::ExhaustedAfterPlain32 { retry_at }
                     if evidence.version_rejected
                         && !self.missed_restart_recovery_used
@@ -371,7 +369,11 @@ impl DialectSelection {
         self.select(HandshakeDialect::SystemPlain30, ProbeStage::RestartProbe)
     }
 
-    fn recheck_plain(&mut self, dialect: HandshakeDialect, on_exhaustion: HandshakeDialect) -> bool {
+    fn recheck_plain(
+        &mut self,
+        dialect: HandshakeDialect,
+        on_exhaustion: HandshakeDialect,
+    ) -> bool {
         self.plain_30_failures = 0;
         self.plain_30_matched = false;
         self.select(dialect, ProbeStage::RecheckingPlain { on_exhaustion })

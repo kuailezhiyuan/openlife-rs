@@ -228,8 +228,7 @@ fn inner_size_for(channel: u32, mode: Channel7Mode, bytes: &[u8]) -> io::Result<
         (VEHICLE, Channel7Mode::Data8) => matches!(service >> 16, CMD | VEHICLE),
         (VEHICLE, Channel7Mode::Vehicle12) => {
             // PC HU car_data_sender (966b0e67) uses command service numbers on port 9440.
-            service >> 16 == VEHICLE
-                || matches!(service, 0x1800f..=0x18013 | 0x18029 | 0x10029)
+            service >> 16 == VEHICLE || matches!(service, 0x1800f..=0x18013 | 0x18029 | 0x10029)
         }
         _ => service >> 16 == channel,
     };
@@ -271,11 +270,7 @@ pub fn decode_owned(channel: u32, message: Vec<u8>) -> Option<Message> {
 }
 
 /// Owned variant of [`decode_for`] that reuses `message`'s allocation.
-pub fn decode_owned_for(
-    channel: u32,
-    mode: Channel7Mode,
-    mut message: Vec<u8>,
-) -> Option<Message> {
+pub fn decode_owned_for(channel: u32, mode: Channel7Mode, mut message: Vec<u8>) -> Option<Message> {
     let head_len = head_len_for(channel, mode);
     if message.len() < head_len {
         return None;

@@ -69,8 +69,7 @@ pub async fn connect(serial: Option<&str>) -> Result<impl Transport> {
 
 /// Open a USB CarLife accessory using explicit discovery and AOA settings.
 pub async fn connect_with(config: UsbConfig) -> Result<impl Transport> {
-    let (handle, input, output) =
-        tokio::task::spawn_blocking(move || open(&config)).await??;
+    let (handle, input, output) = tokio::task::spawn_blocking(move || open(&config)).await??;
     Ok(bulk::transport(handle, input, output))
 }
 

@@ -42,7 +42,10 @@ impl<F: FnMut(Event)> Session<F> {
         Ok(())
     }
 
-    pub(super) fn on_aes_seed_ready(&mut self, cipher: openlife_proto::ContentCipher) -> Result<()> {
+    pub(super) fn on_aes_seed_ready(
+        &mut self,
+        cipher: openlife_proto::ContentCipher,
+    ) -> Result<()> {
         self.pending_cipher = Some(cipher);
         self.writes.send(HU_AES_ACK, &[], After::Sent)
     }
@@ -116,7 +119,8 @@ impl<F: FnMut(Event)> Session<F> {
         let body = &msg.body;
         match msg.service_type {
             MATCH_STATUS => {
-                let matched = proto::decode_protocol_version_match_status(body) == Some(proto::MATCH);
+                let matched =
+                    proto::decode_protocol_version_match_status(body) == Some(proto::MATCH);
                 if let Some(probe) = &self.config.probe {
                     if matched {
                         probe.version_matched.store(true, Ordering::Relaxed);
@@ -194,7 +198,10 @@ impl<F: FnMut(Event)> Session<F> {
                     "unexpected MD_AUTHEN_RESPONSE"
                 );
                 let mobile = self.mobile.as_ref().context("missing MD_INFO")?;
-                let nonce = self.challenge_nonce.as_deref().context("missing challenge nonce")?;
+                let nonce = self
+                    .challenge_nonce
+                    .as_deref()
+                    .context("missing challenge nonce")?;
                 let expected = auth::answer_md5_v2(mobile, nonce);
                 let after = if !self.admitted
                     && self.config.dialect != HandshakeDialect::CarWithEncrypted41
