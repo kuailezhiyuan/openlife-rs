@@ -24,8 +24,17 @@ pub(super) struct Writes {
 impl Writes {
     fn enqueue(&mut self, action: SessionAction, module_busy: bool) -> Result<()> {
         if matches!(action, SessionAction::SendNextTurn(_)) {
-            self.actions
-                .retain(|queued| !matches!(queued, SessionAction::SendNextTurn(_)));
+            let barrier = self
+                .actions
+                .iter()
+                .rposition(|queued| matches!(queued, SessionAction::SetNaviModule(_)))
+                .map_or(0, |idx| idx + 1);
+            let mut idx = 0;
+            self.actions.retain(|queued| {
+                let keep = idx < barrier || !matches!(queued, SessionAction::SendNextTurn(_));
+                idx += 1;
+                keep
+            });
         }
         if module_busy {
             anyhow::ensure!(
@@ -114,15 +123,8 @@ impl<W: Sender> Session<'_, W> {
         let independent_prompt =
             matches!(event, SessionEvent::TtsStarting) && !self.behavior.tts_requires_navi();
         let actions = self.behavior.on_event(Instant::now().into_std(), event);
-        // A shared Tick can also carry a turn waiting for a NAVI write.
-        // Leading phone requests don't depend on that confirmation.
-        match actions.as_slice() {
-            [] => return Ok(()),
-            [SessionAction::EmitTtsInit] if independent_prompt => {
-                return self.emit_tts_init().await
-            }
-            [SessionAction::ResendNowPlaying] => return self.write_media().await,
-            _ => {}
+        if actions.is_empty() {
+            return Ok(());
         }
         for action in actions {
             match action {
@@ -223,5 +225,45 @@ mod tests {
             }
             other => panic!("expected latest SendNextTurn, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn send_next_turn_coalescing_does_not_cross_set_navi_module_barrier() {
+        let mut writes = Writes::default();
+        writes
+            .enqueue(SessionAction::SendNextTurn(sample_turn("目的地", 0)), true)
+            .unwrap();
+        writes
+            .enqueue(
+                SessionAction::SetNaviModule(NavigationStatus::Stopped),
+                true,
+            )
+            .unwrap();
+        writes
+            .enqueue(
+                SessionAction::SendNextTurn(sample_turn("New St", 300)),
+                true,
+            )
+            .unwrap();
+        writes
+            .enqueue(
+                SessionAction::SendNextTurn(sample_turn("New St", 150)),
+                true,
+            )
+            .unwrap();
+
+        assert_eq!(writes.actions.len(), 3);
+        assert!(matches!(
+            writes.actions.front(),
+            Some(SessionAction::SendNextTurn(turn)) if turn.road_name == "目的地"
+        ));
+        assert!(matches!(
+            writes.actions.get(1),
+            Some(SessionAction::SetNaviModule(NavigationStatus::Stopped))
+        ));
+        assert!(matches!(
+            writes.actions.back(),
+            Some(SessionAction::SendNextTurn(turn)) if turn.road_name == "New St" && turn.remaining_distance == 150
+        ));
     }
 }

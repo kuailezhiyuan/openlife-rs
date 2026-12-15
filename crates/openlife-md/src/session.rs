@@ -265,8 +265,8 @@ pub(crate) async fn serve(
         let plugin_deadline = session.behavior.next_deadline().map(Instant::from_std);
         sync_timer(modules_sleep.as_mut(), &mut modules_armed, modules_due);
         sync_timer(plugin_sleep.as_mut(), &mut plugin_armed, plugin_deadline);
-        sync_timer(prompt_sleep.as_mut(), &mut prompt_armed, prompt_idle);
-        sync_video_timer(
+        sync_lazy_timer(prompt_sleep.as_mut(), &mut prompt_armed, prompt_idle);
+        sync_lazy_timer(
             video_sleep.as_mut(),
             &mut video_armed,
             session.video_deadline(),
@@ -420,7 +420,14 @@ pub(crate) async fn serve(
             }
             _ = &mut prompt_sleep, if prompt_armed.is_some() => {
                 prompt_armed = None;
-                session.close_navi().await?;
+                if let Prompt::Playing { deadline } = session.prompt {
+                    if deadline <= Instant::now() {
+                        session.close_navi().await?;
+                    } else {
+                        prompt_armed = Some(deadline);
+                        prompt_sleep.as_mut().reset(deadline);
+                    }
+                }
             }
             // P2L gives speech priority over bulk traffic. Let Ch4 and
             // ordinary Ch5 both progress even when the other stays ready.
@@ -603,7 +610,7 @@ fn sync_timer(
     }
 }
 
-fn sync_video_timer(
+fn sync_lazy_timer(
     sleep: std::pin::Pin<&mut tokio::time::Sleep>,
     armed: &mut Option<Instant>,
     target: Option<Instant>,

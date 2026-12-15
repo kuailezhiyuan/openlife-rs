@@ -355,7 +355,8 @@ impl SessionBehavior for ProfileBehavior {
                         detail: TurnDetail::TimeSeconds(0),
                     }));
                 }
-                self.hud = HudState::default();
+                self.hud.clear_route();
+                self.hud.tts_holds_navi = false;
                 actions.push(SessionAction::SetNaviModule(NavigationStatus::Stopped));
                 return actions;
             }

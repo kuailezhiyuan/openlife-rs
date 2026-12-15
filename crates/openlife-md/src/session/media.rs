@@ -2,10 +2,10 @@
 
 use super::{
     audio, outgoing, Context, Encoder, Frame, KeyframeReason, Media, Navi, NowPlaying, Pending,
-    Prompt, Result, Sender, Session, SessionEvent, VideoEncoderState, Voice, WriteCompletion,
-    HEARTBEAT, MEDIA_DATA, MEDIA_INFO, MEDIA_INIT, MEDIA_PAUSE, MEDIA_PROGRESS_BAR,
-    MEDIA_RESUME_PLAY, MEDIA_STOP, MODULE_STATUS, NAVI_TTS_DATA, NAVI_TTS_END, NAVI_TTS_INIT,
-    PROBE_WAIT, TTS_IDLE, VIDEO_DATA, VIDEO_HEARTBEAT, VR_DATA,
+    Prompt, Result, Sender, Session, SessionEvent, Track, VideoEncoderState, Voice,
+    WriteCompletion, HEARTBEAT, MEDIA_DATA, MEDIA_INFO, MEDIA_INIT, MEDIA_PAUSE,
+    MEDIA_PROGRESS_BAR, MEDIA_RESUME_PLAY, MEDIA_STOP, MODULE_STATUS, NAVI_TTS_DATA, NAVI_TTS_END,
+    NAVI_TTS_INIT, PROBE_WAIT, TTS_IDLE, VIDEO_DATA, VIDEO_HEARTBEAT, VR_DATA,
 };
 use openlife_proto::{frame, names, proto};
 use std::time::Duration;
@@ -523,6 +523,23 @@ impl<W: Sender> Session<'_, W> {
 
     /// Filter a fresh copy on every send, including explicit replays.
     pub(super) async fn write_media(&mut self) -> Result<()> {
+        if !self.behavior.filters_media() {
+            let cover = self
+                .art
+                .as_deref()
+                .filter(|v| v.len() <= proto::MAX_ARTWORK)
+                .unwrap_or_default();
+            if self.art_dirty {
+                self.status.artwork_changed(cover.to_vec());
+                self.art_dirty = false;
+            }
+            if !self.subscriptions.media_enabled() || self.track.is_silent() {
+                return Ok(());
+            }
+            let body = encode_media_info(&self.track, cover);
+            return self.send(MEDIA_INFO, &body).await;
+        }
+
         let mut track = self.track.clone();
         let mut art = self.art.clone();
         self.behavior.filter_media(&mut track, &mut art);
@@ -539,27 +556,9 @@ impl<W: Sender> Session<'_, W> {
             return Ok(());
         }
 
-        let song = track.song.as_deref().unwrap_or_default();
-        let artist = track.artist.as_deref().unwrap_or_default();
-        let album = track.album.as_deref().unwrap_or_default();
-        // The source the car is given is a stamp, not the app: see
-        // `proto::media_info`. The size rather than a flag, so this line and the
-        // car's own can be put side by side: the panel takes the picture from
-        // this message and nothing else, so a size that does not match is the
-        // whole difference.
-        //
-        // `debug` rather than `info`: an app that puts its lyrics in the title
-        // has the phone sending a new one per line, so this is per-event detail
-        // however much it looks like one line per song.
-        let source = proto::source_stamp();
-        tracing::debug!(
-            "carlife.msg.send service_type={} source={source} song={song:?} artist={artist:?} \
-             album={album:?} albumArt_kb={:.1} duration={}",
-            names::ServiceType(MEDIA_INFO),
-            cover.len() as f64 / 1024.0,
-            track.duration_s.unwrap_or(0)
-        );
-        let body = proto::media_info(&track, cover, &source);
+        // Send status update before writing to the socket; encode first so
+        // `valid_art` can be moved without an extra `to_vec()`.
+        let body = encode_media_info(&track, cover);
         if !art_matches_self || self.art_dirty {
             self.status.artwork_changed(valid_art.unwrap_or_default());
             self.art_dirty = !art_matches_self;
@@ -607,6 +606,30 @@ impl<W: Sender> Session<'_, W> {
         self.status.with(|s| s.now_playing.progress_ms = Some(ms));
         Ok(())
     }
+}
+
+fn encode_media_info(track: &Track, cover: &[u8]) -> Vec<u8> {
+    let song = track.song.as_deref().unwrap_or_default();
+    let artist = track.artist.as_deref().unwrap_or_default();
+    let album = track.album.as_deref().unwrap_or_default();
+    // The source the car is given is a stamp, not the app: see
+    // `proto::media_info`. The size rather than a flag, so this line and the
+    // car's own can be put side by side: the panel takes the picture from
+    // this message and nothing else, so a size that does not match is the
+    // whole difference.
+    //
+    // `debug` rather than `info`: an app that puts its lyrics in the title
+    // has the phone sending a new one per line, so this is per-event detail
+    // however much it looks like one line per song.
+    let source = proto::source_stamp();
+    tracing::debug!(
+        "carlife.msg.send service_type={} source={source} song={song:?} artist={artist:?} \
+         album={album:?} albumArt_kb={:.1} duration={}",
+        names::ServiceType(MEDIA_INFO),
+        cover.len() as f64 / 1024.0,
+        track.duration_s.unwrap_or(0)
+    );
+    proto::media_info(track, cover, &source)
 }
 
 /// Where the panel's bar belongs at `now`, from what the phone last said.
