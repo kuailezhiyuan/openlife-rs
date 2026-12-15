@@ -10,12 +10,13 @@ use axum::{
     Router,
 };
 use openlife_hu::{
-    usb::{connect_with, connect_with_retry, ReconnectPolicy, UsbConfig},
+    usb::{connect_with, connect_with_retry, AoaIdentity, ReconnectPolicy, UsbConfig},
     Command, Config, Event,
 };
 use openlife_proto::{
-    proto::MobileIdentity, service::*, transport::Transport, Field, Fields, InputEvent,
-    PackedTouch, Point, PointAction, Pointer, TouchAction,
+    frame, names::ServiceType, proto::MobileIdentity, service::*,
+    transport::{Receiver, Sender, Transport},
+    Chunk, Field, Fields, InputEvent, PackedTouch, Point, PointAction, Pointer, TouchAction,
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -36,10 +37,20 @@ enum Target {
     Usb {
         serial: Option<String>,
         allow_aoa_switch: bool,
+        baidu_identity: bool,
         retry: bool,
+        strict_auth: bool,
+        trace: bool,
     },
-    Tcp(IpAddr),
-    Discover,
+    Tcp {
+        ip: IpAddr,
+        strict_auth: bool,
+        trace: bool,
+    },
+    Discover {
+        strict_auth: bool,
+        trace: bool,
+    },
 }
 #[derive(Deserialize)]
 struct Version {
@@ -48,34 +59,63 @@ struct Version {
 
 fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Target> {
     let args: Vec<String> = args.into_iter().collect();
-    match args.first().map(String::as_str) {
+    let mut strict_auth = true;
+    let mut trace = false;
+    let filtered: Vec<&str> = args
+        .iter()
+        .map(String::as_str)
+        .filter(|&arg| match arg {
+            "--lenient-auth" => {
+                strict_auth = false;
+                false
+            }
+            "--trace" => {
+                trace = true;
+                false
+            }
+            _ => true,
+        })
+        .collect();
+    match filtered.first().copied() {
         Some("--usb") => {
             let mut serial = None;
             let mut allow_aoa_switch = false;
+            let mut baidu_identity = false;
             let mut retry = false;
-            for arg in &args[1..] {
-                match arg.as_str() {
+            for &arg in &filtered[1..] {
+                match arg {
                     "--aoa" => allow_aoa_switch = true,
+                    "--aoa-baidu" => {
+                        allow_aoa_switch = true;
+                        baidu_identity = true;
+                    }
                     "--retry" => retry = true,
                     s if !s.starts_with('-') && !s.is_empty() && serial.is_none() => {
                         serial = Some(s.to_owned());
                         allow_aoa_switch = true;
                     }
                     _ => bail!(
-                        "usage: openlife-hu-web (--usb [SERIAL] [--aoa] [--retry] | --host IP | --discover)"
+                        "usage: openlife-hu-web (--usb [SERIAL] [--aoa|--aoa-baidu] [--retry] | --host IP | --discover) [--lenient-auth] [--trace]"
                     ),
                 }
             }
             Ok(Target::Usb {
                 serial,
                 allow_aoa_switch,
+                baidu_identity,
                 retry,
+                strict_auth,
+                trace,
             })
         }
-        Some("--host") if args.len() == 2 => Ok(Target::Tcp(args[1].parse()?)),
-        Some("--discover") if args.len() == 1 => Ok(Target::Discover),
+        Some("--host") if filtered.len() == 2 => Ok(Target::Tcp {
+            ip: filtered[1].parse()?,
+            strict_auth,
+            trace,
+        }),
+        Some("--discover") if filtered.len() == 1 => Ok(Target::Discover { strict_auth, trace }),
         _ => bail!(
-            "usage: openlife-hu-web (--usb [SERIAL] [--aoa] [--retry] | --host IP | --discover)"
+            "usage: openlife-hu-web (--usb [SERIAL] [--aoa|--aoa-baidu] [--retry] | --host IP | --discover) [--lenient-auth] [--trace]"
         ),
     }
 }
@@ -96,7 +136,7 @@ async fn main() -> Result<()> {
     let target = parse_args(std::env::args().skip(1))?;
     let default = match target {
         Target::Usb { .. } => "2.0",
-        Target::Tcp(_) | Target::Discover => "4.2",
+        Target::Tcp { .. } | Target::Discover { .. } => "4.2",
     };
     let page = include_str!("../index.html").replace("__DEFAULT_VERSION__", default);
     let app = Router::new()
@@ -148,9 +188,19 @@ async fn connect(ws: &mut WebSocket, target: &Mutex<Target>, version: (i32, i32)
     let target = timeout(Duration::from_secs(2), target.lock())
         .await
         .context("设备被其他页面占用")?;
+    let (strict_auth, trace) = match &*target {
+        Target::Usb {
+            strict_auth, trace, ..
+        }
+        | Target::Tcp {
+            strict_auth, trace, ..
+        }
+        | Target::Discover { strict_auth, trace } => (*strict_auth, *trace),
+    };
     let config = Config {
         version,
         resume_usb: matches!(*target, Target::Usb { .. }),
+        strict_auth,
         features: &[("MULTI_TOUCH", 1), ("CONTENT_ENCRYPTION", 0)],
         ..Config::default()
     };
@@ -159,11 +209,18 @@ async fn connect(ws: &mut WebSocket, target: &Mutex<Target>, version: (i32, i32)
         Target::Usb {
             serial,
             allow_aoa_switch,
+            baidu_identity,
             retry,
+            ..
         } => {
             let usb_config = UsbConfig {
                 serial: serial.clone(),
                 allow_aoa_switch: *allow_aoa_switch,
+                identity: if *baidu_identity {
+                    AoaIdentity::baidu()
+                } else {
+                    AoaIdentity::default()
+                },
                 ..UsbConfig::default()
             };
             let transport = if *retry {
@@ -175,30 +232,129 @@ async fn connect(ws: &mut WebSocket, target: &Mutex<Target>, version: (i32, i32)
             } else {
                 connect_with(usb_config).await?
             };
-            bridge(ws, transport, config).await
+            bridge(ws, TracingTransport::new(transport, trace), config).await
         }
-        Target::Tcp(ip) => {
-            bridge(
-                ws,
+        Target::Tcp { ip, .. } => {
+            let transport =
                 openlife_tcp::connect(openlife_tcp::default_addresses(*ip), Duration::from_secs(5))
-                    .await?,
-                config,
-            )
-            .await
+                    .await?;
+            bridge(ws, TracingTransport::new(transport, trace), config).await
         }
-        Target::Discover => {
+        Target::Discover { .. } => {
             let ip = timeout(Duration::from_secs(10), discover_host())
                 .await
                 .context("no CarlifeHost beacon on UDP 7999")??;
             eprintln!("Discovered CarLife host at {ip}");
-            bridge(
-                ws,
+            let transport =
                 openlife_tcp::connect(openlife_tcp::default_addresses(ip), Duration::from_secs(5))
-                    .await?,
-                config,
-            )
-            .await
+                    .await?;
+            bridge(ws, TracingTransport::new(transport, trace), config).await
         }
+    }
+}
+
+struct TracingTransport<T> {
+    inner: T,
+    enabled: bool,
+}
+
+impl<T> TracingTransport<T> {
+    fn new(inner: T, enabled: bool) -> Self {
+        Self { inner, enabled }
+    }
+}
+
+struct TracingRx<R> {
+    inner: R,
+    enabled: bool,
+}
+
+struct TracingTx<S> {
+    inner: S,
+    enabled: bool,
+}
+
+impl<T: Transport> Transport for TracingTransport<T> {
+    type Rx = TracingRx<T::Rx>;
+    type Tx = TracingTx<T::Tx>;
+
+    fn split(self) -> (Self::Rx, Self::Tx) {
+        let (rx, tx) = self.inner.split();
+        (
+            TracingRx {
+                inner: rx,
+                enabled: self.enabled,
+            },
+            TracingTx {
+                inner: tx,
+                enabled: self.enabled,
+            },
+        )
+    }
+}
+
+impl<R: Receiver> Receiver for TracingRx<R> {
+    async fn recv(&mut self) -> io::Result<Option<Chunk>> {
+        let res = self.inner.recv().await;
+        if self.enabled {
+            if let Ok(Some(ref chunk)) = res {
+                if let Some(msg) = frame::decode(chunk.channel, &chunk.body) {
+                    if !matches!(
+                        msg.service_type,
+                        VIDEO_DATA
+                            | VIDEO_HEARTBEAT
+                            | MEDIA_DATA
+                            | NAVI_TTS_DATA
+                            | VR_DATA
+                            | VR_MIC_DATA
+                    ) {
+                        let preview = &msg.body[..msg.body.len().min(64)];
+                        eprintln!(
+                            "[RX] ch={} svc={} len={} ts={:?} body={preview:02x?}",
+                            chunk.channel,
+                            ServiceType(msg.service_type),
+                            msg.body.len(),
+                            msg.timestamp_ms,
+                        );
+                    }
+                }
+            }
+        }
+        res
+    }
+}
+
+impl<S: Sender> Sender for TracingTx<S> {
+    async fn send(&mut self, chunk: Chunk) -> io::Result<()> {
+        if self.enabled {
+            if let Some(msg) = frame::decode(chunk.channel, &chunk.body) {
+                if msg.service_type != VIDEO_HEARTBEAT {
+                    eprintln!(
+                        "[TX] ch={} svc={} len={}",
+                        chunk.channel,
+                        ServiceType(msg.service_type),
+                        msg.body.len()
+                    );
+                }
+            }
+        }
+        self.inner.send(chunk).await
+    }
+
+    async fn send_confirmed(&mut self, chunk: Chunk) -> io::Result<()> {
+        if self.enabled {
+            if let Some(msg) = frame::decode(chunk.channel, &chunk.body) {
+                if msg.service_type != VIDEO_HEARTBEAT {
+                    eprintln!(
+                        "[TX_CONFIRMED] ch={} svc={} len={}",
+                        chunk.channel,
+                        ServiceType(msg.service_type),
+                        msg.body.len()
+                    );
+                }
+            }
+        }
+        self.inner.send_confirmed(chunk).await
     }
 }
 

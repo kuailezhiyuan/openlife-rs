@@ -10,6 +10,29 @@ pub struct UsbDeviceCandidate {
     pub bus: u8,
     pub address: u8,
     pub serial: Option<String>,
+    pub interface_classes: Vec<u8>,
+}
+
+fn is_peripheral_only(device: &UsbDeviceCandidate) -> bool {
+    !device.interface_classes.is_empty()
+        && device
+            .interface_classes
+            .iter()
+            .all(|c| matches!(c, 0x01 | 0x03 | 0x07 | 0x09 | 0x0e))
+}
+
+fn describe_candidates(devices: &[UsbDeviceCandidate], indices: &[usize]) -> String {
+    indices
+        .iter()
+        .map(|&i| {
+            let d = &devices[i];
+            match d.serial.as_deref() {
+                Some(s) => format!("{:04x}:{:04x} (serial={s})", d.vid, d.pid),
+                None => format!("{:04x}:{:04x} (bus={} addr={})", d.vid, d.pid, d.bus, d.address),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// Filter controlling which USB device may be selected and switched to AOA.
@@ -41,6 +64,8 @@ pub fn select_device(devices: &[UsbDeviceCandidate], filter: &UsbFilter) -> Resu
             if dev.serial.as_deref() != Some(expected) {
                 continue;
             }
+        } else if !is_accessory(dev.vid, dev.pid) && is_peripheral_only(dev) {
+            continue;
         }
         if is_accessory(dev.vid, dev.pid) {
             accessory_matches.push(index);
@@ -52,7 +77,8 @@ pub fn select_device(devices: &[UsbDeviceCandidate], filter: &UsbFilter) -> Resu
     let chosen = if !accessory_matches.is_empty() {
         ensure!(
             accessory_matches.len() == 1,
-            "multiple USB accessories match, specify a unique serial"
+            "multiple USB accessories match ({}), specify a unique serial",
+            describe_candidates(devices, &accessory_matches)
         );
         DeviceMatch {
             index: accessory_matches[0],
@@ -61,7 +87,8 @@ pub fn select_device(devices: &[UsbDeviceCandidate], filter: &UsbFilter) -> Resu
     } else if !switch_matches.is_empty() {
         ensure!(
             switch_matches.len() == 1,
-            "multiple USB devices match for AOA switch, specify a unique serial"
+            "multiple USB devices match for AOA switch ({}), specify a unique serial",
+            describe_candidates(devices, &switch_matches)
         );
         DeviceMatch {
             index: switch_matches[0],

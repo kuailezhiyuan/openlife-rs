@@ -17,6 +17,20 @@ fn dev(vid: u16, pid: u16, device_class: u8, serial: Option<&str>) -> UsbDeviceC
         bus: 1,
         address: 2,
         serial: serial.map(str::to_owned),
+        interface_classes: Vec::new(),
+    }
+}
+
+fn dev_with_classes(
+    vid: u16,
+    pid: u16,
+    device_class: u8,
+    serial: Option<&str>,
+    interface_classes: &[u8],
+) -> UsbDeviceCandidate {
+    UsbDeviceCandidate {
+        interface_classes: interface_classes.to_vec(),
+        ..dev(vid, pid, device_class, serial)
     }
 }
 
@@ -44,14 +58,37 @@ fn select_device_handles_multi_device_and_serial_disambiguation() {
         dev(0x2717, 0xff48, 0x00, Some("XIAOMI-1")),
         dev(0x18d1, 0x4ee7, 0x00, Some("PIXEL-2")),
     ];
-    assert!(select_device(
+    let err = select_device(
         &devices,
         &UsbFilter {
             serial: None,
             allow_aoa_switch: true,
-        }
+        },
     )
-    .is_err());
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("2717:ff48 (serial=XIAOMI-1)"));
+    assert!(err.contains("18d1:4ee7 (serial=PIXEL-2)"));
+
+    let with_peripherals = vec![
+        dev_with_classes(0x24ae, 0x2013, 0x00, None, &[0x03]), // HID mouse/keyboard
+        dev_with_classes(0x041e, 0x327c, 0xef, None, &[0x01, 0x03]), // USB audio speaker + HID
+        dev_with_classes(0x1d6b, 0x0104, 0xef, Some("LynxAir-1"), &[0xff]), // CarLife box
+    ];
+    assert_eq!(
+        select_device(
+            &with_peripherals,
+            &UsbFilter {
+                serial: None,
+                allow_aoa_switch: true,
+            },
+        )
+        .unwrap(),
+        DeviceMatch {
+            index: 2,
+            needs_aoa_switch: true,
+        }
+    );
 
     assert_eq!(
         select_device(
@@ -197,6 +234,11 @@ fn aoa_request_sends_six_identity_strings_and_rejects_version_zero() {
     assert_eq!(ok.sent.borrow().len(), 6);
     assert_eq!(ok.sent.borrow()[1], (1, "CarLife".to_owned()));
     assert!(*ok.started.borrow());
+
+    let baidu = AoaIdentity::baidu();
+    assert_eq!(baidu.manufacturer, "Baidu");
+    assert_eq!(baidu.model, "CarLife");
+    assert_eq!(baidu.version, "1.0");
 }
 
 #[tokio::test]

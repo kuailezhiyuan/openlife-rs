@@ -68,7 +68,26 @@ fn parses_usb_aoa_retry_and_discover_args() {
         Target::Usb {
             serial: None,
             allow_aoa_switch: true,
+            baidu_identity: false,
             retry: true,
+            strict_auth: true,
+            trace: false,
+        }
+    );
+    assert_eq!(
+        parse_args(
+            ["--usb", "--aoa-baidu", "--lenient-auth", "--trace"]
+                .into_iter()
+                .map(String::from)
+        )
+        .unwrap(),
+        Target::Usb {
+            serial: None,
+            allow_aoa_switch: true,
+            baidu_identity: true,
+            retry: false,
+            strict_auth: false,
+            trace: true,
         }
     );
     assert_eq!(
@@ -76,12 +95,18 @@ fn parses_usb_aoa_retry_and_discover_args() {
         Target::Usb {
             serial: Some("ABC123".into()),
             allow_aoa_switch: true,
+            baidu_identity: false,
             retry: false,
+            strict_auth: true,
+            trace: false,
         }
     );
     assert_eq!(
         parse_args(["--discover"].into_iter().map(String::from)).unwrap(),
-        Target::Discover
+        Target::Discover {
+            strict_auth: true,
+            trace: false,
+        }
     );
     assert!(parse_args(["--host"].into_iter().map(String::from)).is_err());
 }

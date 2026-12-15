@@ -74,7 +74,9 @@ impl<F> Session<'_, F> {
                 let expected = auth::answer_md5_v2(&mobile, &nonce);
                 let after = if !legal {
                     After::Reject("missing MD_AUTHEN_RESULT during challenge")
-                } else if proto::decode_authen_response(body) != Some(expected.as_str()) {
+                } else if self.config.strict_auth
+                    && proto::decode_authen_response(body) != Some(expected.as_str())
+                {
                     After::Reject("invalid MD challenge response")
                 } else {
                     After::Sent

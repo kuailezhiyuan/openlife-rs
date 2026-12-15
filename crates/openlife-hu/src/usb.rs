@@ -149,6 +149,15 @@ fn scan_candidates(allow_switch: bool) -> Result<Vec<ScannedDevice>> {
         } else {
             None
         };
+        let interface_classes = device
+            .active_config_descriptor()
+            .or_else(|_| device.config_descriptor(0))
+            .map(|cfg| {
+                cfg.interfaces()
+                    .flat_map(|iface| iface.descriptors().map(|alt| alt.class_code()))
+                    .collect()
+            })
+            .unwrap_or_default();
         out.push(ScannedDevice {
             info: UsbDeviceCandidate {
                 vid: desc.vendor_id(),
@@ -157,6 +166,7 @@ fn scan_candidates(allow_switch: bool) -> Result<Vec<ScannedDevice>> {
                 bus: device.bus_number(),
                 address: device.address(),
                 serial,
+                interface_classes,
             },
             handle,
         });

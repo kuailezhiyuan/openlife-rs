@@ -16,6 +16,9 @@ pub struct Config<'a> {
     pub video: VideoEncoderInfo,
     /// Retry VERSION once after PAUSE on a persistent USB session.
     pub resume_usb: bool,
+    /// Require a valid MD5 v2 challenge response from the mobile device.
+    /// Set to `false` for aftermarket conversion boxes that echo the challenge.
+    pub strict_auth: bool,
     pub timeout: Duration,
 }
 
@@ -38,6 +41,7 @@ impl Default for Config<'_> {
                 frame_rate: 30,
             },
             resume_usb: false,
+            strict_auth: true,
             timeout: Duration::from_secs(10),
         }
     }
