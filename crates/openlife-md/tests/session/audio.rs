@@ -1,3 +1,4 @@
+mod assistant;
 mod calls;
 mod independent;
 
@@ -70,6 +71,7 @@ struct Host {
     states: Mutex<Vec<crate::SessionState>>,
     releases: Mutex<usize>,
     calls: Mutex<Vec<Option<CallMode>>>,
+    turns: Mutex<Vec<Option<crate::AssistantState>>>,
     call_modes: Arc<Mutex<VecDeque<CallMode>>>,
     assistant: Option<AssistantFn>,
 }
@@ -95,6 +97,9 @@ impl Delegate for Host {
     }
     fn call_changed(&self, mode: Option<CallMode>) {
         self.calls.lock().unwrap().push(mode);
+    }
+    fn assistant_changed(&self, state: Option<crate::AssistantState>) {
+        self.turns.lock().unwrap().push(state);
     }
     fn voice_released(&self) {
         *self.releases.lock().unwrap() += 1;
@@ -217,6 +222,7 @@ async fn invalid_formats_and_oversized_pcm_do_not_abort_later_commands() {
         }],
         Data { timestamp_ms, data } => vec![VrData { timestamp_ms, data }],
         End => vec![VrStop],
+        _ => unreachable!("only VR intents reach the profile"),
     })
     .connect(65536, |mut car, session, _| async move {
         car.introduce("20062100").await;
@@ -242,6 +248,7 @@ async fn mic_end_leaves_the_vr_module_running_until_explicitly_stopped() {
         Reply => vec![SetVrModule(VrStatus::Running)],
         Data { .. } => vec![MicEnd],
         End => vec![SetVrModule(VrStatus::Idle)],
+        _ => unreachable!("only VR intents reach the profile"),
     })
     .connect(frame::OUTER_HEAD, |mut car, audio, mic| async move {
         car.greet(1).await;

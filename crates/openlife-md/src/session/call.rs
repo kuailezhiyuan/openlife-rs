@@ -1,6 +1,6 @@
 //! Call routing and ordered writes. The session owns the FIFO and write completions.
 use super::behavior::SessionEvent;
-use super::voice::{AfterWrite, AssistantCommand, AudioCommand, VrStatus};
+use super::voice::{AfterWrite, AudioCommand, VrStatus};
 use super::{proto, Prompt, Session};
 use crate::frame;
 use crate::service::{MEDIA_DATA, MEDIA_INIT, MEDIA_STOP, NAVI_TTS_DATA};
@@ -48,6 +48,11 @@ pub enum CallCommand {
     Start {
         microphone: bool,
     },
+    /// Override the profile's [CallMode] for this call only.
+    StartWithMode {
+        mode: CallMode,
+        microphone: bool,
+    },
     /// Change recorder demand while keeping the same player and module state.
     Microphone(bool),
     /// One or more complete PCM16LE frames in [CallMode::playback_format].
@@ -56,6 +61,17 @@ pub enum CallCommand {
         data: Vec<u8>,
     },
     End,
+}
+
+impl CallCommand {
+    /// Use the profile's mode when `mode` is `None`. Request the microphone
+    /// only when the host recorder has requested capture.
+    pub fn start(mode: Option<CallMode>, microphone: bool) -> Self {
+        match mode {
+            Some(mode) => Self::StartWithMode { mode, microphone },
+            None => Self::Start { microphone },
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -201,7 +217,7 @@ impl Calls {
 
 // A competing producer can keep sending. Discard only the bounded backlog
 // from before release, then tell the host it can start a fresh stream.
-fn discard<T>(rx: &mut Option<mpsc::Receiver<T>>) {
+pub(super) fn discard<T>(rx: &mut Option<mpsc::Receiver<T>>) {
     if let Some(rx) = rx {
         for _ in 0..rx.len() {
             rx.try_recv().expect("session is the only receiver");
@@ -215,18 +231,18 @@ impl<W: Sender> Session<'_, W> {
         self.ports.delegate.call_changed(mode);
     }
 
-    pub(super) async fn call_command(
-        &mut self,
-        command: CallCommand,
-        assistant_active: &mut bool,
-    ) -> Result<()> {
+    pub(super) async fn call_command(&mut self, command: CallCommand) -> Result<()> {
         match command {
-            CallCommand::Start { microphone } => {
+            CallCommand::Start { microphone } | CallCommand::StartWithMode { microphone, .. } => {
                 if self.calls.active.is_some() {
                     tracing::debug!("carlife.call_start_ignored reason=already_active");
                     return Ok(());
                 }
-                let mode = self.behavior.call_mode();
+                let mode = if let CallCommand::StartWithMode { mode, .. } = command {
+                    mode
+                } else {
+                    self.behavior.call_mode()
+                };
                 let (call, steps) = Call::new(mode, microphone);
                 self.calls.active = Some(call);
                 self.notify_call_changed(Some(mode));
@@ -235,10 +251,7 @@ impl<W: Sender> Session<'_, W> {
                 }
                 // Retire the previous owner through its own termination path.
                 // In particular a Siri reply owes VR_STOP before VR_IDLE.
-                if std::mem::take(assistant_active) {
-                    let end = self.behavior.assistant(AssistantCommand::End);
-                    self.start_audio(end).await?;
-                }
+                self.release_speech().await?;
                 if self.media_format.take().is_some() || self.media_streaming {
                     self.media_streaming = false;
                     self.calls.steps.push_back(Step::MediaStop);

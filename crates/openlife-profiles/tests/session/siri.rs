@@ -316,3 +316,103 @@ async fn after_cancellation_late_reply_pcm_is_discarded_and_calls_remain_duplex(
     )
     .await;
 }
+
+#[tokio::test(start_paused = true)]
+async fn explicit_default_preserves_direct_reply_and_honda_relisten_order() {
+    replay("20772104", |mut hu, session, _| async move {
+        for cmd in [
+            Start {
+                mode: None,
+                microphone: false,
+            },
+            Reply,
+            Microphone(true),
+            Reply,
+            ReplyEnded,
+            End,
+        ] {
+            session.send(Assistant(cmd)).await.unwrap();
+        }
+        status(&mut hu, 1).await;
+        reply(&mut hu).await;
+        stop(&mut hu).await;
+        start(&mut hu).await;
+        reply(&mut hu).await;
+        stop(&mut hu).await;
+        sync_input(&mut hu).await;
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn tts_reply_reopens_after_idle_and_releases_only_its_own_navi_before_capture() {
+    use openlife_md::AssistantMode::TtsHalfDuplex;
+    for route in [false, true] {
+        replay("20772104", |mut hu, session, host| async move {
+            let navi = |state| proto::module_status(proto::NAVI_MODULE, state);
+            if route {
+                session
+                    .send(HostCommand::Navigation(HostNavigation::RouteStarted(
+                        RouteId(1),
+                    )))
+                    .await
+                    .unwrap();
+                assert_eq!(expect(&mut hu, MODULE_STATUS).await, navi(1));
+            }
+            for cmd in [
+                Start {
+                    mode: Some(TtsHalfDuplex),
+                    microphone: true,
+                },
+                ReplyAt { rate: 24_000 },
+            ] {
+                session.send(Assistant(cmd)).await.unwrap();
+            }
+            start(&mut hu).await;
+            expect(&mut hu, MIC_RECORD_END).await;
+            status(&mut hu, 0).await;
+            mic_block(&mut hu, &[1, 2]).await;
+            assert!(host.mic.lock().unwrap().is_empty());
+            for timestamp_ms in [0, 900] {
+                session
+                    .send(Assistant(Data {
+                        timestamp_ms,
+                        data: vec![5, 6],
+                    }))
+                    .await
+                    .unwrap();
+                if !route {
+                    assert_eq!(expect(&mut hu, MODULE_STATUS).await, navi(1));
+                }
+                assert_eq!(
+                    expect(&mut hu, NAVI_TTS_INIT).await,
+                    proto::media_init(24_000, 1)
+                );
+                assert_eq!(expect(&mut hu, NAVI_TTS_DATA).await, [5, 6]);
+                let last = tokio::time::Instant::now();
+                if timestamp_ms != 0 {
+                    session.send(Assistant(Microphone(true))).await.unwrap();
+                }
+                expect(&mut hu, NAVI_TTS_END).await;
+                assert_eq!(
+                    last.elapsed(),
+                    Duration::from_millis(if timestamp_ms == 0 { 700 } else { 0 })
+                );
+                if !route {
+                    assert_eq!(expect(&mut hu, MODULE_STATUS).await, navi(0));
+                }
+                if timestamp_ms == 0 {
+                    advance(Duration::from_millis(200)).await;
+                }
+            }
+            start(&mut hu).await;
+            mic_block(&mut hu, &[3, 4]).await;
+            assert_eq!(*host.mic.lock().unwrap(), [3, 4]);
+            session.send(Assistant(End)).await.unwrap();
+            expect(&mut hu, MIC_RECORD_END).await;
+            status(&mut hu, 0).await;
+            sync_input(&mut hu).await;
+        })
+        .await;
+    }
+}

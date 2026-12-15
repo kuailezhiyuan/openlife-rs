@@ -5,18 +5,31 @@ use anyhow::Result;
 use openlife_proto::transport::Sender;
 
 /// Explicit assistant intent from the host. A wake key alone never selects a direction.
-/// The standard assistant alternates capture and playback. For phone calls
-/// use [crate::CallCommand] to select playback and capture together.
+/// Use Start to select a mode, or Listen/Reply directly for profile VR behavior.
 #[derive(Debug, PartialEq, Eq)]
 pub enum AssistantCommand {
+    /// Select a mode for this turn. None uses the profile default.
+    Start {
+        mode: Option<crate::AssistantMode>,
+        microphone: bool,
+    },
+    /// Change capture demand during an explicit turn.
+    Microphone(bool),
     Listen,
     /// Begin a reply, including a direct answer without a prior Listen.
     Reply,
-    /// 16 kHz mono PCM16LE, with a timestamp relative to the reply.
+    /// Begin a TTS reply at a specific sample rate in Hz.
+    ReplyAt {
+        rate: u32,
+    },
+    /// Mono PCM16LE at 16 kHz or the rate given to ReplyAt.
+    /// The timestamp is relative to the reply.
     Data {
         timestamp_ms: u32,
         data: Vec<u8>,
     },
+    /// Stop only this reply. An explicit turn may contain several replies.
+    ReplyEnded,
     /// Finish or cancel the current turn.
     End,
 }
@@ -75,6 +88,8 @@ pub(super) enum MicOwner {
 pub(super) enum AfterWrite {
     Done,
     Recording(bool),
+    VrPlayback(Option<u32>),
+    PromptPcm,
     ReportVr(VrStatus),
     VoiceReleased,
 }
@@ -135,7 +150,7 @@ impl<W: Sender> Session<'_, W> {
                     VR_INIT,
                     0,
                     &proto::media_init(rate, channels),
-                    AfterWrite::Done,
+                    AfterWrite::VrPlayback(Some(rate)),
                 )
                 .await?
             }
@@ -143,7 +158,10 @@ impl<W: Sender> Session<'_, W> {
                 self.start_write(VR_DATA, timestamp_ms, &data, AfterWrite::Done)
                     .await?
             }
-            VrStop => self.start_write(VR_STOP, 0, &[], AfterWrite::Done).await?,
+            VrStop => {
+                self.start_write(VR_STOP, 0, &[], AfterWrite::VrPlayback(None))
+                    .await?
+            }
         };
         self.writes.audio = Some(write);
         Ok(())
@@ -156,9 +174,9 @@ impl<W: Sender> Session<'_, W> {
                 self.recording = on.then(|| self.mic_owner());
                 self.notify_state_changed();
             }
-            AfterWrite::VoiceReleased => {
-                self.ports.delegate.voice_released();
-            }
+            AfterWrite::PromptPcm => self.arm_prompt_timeout(),
+            AfterWrite::VrPlayback(rate) => self.speech.vr_playback_written(rate),
+            AfterWrite::VoiceReleased => self.voice_released(),
             AfterWrite::ReportVr(status) => {
                 return self
                     .audio_command(AudioCommand::ReportVrModule(status))

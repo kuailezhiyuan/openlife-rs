@@ -26,6 +26,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 
+pub(crate) mod assistant;
 pub(crate) mod behavior;
 pub(crate) mod call;
 mod gps;
@@ -210,6 +211,7 @@ struct Session<'a, W: Sender> {
     host_rx: mpsc::Receiver<HostCommand>,
     writes: Writes,
     calls: Calls,
+    speech: assistant::Speech,
     streaming: watch::Receiver<bool>,
     feeds: Option<Feeds<'a>>,
     subscriptions: subscriptions::State,

@@ -7,6 +7,7 @@ use openlife_proto::transport::Sender;
 use tokio::time::Instant;
 
 use super::behavior::SessionEvent;
+use super::voice::AfterWrite;
 use super::{Prompt, Session, TTS_IDLE};
 use crate::proto;
 
@@ -42,18 +43,34 @@ impl<W: Sender> Session<'_, W> {
             return Ok(());
         };
         let (timestamp_ms, data) = (*timestamp_ms, std::mem::take(data));
-        let (rate, channels) = self.navi_format.unwrap_or((16_000, 1));
+        let (rate, channels) = self
+            .speech
+            .tts_rate()
+            .map(|rate| (rate, 1))
+            .or(self.navi_format)
+            .unwrap_or((16_000, 1));
         self.send(NAVI_TTS_INIT, &proto::media_init(rate, channels))
             .await?;
         self.prompt_pcm(timestamp_ms, &data).await
     }
 
     async fn prompt_pcm(&mut self, timestamp_ms: u32, data: &[u8]) -> Result<()> {
-        self.send_frame(NAVI_TTS_DATA, timestamp_ms, data).await?;
+        if self.speech.tts_rate().is_some() {
+            self.writes.audio = Some(
+                self.start_write(NAVI_TTS_DATA, timestamp_ms, data, AfterWrite::PromptPcm)
+                    .await?,
+            );
+        } else {
+            self.send_frame(NAVI_TTS_DATA, timestamp_ms, data).await?;
+            self.arm_prompt_timeout();
+        }
+        Ok(())
+    }
+
+    pub(super) fn arm_prompt_timeout(&mut self) {
         self.prompt = Prompt::Playing {
             deadline: Instant::now() + TTS_IDLE,
         };
-        Ok(())
     }
 
     pub(super) async fn close_navi(&mut self) -> Result<()> {

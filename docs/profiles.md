@@ -110,7 +110,9 @@ CarLife 车机在握手阶段会发送 `HU_INFO` 与 `HU_STATISTIC_INFO`。由�
 | `media_max_age` | `Option<Duration>` | `None` | `Some(300ms)` | `media_max_age()` | 过期丢弃超过 300 ms 的排队音乐 PCM（`Format` 与 `Ended` 永不过期），并开启 PCM 本地写确认 |
 | `duplicate_down_window` | `Option<Duration>` | `None` | `Some(150ms)` | `accept_input()` | 未抬起时过滤 150 ms 内同坐标单指重复 `DOWN`（过滤后 `Delegate::event` 仍可观察原始事件） |
 | `hud` | `Option<Hud>` | `None` | `Some(1s, 2s)` | `tts_requires_navi()`, `on_event()`, `next_deadline()` | 启用 HUD 协调：首次 `SHOW` 前补一次 `NAVI=1`；同向同路名且距离未反增 ≥40 m 时按 `update_interval` (1s) 合并；无更新时按 `keepalive_interval` (2s) 周期 `UPDATE` 保活；`TurnPending` 保留屏幕显示但暂停刷新；路线结束立即 `action=3 → NAVI=2`，Ch4 播完不再补 `0`；路名按 24 显示格 / 14 码点 / 31 字节裁剪补空格，空路名补中文 |
-| `siri_half_duplex` | `bool` | `false` | `true` | `assistant()`, `module_command()`, `accept_module_command()`, `accept_input()`, `vr_running_reported()` | 启用 Ch5 半双工 Siri（`Listen` 报 `VR=1 → MIC_START`，`Reply` 报 `MIC_END → VR_INIT`，`End` 报收尾与 `VR=0`）；将 Ch1 `VR=1` 映射为 `Command::Siri`；1500 ms VR 回声抑制 + 500 ms 语音键跨通道防抖；Ch5 普通双向通话不受影响 |
+| `assistant_mode` | `AssistantMode` | `VrHalfDuplex` | 继承默认 | `assistant_mode()` | 显式助手轮次在 `Start` 时选定模式，宿主可用 `Some(mode)` 覆盖本轮 |
+| `call_mode` | `CallMode` | `DownlinkOnly` | 继承默认 | `call_mode()` | `CallCommand::start(None, microphone)` 使用车型默认模式，指定模式仅影响当前通话 |
+| `siri_half_duplex` | `bool` | `false` | `true` | `assistant()`, `module_command()`, `accept_module_command()`, `accept_input()`, `vr_running_reported()` | 使用本田 Ch5 半双工 Siri 包序（`Listen` 报 `VR=1 → MIC_START`，`Reply` 报 `MIC_END → VR_INIT`，`End` 报收尾与 `VR=0`）；将 Ch1 `VR=1` 映射为 `Command::Siri`；1500 ms VR 回声抑制 + 500 ms 语音键跨通道防抖；Ch5 普通双向通话不受影响 |
 | `bluetooth_music`（运行态） | `bool` | 初始 `false` | 可由 `.with_bluetooth_music()` 或 `AUDIO_TRANSMISSION_MODE=1` 置 `true` | `feature_configs()`, `carlife_music()` | 与 `20772104` 组合时关闭 CarLife 音乐通道：初始/控制 `MUSIC` 均回 `0` 且不发 `Play`/`Pause`，Ch3 静音；Ch6 播放硬键与歌曲元数据订阅不受影响 |
 
 ### 3.2 当前实现中仍绑定本田的四处细节（扩展前必读）

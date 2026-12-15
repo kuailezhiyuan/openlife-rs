@@ -222,10 +222,14 @@ async fn run_example() -> anyhow::Result<()> {
    - `navigation = true`：响应模块 `0` 查询；仅在车机订阅处于激活状态时下发 `NEXT_TURN`。
    - `media = false`（默认）：保留原有非订阅模式，可直接主动推送 `MEDIA_INFO` 与进度条且不受 `HU_DATA_SUBSCRIBE_STOP(2)` 关闭。
    - `media = true`：响应模块 `2` 查询，并在首次 `START` 前保持静默、仅在激活期间下发歌曲与进度。
-2. **控制队列 vs 媒体队列的职责划分**：
-   - **`SessionHandle`（容量 `8` 的有界 FIFO）**：用于发送 `HostCommand::Navigation`（含 `RouteStarted`、`TurnChanged`、`TurnPending`、`TurnHidden`、`RouteEnded`、`SourceChanged`）、`HostCommand::Assistant`（`Listen`、`Reply`、`Data`、`End`）以及 `HostCommand::Audio`。其中 `Navigation` 与 `Assistant` 会等待 `MD_INFO` 及 500 ms 初始模块列表发出后才释放，`Audio` 等待 `MD_INFO`。
+2. **控制队列与媒体队列**
+   - `SessionHandle` 的 FIFO 容量为 8。`HostCommand::Navigation`、`Assistant`、`Microphone` 和 `Call` 在 `MD_INFO` 和初始模块列表发出后按序执行。发送成功仅表示入队。
    - **`Outlet::sink()`**：用于推入高频媒体与状态流——`video`/`submit_video`（默认 8 帧，优先保留关键帧）、`media`（28 帧 + 2 个控制预留槽，防止 `Format`/`Ended` 被满队列 PCM 挤掉）、`navi`（8 帧 + 2 个控制预留槽，空闲 `700 ms` 自动发 `NAVI_TTS_END`）、`voice`（8 帧，用于双向通话，无空闲超时）、`playing`（8 帧，封面限制 `MAX_ARTWORK` = 30 KiB）以及 `stream(bool)`（切换视频源时清理待发帧并推进代次）。
-3. **语音通路互斥**：同一条连接上发送首条 `HostCommand::Audio` 或使用 `HostCommand::Assistant` 时，会话接管语音控制；**切勿在同一连接混用 `HostCommand::Audio` 与 `Outlet::voice`**。普通双向通话请走 `Outlet::voice`，需要按轮次控制听/说切换的语音助手请走 `HostCommand::Assistant`。
+3. **语音控制**由宿主发送意图，OpenLife 负责通道写序。回调表示本地写入完成，车机是否实际播放仍需实测。
+   - 助手通过 `HostCommand::Assistant` 发送 `AssistantCommand::Start { mode, microphone }`。`None` 采用车型默认模式，`Some(mode)` 仅覆盖本轮。可选 `VrHalfDuplex`、`TtsHalfDuplex` 和 `VrFullDuplex`。前两种在回复前关闭录音，重新请求收音时先停止回复。第三种允许独立控制两路，车机仍可能在录音时静音。
+   - `Microphone(bool)` 控制本轮收音。`Reply` 后按 16 kHz 单声道 PCM16LE 发送 `Data { timestamp_ms, data }`。TTS 模式可用 `ReplyAt { rate }` 指定采样率，第一帧开启 Ch4，静默 700 ms 后结束播放，后续数据可在同段内续播。`ReplyEnded` 结束单段，`End` 结束整轮。旧的 `Listen → Reply → Data → End` 仍可直接使用。
+   - `Delegate::assistant_changed` 报告显式轮次的实际模式和收放状态。结束或被非静音通话接管后，等 `None` 再恢复普通语音和播报。独立录音用 `HostCommand::Microphone(bool)`，可与普通导航播报共用，关闭后等 `voice_released`。
+   - 通话使用 `HostCommand::Call(CallCommand::start(mode, microphone))`。`None` 继承车型默认值，`Some(mode)` 只覆盖这一通。用 `CallCommand::Microphone`、`Pcm`、`End` 驱动通话，按 `CallMode::playback_format()` 提供音频。等 `call_changed(None)` 再恢复普通音频。断线时在 `session(false)` 清空状态。
 4. **会话写入优先级调度**：事件循环优先服务控制通道与本地写入完成确认，其次交替服务 Ch4 播报与 Ch5 语音，最后在 Ch3 音乐与 Ch2 视频之间交替调度，防止大流量视频饿死控制信令或语音播报。
 5. **输入与事件观测**：无论 `SessionBehavior::accept_input` 是否过滤掉某个输入（例如本田的同点重复按下过滤），`Delegate::event(Event::Input(...))` 始终能观察到原始报文。
 

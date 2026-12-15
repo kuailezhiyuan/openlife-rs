@@ -116,12 +116,36 @@ stream is open. Custom behaviors can:
   `next_deadline`. Forward unhandled events to a per-connection
   `StandardBehavior` to retain its default actions.
 
-Keep the `SessionHandle` passed to `Delegate::connected`. Navigation,
-assistant (`HostCommand::Assistant(AssistantCommand)` with `Listen`, `Reply`,
-`Data`, and `End`), and call (`HostCommand::Call(CallCommand)`) commands share
-one bounded FIFO (capacity 8). Use `try_send` in callbacks and `send().await`
-outside the session loop. Success means the command was queued. Navigation,
-assistant, and call commands wait until the initial module list has been sent.
+Keep the `SessionHandle` passed to `Delegate::connected`. Navigation
+(`HostCommand::Navigation`), assistant (`HostCommand::Assistant`), standalone
+microphone (`HostCommand::Microphone(bool)`), and call (`HostCommand::Call`)
+commands share one bounded FIFO (capacity 8) and are exported by `openlife_md`.
+Use `try_send` in callbacks and `send().await` outside the session loop.
+Success means the command was queued. These commands wait until the initial
+module list has been sent.
+
+Send `HostCommand::Assistant(AssistantCommand::Start { mode, microphone })`
+to select a mode for one turn. `None` uses the profile default
+(`VrHalfDuplex` on the built-in profiles). The original `Listen`, `Reply`,
+`Data`, `End` sequence also works without an explicit start.
+
+- `Microphone(bool)` sets capture demand. `Listen` requests capture.
+  In `VrHalfDuplex` and `TtsHalfDuplex`, a reply closes capture and
+  resuming capture stops playback. `VrFullDuplex` allows independent
+  directions, though the car may mute playback while recording.
+- `Reply` selects 16 kHz mono PCM16LE. For `TtsHalfDuplex`, use
+  `ReplyAt { rate }` to select another sample rate. Send
+  `Data { timestamp_ms, data }` with timestamps relative to the reply.
+  The first TTS packet opens Ch4. After 700 ms of silence the player
+  closes and the next packet reopens it.
+- `ReplyEnded` closes one segment. `End` ends the turn.
+  `Delegate::assistant_changed` reports the explicit turn's mode and
+  locally confirmed capture and playback state. Wait for `None` after
+  teardown or non-muted call takeover. Clear state on `session(false)`.
+
+For standalone capture outside an assistant turn or call, send
+`HostCommand::Microphone(bool)`. It works alongside navigation prompts (`Navi`)
+and reports through `Delegate::state_changed` and `Delegate::voice_released`.
 
 The `Outlet` maintains bounded queues for video (8 frames, preserving keyframes),
 music (`Media`, 28 frames + 2 control slots), navigation prompts (`Navi`,
@@ -167,8 +191,9 @@ semantics, and a step-by-step guide to adding new brands or head-unit models.
 ## Call audio
 
 Send `HostCommand::Call` over `SessionHandle` to drive a phone call.
-`CallCommand::Start { microphone }` uses the profile's `SessionBehavior::call_mode()`
-(default `CallMode::DownlinkOnly`).
+`CallCommand::Start { microphone }` and `CallCommand::start(None, microphone)`
+use the profile's `SessionBehavior::call_mode()` (default `CallMode::DownlinkOnly`).
+Use `CallCommand::start(Some(mode), microphone)` to override it for one call.
 
 | Mode | Downlink channel | PCM16LE format | Microphone |
 | --- | --- | --- | --- |
@@ -187,7 +212,8 @@ Clear call state in `Delegate::session(false)` as well, since a disconnect can i
 Non-muted calls take over ordinary media, prompt and voice audio, so wait for `call_changed(None)` before reopening normal streams.
 
 ```rust
-session.send(HostCommand::Call(CallCommand::Start { microphone: false })).await?;
+let start = CallCommand::start(Some(CallMode::TtsMic), false);
+session.send(HostCommand::Call(start)).await?;
 session.send(HostCommand::Call(CallCommand::Microphone(true))).await?;
 session.send(HostCommand::Call(CallCommand::Pcm { timestamp_ms, data })).await?;
 session.send(HostCommand::Call(CallCommand::End)).await?;

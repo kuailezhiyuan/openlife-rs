@@ -219,6 +219,10 @@ impl SessionBehavior for ProfileBehavior {
         !(self.profile.channel == Some(honda::CHANNEL_20772104) && self.bluetooth_music)
     }
 
+    fn assistant_mode(&self) -> crate::AssistantMode {
+        self.profile.assistant_mode
+    }
+
     fn call_mode(&self) -> CallMode {
         self.profile.call_mode
     }

@@ -18,6 +18,7 @@ pub use functionfs::Md;
 pub use link::{Ports, SessionState, Subscriptions};
 pub use openlife_proto::*;
 pub use outlet::{VideoAdmission, VideoQueueLimits, VideoQueueSnapshot};
+pub use session::assistant::{AssistantMode, AssistantState};
 pub use session::behavior::{
     HostCommand, HostNavigation, KeyframeReason, NavigationStatus, RouteId, SessionAction,
     SessionBehavior, SessionEvent, SessionHandle, StandardBehavior, VideoEncoderState,

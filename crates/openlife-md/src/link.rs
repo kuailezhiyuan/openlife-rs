@@ -116,6 +116,10 @@ pub trait Delegate: Send + Sync {
     /// Clear on session(false) too, as a disconnect can interrupt any write.
     fn call_changed(&self, _mode: Option<crate::CallMode>) {}
 
+    /// Explicit turn selection and confirmed local state. None follows the
+    /// last release write. On disconnect clear state in session(false).
+    fn assistant_changed(&self, _state: Option<crate::AssistantState>) {}
+
     /// Called once after a final VR_IDLE in an audio batch is written locally.
     /// A standalone idle report counts even without a preceding VR_RUNNING.
     /// Intermediate reports and handshake snapshots do not trigger this callback.

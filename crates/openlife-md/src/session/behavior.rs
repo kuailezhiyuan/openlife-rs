@@ -141,6 +141,11 @@ pub trait SessionBehavior: Send {
     /// Snapshot any call-specific behavior on admission and clear it after release.
     fn call_changed(&mut self, _mode: Option<crate::CallMode>) {}
 
+    /// Selected once per explicit turn unless the host overrides it.
+    fn assistant_mode(&self) -> crate::AssistantMode {
+        crate::AssistantMode::default()
+    }
+
     /// Expand one assistant intent into ordered, individually confirmed writes.
     fn assistant(&mut self, _command: AssistantCommand) -> Vec<AudioCommand> {
         Vec::new()
@@ -302,7 +307,9 @@ pub enum HostCommand {
     /// A non-muted call owns audio until End has been written. Use one producer
     /// for the call and resume ordinary feeds after Delegate::call_changed(None).
     Call(crate::CallCommand),
-    /// The standard behavior takes over the voice feed until AssistantCommand::End.
+    /// Standalone capture, independent of ordinary navigation prompts.
+    Microphone(bool),
+    /// An explicit turn owns speech playback and capture until End or call takeover.
     Assistant(AssistantCommand),
 }
 

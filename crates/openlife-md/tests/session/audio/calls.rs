@@ -146,6 +146,48 @@ async fn vr_duplex_keeps_recording_separate_from_playback_and_freezes_selection(
 }
 
 #[tokio::test(start_paused = true)]
+async fn explicit_call_mode_is_frozen_until_release_then_uses_the_next_profile_mode() {
+    let host = &Host::with_call_modes([Muted, TtsMic]);
+    host.connect(65536, |mut car, session, _| async move {
+        car.introduce("20062100").await;
+        for command in [
+            Call(C::start(Some(MediaMic), true)),
+            Call(C::start(Some(VrDuplex), false)),
+            pcm(),
+            Call(C::End),
+            Call(C::start(None, false)),
+            pcm(),
+            Call(C::End),
+        ] {
+            session.send(command).await.unwrap();
+        }
+        for service in [
+            MODULE_STATUS,
+            MEDIA_INIT,
+            MIC_RECOG_START,
+            MEDIA_DATA,
+            MIC_RECORD_END,
+            MEDIA_STOP,
+            MODULE_STATUS,
+            MODULE_STATUS,
+            NAVI_TTS_INIT,
+            NAVI_TTS_DATA,
+            NAVI_TTS_END,
+            MODULE_STATUS,
+        ] {
+            car.expect(service).await;
+        }
+        car.expect_silence(Duration::from_millis(10)).await;
+        assert_eq!(
+            *host.calls.lock().unwrap(),
+            [Some(MediaMic), None, Some(TtsMic), None]
+        );
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
 async fn muted_then_automatic_never_request_capture() {
     let host = &Host::with_call_modes([Muted, DownlinkOnly]);
     host.connect(65536, |mut car, session, mic| async move {

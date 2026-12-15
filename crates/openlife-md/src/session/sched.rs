@@ -13,11 +13,11 @@ use openlife_proto::transport::{Receiver, Sender, Transport};
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 
+use super::assistant::Speech;
 use super::behavior::{HostCommand, KeyframeReason, SessionEvent, SessionHandle};
 use super::call::Calls;
 use super::panel::TouchParser;
 use super::subscriptions;
-use super::voice as audio;
 use super::writes::{Pending, Writes};
 use super::{Encoder, Feeds, Prompt, Session, FALLBACK, HEARTBEAT, PROBE_QUIET, PROGRESS_PERIOD};
 use crate::link::{Ports, SessionState};
@@ -74,6 +74,7 @@ pub(crate) async fn serve(
         host_rx,
         writes: Writes::default(),
         calls: Calls::default(),
+        speech: Speech::Free,
         streaming: outlet.streaming(),
         subscriptions: subscriptions::State::new(behavior.subscriptions()),
         behavior,
@@ -154,11 +155,18 @@ pub(crate) async fn serve(
     loop {
         // Continue a call handoff only after the dependent local writes finish.
         // Incoming HU traffic and unrelated lanes still run during TCP stalls.
+        if session.speech.owns_prompt() {
+            session.advance_assistant().await?;
+        }
         if session.calls.pending() {
             session.advance_call().await?;
         }
         let prompt_idle = match session.prompt {
-            Prompt::Playing { deadline } => Some(deadline),
+            Prompt::Playing { deadline }
+                if session.speech.tts_rate().is_none() || session.writes.audio.is_none() =>
+            {
+                Some(deadline)
+            }
             _ => None,
         };
         let modules_due = session.modules_due.as_ref().map(|(at, _)| *at);
@@ -214,37 +222,28 @@ pub(crate) async fn serve(
                 Either::Left(None) => return Ok(()),
                 Either::Right(command) => {
                     sched.on_host(guards.due);
-                    match command {
-                        // A snapshot repeating VR_RUNNING can restart capture during a reply.
-                        Some(command @ (HostCommand::Navigation(_) | HostCommand::Assistant(_) | HostCommand::Call(_))) if modules_due.is_some() => {
-                            sched.waiting_host = Some(command);
+                match command {
+                    // A snapshot repeating VR_RUNNING can restart capture during a reply.
+                    Some(command) if modules_due.is_some() => {
+                        sched.waiting_host = Some(command);
+                    }
+                    Some(HostCommand::Call(command)) => {
+                        session.call_command(command).await?;
+                    }
+                    Some(HostCommand::Assistant(_) | HostCommand::Microphone(_)) if guards.in_call => {
+                        tracing::debug!("carlife.voice_dropped reason=call_active");
+                    }
+                    Some(HostCommand::Microphone(on)) => session.standalone_microphone(on).await?,
+                    Some(HostCommand::Assistant(intent)) => session.assistant_command(intent).await?,
+                    Some(HostCommand::Navigation(nav)) => {
+                        session.dispatch(SessionEvent::Host(nav)).await?;
+                    }
+                    None => {
+                        sched.host_open = false;
+                        session.call_command(crate::CallCommand::End).await?;
+                        if !matches!(session.speech, Speech::Free) {
+                            session.release_speech().await?;
                         }
-                        Some(HostCommand::Call(command)) => {
-                            session.call_command(command, &mut sched.assistant_active).await?;
-                        }
-                        Some(HostCommand::Assistant(_)) if guards.in_call => {
-                            tracing::debug!("carlife.voice_dropped reason=call_active");
-                        }
-                        Some(HostCommand::Assistant(intent)) => {
-                            let ending = matches!(intent, audio::AssistantCommand::End);
-                            let writes = session.behavior.assistant(intent);
-                            if writes.iter().all(audio::AudioCommand::validate) {
-                                if ending || !writes.is_empty() {
-                                    sched.assistant_active = !ending;
-                                }
-                                if !writes.is_empty() {
-                                    session.start_audio(writes).await?;
-                                }
-                            }
-                        }
-                        Some(HostCommand::Navigation(nav)) => {
-                            session.dispatch(SessionEvent::Host(nav)).await?;
-                        }
-                        None => {
-                            sched.host_open = false;
-                            session
-                                .call_command(crate::CallCommand::End, &mut sched.assistant_active)
-                                .await?;
                         }
                     }
                 }
@@ -392,7 +391,6 @@ struct LoopSchedule {
     host_due: usize,
     waiting_host: Option<HostCommand>,
     host_open: bool,
-    assistant_active: bool,
     prefer_incoming: bool,
     prefer_music: bool,
 }
@@ -418,7 +416,6 @@ impl LoopSchedule {
             host_due: 0,
             waiting_host: None,
             host_open: true,
-            assistant_active: false,
             prefer_incoming: true,
             prefer_music: true,
         }
@@ -436,7 +433,8 @@ impl LoopSchedule {
     ) -> StepGuards {
         let in_call = session.calls.owns_audio();
         // A delayed INIT may need a Tick to unblock the call FIFO itself.
-        let waiting_prompt = in_call
+        let owns_prompt = in_call || session.speech.owns_prompt();
+        let waiting_prompt = owns_prompt
             && matches!(
                 session.prompt,
                 Prompt::CallPending | Prompt::Buffered { .. }
@@ -445,8 +443,9 @@ impl LoopSchedule {
             && session.up
             && (self.waiting_host.is_none() || modules_due.is_none())
             && !session.calls.pending()
+            && !session.speech.pending()
             && !waiting_prompt
-            && !(in_call && session.writes.tts_end.is_some())
+            && !(owns_prompt && session.writes.tts_end.is_some())
             && session.writes.greeting.is_none()
             && session.writes.audio.is_none()
             && session.writes.module.is_none();
@@ -481,7 +480,7 @@ impl LoopSchedule {
             allow_host: poll_host && self.host_due < INPUT_QUOTA,
             allow_video: session.writes.idr.is_none(),
             allow_music: !in_call && session.writes.media.is_none(),
-            allow_navi: !in_call
+            allow_navi: !owns_prompt
                 && session.writes.tts_end.is_none()
                 && !matches!(session.prompt, Prompt::Buffered { .. }),
         }
