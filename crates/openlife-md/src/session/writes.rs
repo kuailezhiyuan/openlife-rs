@@ -1,10 +1,13 @@
 //! Independent local write confirmations. Only the session polls these
 //! futures, and each lane holds at most one outstanding confirmation.
-use super::{
-    frame, proto, Command, Context, Instant, NavigationStatus, Result, Sender, Session,
-    SessionAction, SessionEvent, WriteCompletion, MEDIA_DATA, MODULE_STATUS, NEXT_TURN, VIDEO_DATA,
-};
+use super::behavior::{NavigationStatus, SessionAction, SessionEvent};
+use super::Session;
+use crate::{frame, proto, Command};
+use anyhow::{Context, Result};
+use openlife_proto::service::{MEDIA_DATA, MODULE_STATUS, NEXT_TURN, VIDEO_DATA};
+use openlife_proto::transport::{Sender, WriteCompletion};
 use std::collections::VecDeque;
+use tokio::time::Instant;
 
 // Bound plugin output when inbound events keep arriving on a stalled lane.
 const MAX_DEFERRED_ACTIONS: usize = 64;
@@ -12,8 +15,8 @@ const MAX_DEFERRED_ACTIONS: usize = 64;
 #[derive(Default)]
 pub(super) struct Writes {
     pub greeting: Option<Pending<std::vec::IntoIter<super::handshake::HandshakeStep>>>,
-    pub audio: Option<Pending<super::audio::AfterWrite>>,
-    pub audio_tail: std::vec::IntoIter<super::audio::AudioCommand>,
+    pub audio: Option<Pending<super::voice::AfterWrite>>,
+    pub audio_tail: std::vec::IntoIter<super::voice::AudioCommand>,
     pub tts_end: Option<Pending<()>>,
     pub module: Option<Pending<()>>,
     pub media: Option<Pending<()>>,
