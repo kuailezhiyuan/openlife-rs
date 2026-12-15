@@ -21,6 +21,23 @@ pub(super) struct Writes {
     actions: VecDeque<SessionAction>,
 }
 
+impl Writes {
+    fn enqueue(&mut self, action: SessionAction, module_busy: bool) -> Result<()> {
+        if matches!(action, SessionAction::SendNextTurn(_)) {
+            self.actions
+                .retain(|queued| !matches!(queued, SessionAction::SendNextTurn(_)));
+        }
+        if module_busy {
+            anyhow::ensure!(
+                self.actions.len() < MAX_DEFERRED_ACTIONS,
+                "navigation module write stalled with too many pending behavior actions"
+            );
+        }
+        self.actions.push_back(action);
+        Ok(())
+    }
+}
+
 pub(super) struct Pending<T> {
     service: u32,
     completion: WriteCompletion,
@@ -107,20 +124,19 @@ impl<W: Sender> Session<'_, W> {
             [SessionAction::ResendNowPlaying] => return self.write_media().await,
             _ => {}
         }
-        let mut actions = actions.into_iter().peekable();
-        while actions
-            .next_if_eq(&SessionAction::RequestKeyframe)
-            .is_some()
-        {
-            self.press_keyframe().await?;
+        for action in actions {
+            match action {
+                SessionAction::RequestKeyframe => self.press_keyframe().await?,
+                SessionAction::ResendNowPlaying => self.write_media().await?,
+                SessionAction::EmitTtsInit if independent_prompt => {
+                    self.emit_tts_init().await?;
+                }
+                other => {
+                    let module_busy = self.writes.module.is_some();
+                    self.writes.enqueue(other, module_busy)?;
+                }
+            }
         }
-        if self.writes.module.is_some() {
-            anyhow::ensure!(
-                self.writes.actions.len() + actions.len() <= MAX_DEFERRED_ACTIONS,
-                "navigation module write stalled with too many pending behavior actions"
-            );
-        }
-        self.writes.actions.extend(actions);
         self.flush_actions().await
     }
 
@@ -158,5 +174,54 @@ impl<W: Sender> Session<'_, W> {
             tracing::warn!(%error, "carlife.video.keyframe_request_failed");
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use openlife_proto::navigation::{NextTurn, TurnDetail};
+
+    fn sample_turn(road: &str, remaining_distance: i32) -> NextTurn {
+        NextTurn {
+            action: 2,
+            next_turn: 1,
+            road_name: road.into(),
+            total_distance: 1000,
+            remaining_distance,
+            detail: TurnDetail::TimeSeconds(10),
+        }
+    }
+
+    #[test]
+    fn send_next_turn_coalesces_while_module_write_is_pending() {
+        let mut writes = Writes::default();
+        writes
+            .enqueue(
+                SessionAction::SetNaviModule(NavigationStatus::Running),
+                true,
+            )
+            .unwrap();
+
+        for i in 0..(MAX_DEFERRED_ACTIONS + 20) {
+            writes
+                .enqueue(
+                    SessionAction::SendNextTurn(sample_turn("Road", i as i32)),
+                    true,
+                )
+                .unwrap();
+        }
+
+        assert_eq!(writes.actions.len(), 2);
+        assert!(matches!(
+            writes.actions.front(),
+            Some(SessionAction::SetNaviModule(NavigationStatus::Running))
+        ));
+        match writes.actions.back() {
+            Some(SessionAction::SendNextTurn(turn)) => {
+                assert_eq!(turn.remaining_distance, (MAX_DEFERRED_ACTIONS + 19) as i32);
+            }
+            other => panic!("expected latest SendNextTurn, got {other:?}"),
+        }
     }
 }

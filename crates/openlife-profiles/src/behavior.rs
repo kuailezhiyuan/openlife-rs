@@ -60,8 +60,14 @@ impl HudState {
         self.due = None;
     }
 
+    fn clear_route(&mut self) {
+        self.route = None;
+        self.focus_nudged = false;
+        self.clear_turn();
+    }
+
     fn send_turn(&mut self, now: Instant, config: Hud) -> Vec<SessionAction> {
-        let Some(mut turn) = self.latest.clone() else {
+        let Some(latest) = self.latest.as_ref() else {
             return Vec::new();
         };
         let mut actions = Vec::new();
@@ -72,12 +78,16 @@ impl HudState {
             actions.push(SessionAction::SetNaviModule(NavigationStatus::Running));
         }
         let show = self.sent.is_none();
-        self.sent = Some((now, turn.clone()));
+        let turn = NextTurn {
+            action: if show { 1 } else { latest.action },
+            next_turn: latest.next_turn,
+            road_name: honda::cluster_road(&latest.road_name, latest.next_turn),
+            total_distance: latest.total_distance,
+            remaining_distance: latest.remaining_distance,
+            detail: latest.detail.clone(),
+        };
+        self.sent = Some((now, latest.clone()));
         self.due = Some(now + config.keepalive_interval);
-        if show {
-            turn.action = 1;
-        }
-        turn.road_name = honda::cluster_road(&turn.road_name, turn.next_turn);
         actions.push(SessionAction::SendNextTurn(turn));
         actions
     }
@@ -398,12 +408,57 @@ impl SessionBehavior for ProfileBehavior {
         if !was_active && self.hud.active() {
             actions.push(SessionAction::SetNaviModule(NavigationStatus::Running));
         } else if was_active && !self.hud.active() {
-            self.hud = HudState::default();
+            self.hud.clear_route();
             actions.push(SessionAction::SetNaviModule(NavigationStatus::Idle));
         }
         if matches!(event, TtsStarting) {
             actions.push(SessionAction::EmitTtsInit);
         }
         actions
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clear_route_preserves_tts_holds_navi() {
+        let now = Instant::now();
+        let mut hud = HudState {
+            route: Some(RouteId(1)),
+            tts_holds_navi: true,
+            focus_nudged: true,
+            latest: Some(NextTurn {
+                action: 2,
+                next_turn: 1,
+                road_name: "Main St".into(),
+                total_distance: 500,
+                remaining_distance: 200,
+                detail: TurnDetail::TimeSeconds(15),
+            }),
+            sent: Some((
+                now,
+                NextTurn {
+                    action: 1,
+                    next_turn: 1,
+                    road_name: "Main St".into(),
+                    total_distance: 500,
+                    remaining_distance: 200,
+                    detail: TurnDetail::TimeSeconds(15),
+                },
+            )),
+            due: Some(now + Duration::from_secs(1)),
+        };
+
+        hud.clear_route();
+
+        assert!(hud.tts_holds_navi);
+        assert!(hud.route.is_none());
+        assert!(!hud.focus_nudged);
+        assert!(hud.latest.is_none());
+        assert!(hud.sent.is_none());
+        assert!(hud.due.is_none());
+        assert!(hud.active());
     }
 }

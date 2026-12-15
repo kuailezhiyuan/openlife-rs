@@ -104,6 +104,7 @@ struct Waiting {
     /// Whether a session holds the queue: one car, one owner.
     taken: bool,
     frames: VecDeque<(Frame, Instant)>,
+    queued_bytes: usize,
     limits: Option<VideoQueueLimits>,
     frame_limit: usize,
     needs_keyframe: bool,
@@ -118,6 +119,7 @@ impl Waiting {
     fn clear_chain(&mut self) {
         self.dropped += self.frames.len() as u64;
         self.frames.clear();
+        self.queued_bytes = 0;
         self.before_loss = Some(0);
     }
 
@@ -147,6 +149,7 @@ impl Waiting {
 
     fn pop(&mut self) -> Option<Frame> {
         let (frame, _) = self.frames.pop_front()?;
+        self.queued_bytes -= frame.data.len();
         self.before_loss = self.before_loss.and_then(|n| n.checked_sub(1));
         Some(frame)
     }
@@ -182,7 +185,7 @@ impl Waiting {
             return (VideoAdmission::Dropped, ask);
         }
 
-        let bytes: usize = self.frames.iter().map(|(f, _)| f.data.len()).sum();
+        let bytes = self.queued_bytes;
         if self.frames.len() >= BACKLOG
             || (bytes > 0 && bytes + frame.data.len() > limits.max_bytes)
         {
@@ -211,6 +214,7 @@ impl Video {
             waiting: Mutex::new(Waiting {
                 taken: false,
                 frames: VecDeque::new(),
+                queued_bytes: 0,
                 limits: None,
                 frame_limit: usize::MAX,
                 needs_keyframe: false,
@@ -263,6 +267,7 @@ impl Video {
                     .frames
                     .remove(oldest)
                     .expect("the index is one of the pictures");
+                waiting.queued_bytes -= lost.data.len();
                 if !lost.keyframe {
                     waiting.needs_keyframe = true;
                     waiting.before_loss = Some(oldest);
@@ -275,6 +280,7 @@ impl Video {
                 (VideoAdmission::Queued, false)
             };
             if admission == VideoAdmission::Queued {
+                waiting.queued_bytes += frame.data.len();
                 waiting.frames.push_back((frame, Instant::now()));
             }
             (admission, previous, waiting.dropped, ask)
@@ -329,6 +335,7 @@ impl Video {
     pub(crate) fn discard_pending(&self) {
         let mut waiting = self.waiting();
         waiting.frames.clear();
+        waiting.queued_bytes = 0;
         waiting.needs_keyframe = false;
         waiting.before_loss = None;
         self.session.fetch_add(1, Ordering::Relaxed);
@@ -481,6 +488,7 @@ impl Outlet {
         }
         self.video.encoding(false);
         waiting.frames.clear();
+        waiting.queued_bytes = 0;
         waiting.limits = None;
         waiting.needs_keyframe = false;
         waiting.before_loss = None;
@@ -659,10 +667,10 @@ impl Sink {
             Media::Pcm { .. } => PCM_CONTROL_SLOTS,
             Media::Format { .. } | Media::Ended => 0,
         };
-        let target = self.media.lock().unwrap().clone();
-        match target {
+        let guard = self.media.lock().unwrap();
+        match guard.as_ref() {
             Some(MediaTarget::Session(tx)) => Self::send(
-                &tx,
+                tx,
                 (Instant::now(), item),
                 keep_free,
                 "media",
@@ -670,7 +678,7 @@ impl Sink {
                 &self.media_behind,
             ),
             Some(MediaTarget::Direct(tx)) => Self::send(
-                &tx,
+                tx,
                 item,
                 keep_free,
                 "media",
