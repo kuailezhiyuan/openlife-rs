@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use futures_util::{future::Either, stream, StreamExt};
+use futures_util::{future::Either, stream, Stream, StreamExt};
 use openlife_proto::auth;
 use openlife_proto::media::Media;
 use openlife_proto::now_playing::Track;
@@ -53,9 +53,8 @@ pub(crate) async fn serve(
     }
     let feeds = Feeds {
         outlet,
-        media: video.as_ref().and_then(|_| outlet.take_session_media()),
+        media: video.as_ref().and_then(|_| outlet.take_media()),
         navi: video.as_ref().and_then(|_| outlet.take_navi()),
-        voice: video.as_ref().and_then(|_| outlet.take_voice()),
         playing: video.as_ref().and_then(|_| outlet.take_playing()),
         video,
     };
@@ -92,8 +91,6 @@ pub(crate) async fn serve(
         media_format: None,
         navi_format: None,
         prompt: Prompt::Closed,
-        voice_format: None,
-        voice_open: false,
         recording: None,
         notified_state: SessionState::default(),
         vr_module: proto::MODULE_IDLE,
@@ -200,57 +197,62 @@ pub(crate) async fn serve(
             }
             _ = &mut modules_sleep, if modules_armed.is_some() => {
                 modules_armed = None;
+                sched.incoming_run = 0;
                 session.initial_modules().await?;
                 session.dispatch(SessionEvent::Ready).await?;
             }
-            arriving = incoming.next(), if guards.allow_incoming => match arriving {
-                Some(Ok(chunk)) => {
-                    sched.on_incoming(&session, guards.due, guards.poll_host);
+            input = next_pair(
+                recv_incoming(incoming.as_mut(), guards.allow_incoming),
+                recv_host(&mut sched.waiting_host, &mut session.host_rx, guards.allow_host),
+                sched.prefer_incoming,
+            ) => match input {
+                Either::Left(Some(Ok(chunk))) => {
+                    sched.on_incoming(guards.due);
                     session.handle(chunk).await?;
                 }
-                Some(Err(e)) => return Err(e.into()),
-                None => return Ok(()),
-            },
-            command = recv_host(&mut sched.waiting_host, &mut session.host_rx), if guards.allow_host => {
-                sched.on_host(guards.due);
-                match command {
-                    // A snapshot repeating VR_RUNNING can restart capture during a reply.
-                    Some(command @ (HostCommand::Navigation(_) | HostCommand::Assistant(_) | HostCommand::Call(_))) if modules_due.is_some() => {
-                        sched.waiting_host = Some(command);
-                    }
-                    Some(HostCommand::Call(command)) => {
-                        session.call_command(command, &mut sched.assistant_active).await?;
-                    }
-                    Some(HostCommand::Assistant(_)) if guards.in_call => {
-                        tracing::debug!("carlife.voice_dropped reason=call_active");
-                    }
-                    Some(HostCommand::Assistant(intent)) => {
-                        let ending = matches!(intent, audio::AssistantCommand::End);
-                        let writes = session.behavior.assistant(intent);
-                        if writes.iter().all(audio::AudioCommand::validate) {
-                            if ending || !writes.is_empty() {
-                                sched.assistant_active = !ending;
-                            }
-                            if !writes.is_empty() {
-                                session.start_audio(writes).await?;
+                Either::Left(Some(Err(e))) => return Err(e.into()),
+                Either::Left(None) => return Ok(()),
+                Either::Right(command) => {
+                    sched.on_host(guards.due);
+                    match command {
+                        // A snapshot repeating VR_RUNNING can restart capture during a reply.
+                        Some(command @ (HostCommand::Navigation(_) | HostCommand::Assistant(_) | HostCommand::Call(_))) if modules_due.is_some() => {
+                            sched.waiting_host = Some(command);
+                        }
+                        Some(HostCommand::Call(command)) => {
+                            session.call_command(command, &mut sched.assistant_active).await?;
+                        }
+                        Some(HostCommand::Assistant(_)) if guards.in_call => {
+                            tracing::debug!("carlife.voice_dropped reason=call_active");
+                        }
+                        Some(HostCommand::Assistant(intent)) => {
+                            let ending = matches!(intent, audio::AssistantCommand::End);
+                            let writes = session.behavior.assistant(intent);
+                            if writes.iter().all(audio::AudioCommand::validate) {
+                                if ending || !writes.is_empty() {
+                                    sched.assistant_active = !ending;
+                                }
+                                if !writes.is_empty() {
+                                    session.start_audio(writes).await?;
+                                }
                             }
                         }
-                    }
-                    Some(HostCommand::Navigation(nav)) => {
-                        session.dispatch(SessionEvent::Host(nav)).await?;
-                    }
-                    None => {
-                        sched.host_open = false;
-                        session
-                            .call_command(crate::CallCommand::End, &mut sched.assistant_active)
-                            .await?;
+                        Some(HostCommand::Navigation(nav)) => {
+                            session.dispatch(SessionEvent::Host(nav)).await?;
+                        }
+                        None => {
+                            sched.host_open = false;
+                            session
+                                .call_command(crate::CallCommand::End, &mut sched.assistant_active)
+                                .await?;
+                        }
                     }
                 }
-            }
+            },
             _ = &mut plugin_sleep, if plugin_armed.is_some() && !guards.defer_tick => {
                 // A command may have arrived while the timer slept and
                 // the blocked FIFO was not being polled.
-                if !guards.blocked_host || session.host_rx.is_empty() {
+                if !sched.should_defer_tick(&session.host_rx, guards.blocked_host) {
                     plugin_armed = None;
                     sched.on_tick();
                     let video_queue_empty = feeds.video.as_ref().is_none_or(|v| v.snapshot().queued_frames == 0);
@@ -332,26 +334,13 @@ pub(crate) async fn serve(
                     }
                 }
             }
-            // P2L gives speech priority over bulk traffic. Let Ch4 and
-            // ordinary Ch5 both progress even when the other stays ready.
-            speech = next_pair(
-                recv_feed(feeds.navi.as_mut().filter(|_| guards.allow_navi)),
-                recv_feed(feeds.voice.as_mut().filter(|_| guards.allow_voice)),
-                sched.prefer_navi,
-            ) => match speech {
-                Either::Left(Some(item)) => {
-                    sched.prefer_navi = false;
-                    session.send_navi(item).await?;
-                }
-                Either::Right(Some(item)) => {
-                    sched.prefer_navi = true;
-                    session.send_voice(item).await?;
-                }
-                Either::Left(None) => {
+            // P2L gives speech priority over bulk traffic.
+            navi = recv_feed(feeds.navi.as_mut().filter(|_| guards.allow_navi)) => match navi {
+                Some(item) => session.send_navi(item).await?,
+                None => {
                     feeds.navi = None;
                     session.close_navi().await?;
                 }
-                Either::Right(None) => feeds.voice = None,
             },
             // Box MdMain.writeLoop: alternate music and video, polling
             // control and speech again before each new selection.
@@ -401,17 +390,15 @@ struct LoopSchedule {
     incoming_run: usize,
     incoming_due: usize,
     host_due: usize,
-    inbound_while_waiting: usize,
     waiting_host: Option<HostCommand>,
     host_open: bool,
     assistant_active: bool,
-    prefer_navi: bool,
+    prefer_incoming: bool,
     prefer_music: bool,
 }
 
 struct StepGuards {
     in_call: bool,
-    poll_host: bool,
     due: bool,
     blocked_host: bool,
     defer_tick: bool,
@@ -421,7 +408,6 @@ struct StepGuards {
     allow_video: bool,
     allow_music: bool,
     allow_navi: bool,
-    allow_voice: bool,
 }
 
 impl LoopSchedule {
@@ -430,13 +416,16 @@ impl LoopSchedule {
             incoming_run: 0,
             incoming_due: 0,
             host_due: 0,
-            inbound_while_waiting: 0,
             waiting_host: None,
             host_open: true,
             assistant_active: false,
-            prefer_navi: true,
+            prefer_incoming: true,
             prefer_music: true,
         }
+    }
+
+    fn should_defer_tick(&self, host_rx: &mpsc::Receiver<HostCommand>, blocked_host: bool) -> bool {
+        blocked_host && (self.waiting_host.is_some() || !host_rx.is_empty())
     }
 
     fn step<W: Sender>(
@@ -470,10 +459,10 @@ impl LoopSchedule {
         }
         // A queued host cancellation is still ahead of Tick while the
         // preceding FIFO write is pending. Its completion wakes this loop.
-        let host_waiting = self.waiting_host.is_some() || !session.host_rx.is_empty();
         let blocked_host =
             !poll_host && !waiting_prompt && session.up && self.host_due < INPUT_QUOTA;
-        let defer_tick = blocked_host && host_waiting;
+        let defer_tick = self.should_defer_tick(&session.host_rx, blocked_host);
+        let host_waiting = self.waiting_host.is_some() || !session.host_rx.is_empty();
         // Continuous HU input must yield to outgoing feeds. A queued host
         // command or due Tick has its own STOP budget above and stays first.
         let yield_input = self.incoming_run == INPUT_QUOTA
@@ -484,35 +473,32 @@ impl LoopSchedule {
         }
         StepGuards {
             in_call,
-            poll_host,
             due,
             blocked_host,
             defer_tick,
             yield_input,
-            allow_incoming: !yield_input
-                && (defer_tick || self.incoming_due < INPUT_QUOTA)
-                && (!poll_host || self.inbound_while_waiting < INPUT_QUOTA),
+            allow_incoming: !yield_input && (defer_tick || self.incoming_due < INPUT_QUOTA),
             allow_host: poll_host && self.host_due < INPUT_QUOTA,
             allow_video: session.writes.idr.is_none(),
             allow_music: !in_call && session.writes.media.is_none(),
             allow_navi: !in_call
                 && session.writes.tts_end.is_none()
                 && !matches!(session.prompt, Prompt::Buffered { .. }),
-            allow_voice: !in_call && !self.assistant_active && session.writes.audio.is_none(),
         }
     }
 
-    fn on_incoming<W: Sender>(&mut self, session: &Session<'_, W>, due: bool, poll_host: bool) {
+    fn on_incoming(&mut self, due: bool) {
         self.incoming_run += 1;
-        self.incoming_due += usize::from(due);
-        if poll_host && (self.waiting_host.is_some() || !session.host_rx.is_empty()) {
-            self.inbound_while_waiting += 1;
+        if self.incoming_run == INPUT_QUOTA {
+            self.prefer_incoming = false;
         }
+        self.incoming_due += usize::from(due);
     }
 
     fn on_host(&mut self, due: bool) {
+        self.prefer_incoming = true;
+        self.incoming_run = 0;
         self.host_due += usize::from(due);
-        self.inbound_while_waiting = 0;
     }
 
     fn on_tick(&mut self) {
@@ -555,10 +541,25 @@ fn sync_lazy_timer(
     }
 }
 
+async fn recv_incoming<S: Stream>(
+    mut incoming: std::pin::Pin<&mut S>,
+    allowed: bool,
+) -> Option<S::Item> {
+    if allowed {
+        incoming.next().await
+    } else {
+        std::future::pending().await
+    }
+}
+
 async fn recv_host(
     waiting: &mut Option<HostCommand>,
     rx: &mut mpsc::Receiver<HostCommand>,
+    allowed: bool,
 ) -> Option<HostCommand> {
+    if !allowed {
+        return std::future::pending().await;
+    }
     match waiting.take() {
         Some(command) => Some(command),
         None => rx.recv().await,

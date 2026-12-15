@@ -450,7 +450,6 @@ async fn immediate_reconnect_owns_every_feed_before_old_drop_returns() {
     assert!(outlet.take_video().is_none());
     assert!(outlet.take_media().is_none());
     assert!(outlet.take_navi().is_none());
-    assert!(outlet.take_voice().is_none());
     assert!(outlet.take_playing().is_none());
     let peer = async move {
         let mut car = Car { pipe };

@@ -238,8 +238,6 @@ impl<W: Sender> Session<'_, W> {
                 if std::mem::take(assistant_active) {
                     let end = self.behavior.assistant(AssistantCommand::End);
                     self.start_audio(end).await?;
-                } else if self.voice_open {
-                    self.start_audio(Vec::new()).await?;
                 }
                 if self.media_format.take().is_some() || self.media_streaming {
                     self.media_streaming = false;
@@ -321,7 +319,6 @@ impl<W: Sender> Session<'_, W> {
                 let feeds = self.feeds.as_mut().expect("live session owns its feeds");
                 discard(&mut feeds.media);
                 discard(&mut feeds.navi);
-                discard(&mut feeds.voice);
                 self.calls.releasing = false;
                 self.notify_call_changed(None);
             }

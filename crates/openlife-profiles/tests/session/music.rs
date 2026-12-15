@@ -105,42 +105,69 @@ async fn expect_bluetooth(hu: &mut DuplexStream, host: &AudioHost) {
 
 #[tokio::test(start_paused = true)]
 async fn bluetooth_from_host_or_early_features_keeps_keys_metadata_and_speech() {
+    use openlife_md::{CallCommand, CallMode};
     for bluetooth in [true, false] {
-        replay_audio(bluetooth, |mut hu, _, host| async move {
-            if !bluetooth {
-                mode(&mut hu, 1).await;
-            }
-            identify(&mut hu, "20772104").await;
-            mode(&mut hu, 0).await;
-            send(&mut hu, HU_FEATURE_CONFIG_RESPONSE, &[]).await;
-            identify(&mut hu, "20772104").await;
-            host.outlet.sink().media(format());
-            assert_eq!(
-                expect(&mut hu, MODULE_STATUS).await,
-                proto::module_statuses(&[(1, 0), (2, 0), (3, 0), (4, 0), (6, 0), (8, 0), (9, 0)])
-            );
-            expect_bluetooth(&mut hu, &host).await;
+        replay_host(
+            bluetooth,
+            Some(CallMode::VrDuplex),
+            |mut hu, session, host| async move {
+                if !bluetooth {
+                    mode(&mut hu, 1).await;
+                }
+                identify(&mut hu, "20772104").await;
+                mode(&mut hu, 0).await;
+                send(&mut hu, HU_FEATURE_CONFIG_RESPONSE, &[]).await;
+                identify(&mut hu, "20772104").await;
+                host.outlet.sink().media(format());
+                assert_eq!(
+                    expect(&mut hu, MODULE_STATUS).await,
+                    proto::module_statuses(&[
+                        (1, 0),
+                        (2, 0),
+                        (3, 0),
+                        (4, 0),
+                        (6, 0),
+                        (8, 0),
+                        (9, 0)
+                    ])
+                );
+                expect_bluetooth(&mut hu, &host).await;
 
-            let sink = host.outlet.sink();
-            sink.navi(Navi::Pcm {
-                timestamp_ms: 0,
-                data: vec![1, 2],
-            });
-            assert_eq!(
-                expect(&mut hu, MODULE_STATUS).await,
-                proto::module_status(2, 1)
-            );
-            expect(&mut hu, NAVI_TTS_INIT).await;
-            assert_eq!(expect(&mut hu, NAVI_TTS_DATA).await, [1, 2]);
-            sink.voice(openlife_md::Voice::Pcm {
-                timestamp_ms: 0,
-                data: vec![3, 4],
-            });
-            for service in [MIC_RECOG_START, VR_MODULE_STATUS, MODULE_STATUS, VR_INIT] {
-                expect(&mut hu, service).await;
-            }
-            assert_eq!(expect(&mut hu, VR_DATA).await, [3, 4]);
-        })
+                let sink = host.outlet.sink();
+                sink.navi(Navi::Pcm {
+                    timestamp_ms: 0,
+                    data: vec![1, 2],
+                });
+                assert_eq!(
+                    expect(&mut hu, MODULE_STATUS).await,
+                    proto::module_status(2, 1)
+                );
+                expect(&mut hu, NAVI_TTS_INIT).await;
+                assert_eq!(expect(&mut hu, NAVI_TTS_DATA).await, [1, 2]);
+                session
+                    .send(HostCommand::Call(CallCommand::Start { microphone: true }))
+                    .await
+                    .unwrap();
+                session
+                    .send(HostCommand::Call(CallCommand::Pcm {
+                        timestamp_ms: 0,
+                        data: vec![3, 4],
+                    }))
+                    .await
+                    .unwrap();
+                for service in [
+                    NAVI_TTS_END,
+                    MODULE_STATUS,
+                    MIC_RECOG_START,
+                    VR_MODULE_STATUS,
+                    MODULE_STATUS,
+                    VR_INIT,
+                ] {
+                    expect(&mut hu, service).await;
+                }
+                assert_eq!(expect(&mut hu, VR_DATA).await, [3, 4]);
+            },
+        )
         .await;
     }
 }
