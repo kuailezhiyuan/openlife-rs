@@ -414,7 +414,6 @@ async fn empty_assistant_end_resumes_outlet_voice() {
         ..Default::default()
     };
     let outlet = Arc::new(Outlet::new());
-    let sink = outlet.sink();
     let ports = ports(
         outlet,
         &host,
@@ -435,22 +434,11 @@ async fn empty_assistant_end_resumes_outlet_voice() {
             .try_send(Assistant(AssistantCommand::Reply))
             .unwrap();
         car.expect(MIC_RECORD_END).await;
-        sink.voice(Voice::Format {
-            rate: 16000,
-            channels: 1,
-        });
-        sink.voice(Voice::Pcm {
-            timestamp_ms: 123,
-            data: vec![1, 2],
-        });
-        car.expect_silence(Duration::from_millis(10)).await;
         session.try_send(Assistant(AssistantCommand::End)).unwrap();
-        for service in [MIC_RECOG_START, VR_MODULE_STATUS, MODULE_STATUS, VR_INIT] {
-            car.expect(service).await;
-        }
-        let pcm = car.expect(VR_DATA).await;
-        assert_eq!(pcm.timestamp_ms, Some(123));
-        assert_eq!(pcm.body, [1, 2]);
+        session
+            .try_send(Assistant(AssistantCommand::Listen))
+            .unwrap();
+        car.expect(MIC_RECOG_START).await;
     };
     let machine = Machine::default();
     let (result, ()) = tokio::join!(run(device, &machine, None, &ports), peer);
@@ -529,9 +517,9 @@ async fn state_tracks_confirmed_capture_and_prompt_end_without_releasing_voice_e
 
 #[tokio::test(start_paused = true)]
 async fn failed_call_idle_write_never_releases_voice() {
-    let host = &Host::default();
+    use crate::{CallCommand, HostCommand::Call};
+    let host = &Host::with_call_mode(CallMode::VrDuplex);
     let (tx, mut gates) = mpsc::channel(1);
-    let sink = host.outlet.sink();
     let result = host
         .connect_with(
             65536,
@@ -539,11 +527,10 @@ async fn failed_call_idle_write_never_releases_voice() {
             |mut car, session, _| async move {
                 let info = gated_info(&mut car, &mut gates).await;
                 confirm_info(&mut car, info).await;
-                sink.voice(Voice::Format {
-                    rate: 16000,
-                    channels: 1,
-                });
-                sink.voice(Voice::Ended);
+                session
+                    .try_send(Call(CallCommand::Start { microphone: true }))
+                    .unwrap();
+                session.try_send(Call(CallCommand::End)).unwrap();
                 for service in [
                     MIC_RECOG_START,
                     VR_MODULE_STATUS,

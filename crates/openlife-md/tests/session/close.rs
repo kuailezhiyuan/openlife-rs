@@ -27,7 +27,6 @@ fn watch_feeds(
                 let _video = outlet.take_video().expect("video returned before closed");
                 outlet.return_media(outlet.take_media().unwrap());
                 outlet.return_navi(outlet.take_navi().unwrap());
-                outlet.return_voice(outlet.take_voice().unwrap());
                 outlet.return_playing(outlet.take_playing().unwrap());
                 outlet.return_video();
                 self.checked

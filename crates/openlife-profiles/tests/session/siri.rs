@@ -103,24 +103,28 @@ async fn local_vr_echo_expires_at_1500ms_even_after_idle_and_leaves_the_key_live
 
 #[tokio::test(start_paused = true)]
 async fn ordinary_voice_starts_the_echo_window_and_the_snapshot_does_not_extend_it() {
-    replay_audio(false, |mut hu, _, host| async move {
-        identify(&mut hu, "20772104").await;
-        host.outlet.sink().voice(openlife_md::Voice::Format {
-            rate: 16000,
-            channels: 1,
-        });
-        for service in [MIC_RECOG_START, VR_MODULE_STATUS, MODULE_STATUS, VR_INIT] {
-            expect(&mut hu, service).await;
-        }
-        let sent = tokio::time::Instant::now();
-        expect(&mut hu, MODULE_STATUS).await;
-        for (elapsed, count) in [(1499, 0), (1500, 1)] {
-            advance(Duration::from_millis(elapsed) - sent.elapsed()).await;
-            send(&mut hu, HU_MODULE_CONTROL, &[8, 4, 16, 1]).await;
-            sync_input(&mut hu).await;
-            assert_eq!(host.presses.lock().unwrap().len(), count);
-        }
-    })
+    use openlife_md::{CallCommand, CallMode, HostCommand::Call};
+    replay_host(
+        false,
+        Some(CallMode::VrDuplex),
+        |mut hu, session, host| async move {
+            identify(&mut hu, "20772104").await;
+            expect(&mut hu, MODULE_STATUS).await;
+            session
+                .try_send(Call(CallCommand::Start { microphone: true }))
+                .unwrap();
+            for service in [MIC_RECOG_START, VR_MODULE_STATUS, MODULE_STATUS, VR_INIT] {
+                expect(&mut hu, service).await;
+            }
+            let sent = tokio::time::Instant::now();
+            for (elapsed, count) in [(1499, 0), (1500, 1)] {
+                advance(Duration::from_millis(elapsed) - sent.elapsed()).await;
+                send(&mut hu, HU_MODULE_CONTROL, &[8, 4, 16, 1]).await;
+                sync_input(&mut hu).await;
+                assert_eq!(host.presses.lock().unwrap().len(), count);
+            }
+        },
+    )
     .await;
 }
 
@@ -241,68 +245,74 @@ async fn late_honda_identification_applies_to_the_next_assistant_turn() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn generic_assistant_and_outlet_voice_stay_independent() {
-    use openlife_md::Voice;
+async fn generic_assistant_and_calls_stay_independent() {
+    use openlife_md::{CallCommand, CallMode, HostCommand::Call};
     for channel in ["20772104", "20772105"] {
-        replay(channel, |mut hu, session, host| async move {
-            if channel == "20772105" {
-                for intent in [Reply, Listen, Reply, End] {
-                    session.try_send(Assistant(intent)).unwrap();
+        replay_call(
+            channel,
+            CallMode::VrDuplex,
+            |mut hu, session, host| async move {
+                if channel == "20772105" {
+                    for intent in [Reply, Listen, Reply, End] {
+                        session.try_send(Assistant(intent)).unwrap();
+                    }
+                    status(&mut hu, 1).await;
+                    assert_eq!(expect(&mut hu, VR_INIT).await, proto::media_init(16000, 1));
+                    expect(&mut hu, VR_STOP).await;
+                    expect(&mut hu, MIC_RECOG_START).await;
+                    reply(&mut hu).await;
+                    stop(&mut hu).await;
                 }
+                session
+                    .try_send(Call(CallCommand::Start { microphone: true }))
+                    .unwrap();
+                expect(&mut hu, MIC_RECOG_START).await;
+                expect(&mut hu, VR_MODULE_STATUS).await;
                 status(&mut hu, 1).await;
                 assert_eq!(expect(&mut hu, VR_INIT).await, proto::media_init(16000, 1));
-                expect(&mut hu, VR_STOP).await;
-                expect(&mut hu, MIC_RECOG_START).await;
-                reply(&mut hu).await;
-                stop(&mut hu).await;
-            }
-            let sink = host.outlet.sink();
-            sink.voice(Voice::Format {
-                rate: 24000,
-                channels: 1,
-            });
-            expect(&mut hu, MIC_RECOG_START).await;
-            expect(&mut hu, VR_MODULE_STATUS).await;
-            status(&mut hu, 1).await;
-            assert_eq!(expect(&mut hu, VR_INIT).await, proto::media_init(24000, 1));
-            mic_block(&mut hu, &[1, 2]).await;
-            assert_eq!(*host.mic.lock().unwrap(), [1, 2]);
-        })
+                mic_block(&mut hu, &[1, 2]).await;
+                assert_eq!(*host.mic.lock().unwrap(), [1, 2]);
+            },
+        )
         .await;
     }
 }
 
 #[tokio::test(start_paused = true)]
 async fn after_cancellation_late_reply_pcm_is_discarded_and_calls_remain_duplex() {
-    use openlife_md::Voice;
-    replay("20772104", |mut hu, session, host| async move {
-        session.try_send(Assistant(Reply)).unwrap();
-        status(&mut hu, 1).await;
-        reply(&mut hu).await;
-        session.try_send(Assistant(End)).unwrap();
-        session
-            .try_send(Assistant(Data {
-                timestamp_ms: 20,
-                data: vec![77; 640],
-            }))
-            .unwrap();
-        stop(&mut hu).await;
-        let sink = host.outlet.sink();
-        sink.voice(Voice::Format {
-            rate: 24000,
-            channels: 1,
-        });
-        expect(&mut hu, MIC_RECOG_START).await;
-        expect(&mut hu, VR_MODULE_STATUS).await;
-        status(&mut hu, 1).await;
-        assert_eq!(expect(&mut hu, VR_INIT).await, proto::media_init(24000, 1));
-        sink.voice(Voice::Pcm {
-            timestamp_ms: 0,
-            data: vec![1, 2],
-        });
-        assert_eq!(expect(&mut hu, VR_DATA).await, [1, 2]);
-        mic_block(&mut hu, &[3, 4]).await;
-        assert_eq!(*host.mic.lock().unwrap(), [3, 4]);
-    })
+    use openlife_md::{CallCommand, CallMode, HostCommand::Call};
+    replay_call(
+        "20772104",
+        CallMode::VrDuplex,
+        |mut hu, session, host| async move {
+            session.try_send(Assistant(Reply)).unwrap();
+            status(&mut hu, 1).await;
+            reply(&mut hu).await;
+            session.try_send(Assistant(End)).unwrap();
+            session
+                .try_send(Assistant(Data {
+                    timestamp_ms: 20,
+                    data: vec![77; 640],
+                }))
+                .unwrap();
+            stop(&mut hu).await;
+            session
+                .try_send(Call(CallCommand::Start { microphone: true }))
+                .unwrap();
+            expect(&mut hu, MIC_RECOG_START).await;
+            expect(&mut hu, VR_MODULE_STATUS).await;
+            status(&mut hu, 1).await;
+            assert_eq!(expect(&mut hu, VR_INIT).await, proto::media_init(16000, 1));
+            session
+                .try_send(Call(CallCommand::Pcm {
+                    timestamp_ms: 0,
+                    data: vec![1, 2],
+                }))
+                .unwrap();
+            assert_eq!(expect(&mut hu, VR_DATA).await, [1, 2]);
+            mic_block(&mut hu, &[3, 4]).await;
+            assert_eq!(*host.mic.lock().unwrap(), [3, 4]);
+        },
+    )
     .await;
 }

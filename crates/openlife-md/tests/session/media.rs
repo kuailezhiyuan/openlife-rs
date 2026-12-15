@@ -156,10 +156,12 @@ fn a_running_stream_has_28_pcm_slots_and_returns_an_empty_queue_on_reconnect() {
         channels: 2,
     });
     for n in 0..28 {
-        assert!(matches!(rx.try_recv(), Ok(Media::Pcm { timestamp_ms, .. }) if timestamp_ms == n));
+        assert!(
+            matches!(rx.try_recv(), Ok((_, Media::Pcm { timestamp_ms, .. })) if timestamp_ms == n)
+        );
     }
-    assert!(matches!(rx.try_recv(), Ok(Media::Ended)));
-    assert!(matches!(rx.try_recv(), Ok(Media::Format { .. })));
+    assert!(matches!(rx.try_recv(), Ok((_, Media::Ended))));
+    assert!(matches!(rx.try_recv(), Ok((_, Media::Format { .. }))));
     sink.media(Media::Ended);
     outlet.return_media(rx);
     assert!(outlet.take_media().unwrap().is_empty());
@@ -259,44 +261,64 @@ async fn control_and_speech_precede_alternating_music_and_video_on_each_connecti
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_prompt_and_an_open_call_both_make_progress_before_music() {
-    let host = Watched::default();
+async fn a_prompt_and_an_open_assistant_both_make_progress_before_music() {
+    use crate::{AssistantCommand, AudioCommand, HostCommand::Assistant};
+    struct Speech;
+    impl SessionBehavior for Speech {
+        fn assistant(&mut self, command: AssistantCommand) -> Vec<AudioCommand> {
+            match command {
+                AssistantCommand::Reply => vec![AudioCommand::VrInit {
+                    rate: 16_000,
+                    channels: 1,
+                }],
+                AssistantCommand::Data { timestamp_ms, data } => {
+                    vec![AudioCommand::VrData { timestamp_ms, data }]
+                }
+                AssistantCommand::End => vec![AudioCommand::VrStop],
+                AssistantCommand::Listen => Vec::new(),
+            }
+        }
+    }
+    let host = Watched {
+        behavior: Some(Box::new(|| Box::new(Speech))),
+        ..Default::default()
+    };
     connect(&media_ports(&host), async |mut panel| {
         let car = &mut panel.car;
         car.introduce(OTHER).await;
-        panel.sink.voice(Voice::Format {
-            rate: 16_000,
-            channels: 1,
-        });
-        for service in [MIC_RECOG_START, VR_MODULE_STATUS, MODULE_STATUS, VR_INIT] {
-            car.expect(service).await;
-        }
+        let session = host.handle();
+        session
+            .send(Assistant(AssistantCommand::Reply))
+            .await
+            .unwrap();
+        car.expect(VR_INIT).await;
         for timestamp_ms in [0, 20, 40] {
             panel.sink.navi(Navi::Pcm {
                 timestamp_ms,
                 data: vec![1, 2],
             });
-            panel.sink.voice(Voice::Pcm {
-                timestamp_ms,
-                data: vec![3, 4],
-            });
+            session
+                .send(Assistant(AssistantCommand::Data {
+                    timestamp_ms,
+                    data: vec![3, 4],
+                }))
+                .await
+                .unwrap();
         }
-        panel.sink.voice(Voice::Ended);
+        session
+            .send(Assistant(AssistantCommand::End))
+            .await
+            .unwrap();
         panel.sink.media(Media::Ended);
+        for t in [0, 20, 40] {
+            assert_eq!(car.expect(VR_DATA).await.timestamp_ms, Some(t));
+        }
+        car.expect(VR_STOP).await;
         car.expect(NAVI_TTS_INIT).await;
         for t in [0, 20, 40] {
             assert_eq!(car.expect(NAVI_TTS_DATA).await.timestamp_ms, Some(t));
-            assert_eq!(car.expect(VR_DATA).await.timestamp_ms, Some(t));
         }
-        for service in [
-            VR_STOP,
-            MIC_RECORD_END,
-            VR_MODULE_STATUS,
-            MODULE_STATUS,
-            MEDIA_STOP,
-        ] {
-            car.expect(service).await;
-        }
+        car.expect(MEDIA_STOP).await;
     })
     .await;
 }
