@@ -178,11 +178,7 @@ mod tests {
         };
         assert_eq!(enlarged.millimetres(1920, 720), (195, 73));
         assert_eq!(
-            Physical {
-                scale: 50,
-                ..panel
-            }
-            .millimetres(1920, 720),
+            Physical { scale: 50, ..panel }.millimetres(1920, 720),
             (585, 219),
             "and twice the size the other way, so a smaller picture"
         );

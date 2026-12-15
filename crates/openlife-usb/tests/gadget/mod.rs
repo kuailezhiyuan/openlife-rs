@@ -31,7 +31,10 @@ async fn a_body_in_its_own_read_is_joined_to_its_header() {
         message.clone(),
     ]);
 
-    let chunk = frame::read_chunk(&mut reader).await.unwrap().expect("a chunk");
+    let chunk = frame::read_chunk(&mut reader)
+        .await
+        .unwrap()
+        .expect("a chunk");
     assert_eq!(chunk.channel, frame::CMD);
     assert_eq!(chunk.body, message);
 }
@@ -45,7 +48,10 @@ async fn a_header_is_taken_out_of_a_read_that_carries_more() {
     both.extend_from_slice(&message);
     let mut reader = fed(vec![both]);
 
-    let chunk = frame::read_chunk(&mut reader).await.unwrap().expect("a chunk");
+    let chunk = frame::read_chunk(&mut reader)
+        .await
+        .unwrap()
+        .expect("a chunk");
     assert_eq!(chunk.channel, frame::CMD);
     assert_eq!(chunk.body, message);
 }
