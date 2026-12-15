@@ -1,10 +1,5 @@
 use super::*;
-use openlife_md::{
-    AssistantCommand::*,
-    AudioCommand,
-    HostCommand::{Assistant, Audio},
-    InputEvent, VrStatus,
-};
+use openlife_md::{AssistantCommand::*, HostCommand::Assistant, InputEvent};
 use tokio::time::advance;
 
 async fn mic_block(hu: &mut DuplexStream, bytes: &[u8]) {
@@ -82,43 +77,28 @@ async fn voice_sources_share_the_last_accepted_press_and_preserve_raw_events() {
 
 #[tokio::test(start_paused = true)]
 async fn local_vr_echo_expires_at_1500ms_even_after_idle_and_leaves_the_key_live() {
-    for command in [
-        Assistant(Listen),
-        Audio(AudioCommand::SetVrModule(VrStatus::Running)),
-    ] {
-        replay("20772104", |mut hu, session, host| async move {
-            let assistant = matches!(command, Assistant(_));
-            session.try_send(command).unwrap();
-            if assistant {
-                start(&mut hu).await;
-                advance(Duration::from_millis(100)).await;
-                session.try_send(Assistant(End)).unwrap();
-                expect(&mut hu, MIC_RECORD_END).await;
-            } else {
-                expect(&mut hu, VR_MODULE_STATUS).await;
-                status(&mut hu, 1).await;
-                advance(Duration::from_millis(100)).await;
-                session
-                    .try_send(Audio(AudioCommand::ReportVrModule(VrStatus::Idle)))
-                    .unwrap();
-            }
-            status(&mut hu, 0).await;
+    replay("20772104", |mut hu, session, host| async move {
+        session.try_send(Assistant(Listen)).unwrap();
+        start(&mut hu).await;
+        advance(Duration::from_millis(100)).await;
+        session.try_send(Assistant(End)).unwrap();
+        expect(&mut hu, MIC_RECORD_END).await;
+        status(&mut hu, 0).await;
+        send(&mut hu, HU_MODULE_CONTROL, &[8, 4, 16, 1]).await;
+        sync_input(&mut hu).await;
+        assert!(host.presses.lock().unwrap().is_empty());
+        send(&mut hu, TOUCH_HARD_KEY, &[8, 0x21]).await;
+        sync_input(&mut hu).await;
+        assert_eq!(*host.presses.lock().unwrap(), [Command::Siri]);
+        for (elapsed, count) in [(1399, 1), (1, 2)] {
+            advance(Duration::from_millis(elapsed)).await;
             send(&mut hu, HU_MODULE_CONTROL, &[8, 4, 16, 1]).await;
             sync_input(&mut hu).await;
-            assert!(host.presses.lock().unwrap().is_empty());
-            send(&mut hu, TOUCH_HARD_KEY, &[8, 0x21]).await;
-            sync_input(&mut hu).await;
-            assert_eq!(*host.presses.lock().unwrap(), [Command::Siri]);
-            for (elapsed, count) in [(1399, 1), (1, 2)] {
-                advance(Duration::from_millis(elapsed)).await;
-                send(&mut hu, HU_MODULE_CONTROL, &[8, 4, 16, 1]).await;
-                sync_input(&mut hu).await;
-                assert_eq!(*host.presses.lock().unwrap(), vec![Command::Siri; count]);
-            }
-            assert_eq!(host.events.lock().unwrap().len(), 4);
-        })
-        .await;
-    }
+            assert_eq!(*host.presses.lock().unwrap(), vec![Command::Siri; count]);
+        }
+        assert_eq!(host.events.lock().unwrap().len(), 4);
+    })
+    .await;
 }
 
 #[tokio::test(start_paused = true)]
@@ -261,7 +241,8 @@ async fn late_honda_identification_applies_to_the_next_assistant_turn() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn generic_assistant_and_raw_audio_stay_independent() {
+async fn generic_assistant_and_outlet_voice_stay_independent() {
+    use openlife_md::Voice;
     for channel in ["20772104", "20772105"] {
         replay(channel, |mut hu, session, host| async move {
             if channel == "20772105" {
@@ -275,14 +256,14 @@ async fn generic_assistant_and_raw_audio_stay_independent() {
                 reply(&mut hu).await;
                 stop(&mut hu).await;
             }
-            session.try_send(Audio(AudioCommand::MicStart)).unwrap();
-            session
-                .try_send(Audio(AudioCommand::VrInit {
-                    rate: 24000,
-                    channels: 1,
-                }))
-                .unwrap();
+            let sink = host.outlet.sink();
+            sink.voice(Voice::Format {
+                rate: 24000,
+                channels: 1,
+            });
             expect(&mut hu, MIC_RECOG_START).await;
+            expect(&mut hu, VR_MODULE_STATUS).await;
+            status(&mut hu, 1).await;
             assert_eq!(expect(&mut hu, VR_INIT).await, proto::media_init(24000, 1));
             mic_block(&mut hu, &[1, 2]).await;
             assert_eq!(*host.mic.lock().unwrap(), [1, 2]);

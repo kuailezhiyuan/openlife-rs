@@ -59,7 +59,7 @@ pub enum SessionEvent {
     /// This is not a decoder ACK.
     VideoIdrSent,
     VideoKeyframeDemand(KeyframeReason),
-    /// The first Ch4 PCM frame is held until EmitTtsInit.
+    /// Hold the first prompt frame or the Ch4 call until EmitTtsInit.
     TtsStarting,
     /// The local write of NAVI_TTS_END completed.
     TtsEnded,
@@ -82,7 +82,7 @@ pub enum SessionAction {
 
 /// All callbacks run synchronously in the writer loop. Do not block or wait
 /// for a command. Use the supplied monotonic clock for absolute deadlines.
-/// The default event hook emits no actions. Forward unhandled events to a
+/// The default event hook opens Ch4 immediately. Forward unhandled events to a
 /// per-connection [StandardBehavior] to retain standard navigation, video
 /// and prompt handling. A behavior delaying Ch4 must eventually return
 /// [SessionAction::EmitTtsInit] or the prompt feed will remain paused.
@@ -133,6 +133,14 @@ pub trait SessionBehavior: Send {
         None
     }
 
+    /// Audio route for the next call.
+    fn call_mode(&self) -> crate::CallMode {
+        crate::CallMode::default()
+    }
+
+    /// Snapshot any call-specific behavior on admission and clear it after release.
+    fn call_changed(&mut self, _mode: Option<crate::CallMode>) {}
+
     /// Expand one assistant intent into ordered, individually confirmed writes.
     fn assistant(&mut self, _command: AssistantCommand) -> Vec<AudioCommand> {
         Vec::new()
@@ -171,8 +179,11 @@ pub trait SessionBehavior: Send {
     /// Only the outgoing copy is mutable. The original is retained for replay.
     fn filter_media(&mut self, _track: &mut Track, _art: &mut Option<Vec<u8>>) {}
 
-    fn on_event(&mut self, _now: Instant, _event: SessionEvent) -> Vec<SessionAction> {
-        Vec::new()
+    fn on_event(&mut self, _now: Instant, event: SessionEvent) -> Vec<SessionAction> {
+        match event {
+            SessionEvent::TtsStarting => vec![SessionAction::EmitTtsInit],
+            _ => Vec::new(),
+        }
     }
 
     /// Return a new deadline or None after consuming a Tick.
@@ -288,16 +299,15 @@ impl SessionBehavior for StandardBehavior {
 #[derive(Debug, PartialEq, Eq)]
 pub enum HostCommand {
     Navigation(HostNavigation),
-    /// The first audio command takes over voice for this connection. Do not
-    /// mix it with the outlet voice feed. Music and Ch4 remain independent.
-    Audio(AudioCommand),
+    /// A non-muted call owns audio until End has been written. Use one producer
+    /// for the call and resume ordinary feeds after Delegate::call_changed(None).
+    Call(crate::CallCommand),
     /// The standard behavior takes over the voice feed until AssistantCommand::End.
-    /// Finish the turn before submitting ordinary call audio or raw commands.
     Assistant(AssistantCommand),
 }
 
 /// One bounded FIFO per connection. Success means queued, not written.
-/// Commands wait for MD_INFO. Navigation and assistant commands also hold
+/// Commands wait for MD_INFO. Navigation, call and assistant commands also hold
 /// the FIFO until the initial module list has been sent.
 #[derive(Debug, Clone)]
 pub struct SessionHandle(mpsc::Sender<HostCommand>);

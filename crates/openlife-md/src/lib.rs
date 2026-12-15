@@ -26,5 +26,6 @@ pub use session::behavior::{
     HostCommand, HostNavigation, KeyframeReason, NavigationStatus, RouteId, SessionAction,
     SessionBehavior, SessionEvent, SessionHandle, StandardBehavior, VideoEncoderState,
 };
+pub use session::call::{CallCommand, CallMode};
 pub use session::handshake::{HandshakeEvent, HandshakeStep};
 pub use session::video::VideoRecovery;

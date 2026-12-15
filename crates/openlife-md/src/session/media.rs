@@ -213,10 +213,11 @@ impl<W: Sender> Session<'_, W> {
     /// same player announced twice, and says nothing: a stream that opens after
     /// a silence — which is every start, since the silence put the format down —
     /// is the case this is here for.
-    pub(super) async fn send_media(&mut self, item: Media, confirm_pcm: bool) -> Result<()> {
+    pub(super) async fn send_media(&mut self, item: Media, confirm: bool) -> Result<()> {
         if !self.behavior.carlife_music() {
-            self.media_format = None;
-            self.media_streaming = false;
+            // A late Bluetooth selection mutes future music. The player already
+            // opened on the wire still needs STOP before a call takes over.
+            self.media_streaming |= self.media_format.take().is_some();
             return Ok(());
         }
         match item {
@@ -248,7 +249,7 @@ impl<W: Sender> Session<'_, W> {
                 }
                 // Keep waiting PCM in the timed queue, not behind a stalled
                 // TCP write. USB already completes a whole packet inline.
-                if !confirm_pcm {
+                if !confirm {
                     return self.send_frame(MEDIA_DATA, timestamp_ms, &data).await;
                 }
                 if let Some(chunk) = outgoing(MEDIA_DATA, timestamp_ms, &data) {
@@ -266,7 +267,13 @@ impl<W: Sender> Session<'_, W> {
             Media::Ended => {
                 self.media_format = None;
                 self.media_streaming = false;
-                self.send(MEDIA_STOP, &[]).await
+                if !confirm {
+                    return self.send(MEDIA_STOP, &[]).await;
+                }
+                // A following call may start on another socket. Keep the local
+                // STOP completion so its first VR report cannot overtake it.
+                self.writes.media = Some(self.start_write(MEDIA_STOP, 0, &[], ()).await?);
+                Ok(())
             }
         }
     }
@@ -291,6 +298,12 @@ impl<W: Sender> Session<'_, W> {
     }
 
     pub(super) async fn emit_tts_init(&mut self) -> Result<()> {
+        if matches!(self.prompt, Prompt::CallPending) {
+            self.prompt = Prompt::Call;
+            return self
+                .call_write(NAVI_TTS_INIT, 0, &proto::media_init(16_000, 1))
+                .await;
+        }
         let Prompt::Buffered { timestamp_ms, data } = &mut self.prompt else {
             tracing::warn!("EmitTtsInit without a buffered prompt");
             return Ok(());
@@ -311,7 +324,7 @@ impl<W: Sender> Session<'_, W> {
     }
 
     pub(super) async fn close_navi(&mut self) -> Result<()> {
-        if matches!(self.prompt, Prompt::Playing { .. }) {
+        if matches!(self.prompt, Prompt::Playing { .. } | Prompt::Call) {
             self.writes.tts_end = Some(self.start_write(NAVI_TTS_END, 0, &[], ()).await?);
             self.prompt = Prompt::Closed;
         }
@@ -429,7 +442,7 @@ impl<W: Sender> Session<'_, W> {
                     if playing == was_moving {
                         return Ok(());
                     }
-                    let music = self.behavior.carlife_music();
+                    let music = !self.calls.owns_audio() && self.behavior.carlife_music();
                     if music && playing && had_reading {
                         self.send(MEDIA_RESUME_PLAY, &[]).await?;
                         // And then a start again, everything a start gets: a

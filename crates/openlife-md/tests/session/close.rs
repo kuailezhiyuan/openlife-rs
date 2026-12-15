@@ -107,7 +107,7 @@ async fn cancelling_before_version_releases_blocked_senders_without_writing() {
     let handle = watched.handle();
     for _ in 0..8 {
         handle
-            .try_send(HostCommand::Audio(crate::AudioCommand::MicStart))
+            .try_send(HostCommand::Call(crate::CallCommand::End))
             .unwrap();
     }
     let blocked = handle.send(HostCommand::Navigation(HostNavigation::SourceChanged));

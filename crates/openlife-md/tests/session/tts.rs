@@ -318,3 +318,36 @@ async fn prompt_sharing_navi_waits_for_an_in_flight_route_write() {
     );
     result.unwrap();
 }
+
+#[tokio::test(start_paused = true)]
+async fn queued_call_end_cannot_defer_the_tick_that_opens_its_prompt() {
+    use crate::{CallCommand, HostCommand::Call};
+    let watched = delayed_prompt(Default::default());
+    let ports = ports(
+        quiet(),
+        &watched,
+        home(),
+        Arc::new(Report::new()),
+        no_location(),
+    );
+    let (device, pipe) = tokio::io::duplex(65536);
+    let settings = Machine::default();
+    let peer = async {
+        let mut car = Car { pipe };
+        car.introduce("20062100").await;
+        let session = watched.handle();
+        session
+            .try_send(Call(CallCommand::Start { microphone: false }))
+            .unwrap();
+        session.try_send(Call(CallCommand::End)).unwrap();
+        for id in [MODULE_STATUS, NAVI_TTS_INIT, NAVI_TTS_END, MODULE_STATUS] {
+            car.expect(id).await;
+        }
+    };
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::join!(run(device, &settings, None, &ports), peer)
+    })
+    .await
+    .unwrap();
+    result.unwrap();
+}

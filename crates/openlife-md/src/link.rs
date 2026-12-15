@@ -108,6 +108,11 @@ pub trait Delegate: Send + Sync {
     /// Clear session state on `session(false)` without waiting for a final snapshot.
     fn state_changed(&self, _state: SessionState) {}
 
+    /// The selected format is available when Start is accepted, before the
+    /// first playback write. None releases the host after the final local write.
+    /// Clear on session(false) too, as a disconnect can interrupt any write.
+    fn call_changed(&self, _mode: Option<crate::CallMode>) {}
+
     /// Called once after a final VR_IDLE in an audio batch is written locally.
     /// A standalone idle report counts even without a preceding VR_RUNNING.
     /// Intermediate reports and handshake snapshots do not trigger this callback.
