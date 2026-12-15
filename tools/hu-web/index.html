@@ -83,6 +83,7 @@ function video(data) {
     let end = i + 2;
     while (end + 2 < data.length && (data[end] || data[end+1] || data[end+2] !== 1)) end++;
     if (end + 2 >= data.length) end = data.length;
+    else if (end > i + 2 && data[end - 1] === 0) end--;
     const nal = data.slice(i-2, end);
     if (type === 7) { sps = nal; hasSps = true; }
     else { pps = nal; hasPps = true; }
@@ -128,7 +129,7 @@ function pcm(channel, view) {
   source.connect(gain);
   track.sources.add(source);
   source.onended = () => track.sources.delete(source);
-  if (track.end <= audio.currentTime) track.end = audio.currentTime + 0.04;
+  if (track.end <= audio.currentTime || track.end > audio.currentTime + 0.5) track.end = audio.currentTime + 0.04;
   source.start(track.end);
   track.end += buffer.duration;
 }

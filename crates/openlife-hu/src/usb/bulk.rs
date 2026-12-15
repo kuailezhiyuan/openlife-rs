@@ -24,7 +24,7 @@ pub(super) fn transport(
     let writer = reader.clone();
     Bulk(
         move |buf: &mut [u8]| reader.read_bulk(input, buf, Duration::from_millis(100)),
-        move |buf: &[u8]| writer.write_bulk(output, buf, Duration::from_secs(5)),
+        move |buf: &[u8]| writer.write_bulk(output, buf, Duration::from_millis(500)),
     )
 }
 
@@ -75,11 +75,18 @@ where
         let (writes, mut requests) = mpsc::channel::<Request>(1);
         tokio::task::spawn_blocking(move || {
             while let Some(request) = requests.blocking_recv() {
-                let result = write_frame(&request.chunk, |bytes| {
+                let mut timeouts = 0u8;
+                let result = write_frame(&request.chunk, |bytes| loop {
                     if requests.is_closed() {
                         return Err(rusb::Error::Interrupted);
                     }
-                    write(bytes)
+                    match write(bytes) {
+                        Err(rusb::Error::Timeout) if timeouts < 9 => {
+                            timeouts += 1;
+                            continue;
+                        }
+                        other => return other,
+                    }
                 });
                 let failed = result.is_err();
                 if let Err(result) = request.done.send(result) {
@@ -121,6 +128,21 @@ fn write_frame(
     mut write: impl FnMut(&[u8]) -> rusb::Result<usize>,
 ) -> io::Result<()> {
     let header = frame::outer_head(chunk.channel, chunk.body.len());
+    let total = header.len() + chunk.body.len();
+    if total <= 16 * 1024 {
+        let mut combined = Vec::with_capacity(total);
+        combined.extend_from_slice(&header);
+        combined.extend_from_slice(&chunk.body);
+        let mut bytes = combined.as_slice();
+        while !bytes.is_empty() {
+            let n = write(bytes).map_err(io::Error::other)?;
+            if n == 0 {
+                return Err(io::ErrorKind::WriteZero.into());
+            }
+            bytes = &bytes[n..];
+        }
+        return Ok(());
+    }
     for mut bytes in [&header[..], &chunk.body] {
         while !bytes.is_empty() {
             let n = write(&bytes[..bytes.len().min(16 * 1024)]).map_err(io::Error::other)?;

@@ -3,26 +3,38 @@ use aes::cipher::{generic_array::GenericArray, BlockDecrypt, BlockEncrypt, KeyIn
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use rsa::{pkcs8::EncodePublicKey, Pkcs1v15Encrypt, RsaPrivateKey};
 
+#[derive(Clone)]
+enum AesSchedule {
+    Aes128(aes::Aes128),
+    Aes192(aes::Aes192),
+    Aes256(aes::Aes256),
+}
+
 /// AES-128/192/256 ECB content cipher with PKCS#7 padding.
 #[derive(Clone)]
 pub struct ContentCipher {
-    key: Vec<u8>,
+    schedule: AesSchedule,
+    bits: usize,
 }
 
 impl std::fmt::Debug for ContentCipher {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ContentCipher")
-            .field("bits", &(self.key.len() * 8))
+            .field("bits", &self.bits)
             .finish()
     }
 }
 
 impl ContentCipher {
     pub fn new(key: Vec<u8>) -> Result<Self, &'static str> {
-        if !matches!(key.len(), 16 | 24 | 32) {
-            return Err("invalid AES key length");
-        }
-        Ok(Self { key })
+        let bits = key.len() * 8;
+        let schedule = match key.len() {
+            16 => AesSchedule::Aes128(aes::Aes128::new_from_slice(&key).expect("validated 16B key")),
+            24 => AesSchedule::Aes192(aes::Aes192::new_from_slice(&key).expect("validated 24B key")),
+            32 => AesSchedule::Aes256(aes::Aes256::new_from_slice(&key).expect("validated 32B key")),
+            _ => return Err("invalid AES key length"),
+        };
+        Ok(Self { schedule, bits })
     }
 
     pub fn encrypt(&self, plaintext: &[u8]) -> Vec<u8> {
@@ -40,38 +52,48 @@ impl ContentCipher {
         if ciphertext.is_empty() {
             return Ok(Vec::new());
         }
-        if !ciphertext.len().is_multiple_of(16) {
+        let mut data = ciphertext.to_vec();
+        self.decrypt_in_place(&mut data)?;
+        Ok(data)
+    }
+
+    pub fn decrypt_in_place(&self, data: &mut Vec<u8>) -> Result<(), &'static str> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        if !data.len().is_multiple_of(16) {
             return Err("AES body not block aligned");
         }
-        let mut data = ciphertext.to_vec();
-        self.apply(&mut data, false);
+        self.apply(data, false);
         let pad = *data.last().ok_or("missing AES padding")? as usize;
-        if pad == 0 || pad > 16 || pad > data.len() || !data[data.len() - pad..].iter().all(|&b| b as usize == pad) {
+        if pad == 0
+            || pad > 16
+            || pad > data.len()
+            || !data[data.len() - pad..].iter().all(|&b| b as usize == pad)
+        {
             return Err("invalid AES padding");
         }
         data.truncate(data.len() - pad);
-        Ok(data)
+        Ok(())
     }
 
     fn apply(&self, data: &mut [u8], encrypt: bool) {
         macro_rules! run_cipher {
-            ($cipher:ty) => {{
-                let cipher = <$cipher>::new_from_slice(&self.key).expect("validated key length");
+            ($cipher:expr) => {{
                 for block in data.chunks_exact_mut(16) {
                     let block = GenericArray::from_mut_slice(block);
                     if encrypt {
-                        cipher.encrypt_block(block);
+                        $cipher.encrypt_block(block);
                     } else {
-                        cipher.decrypt_block(block);
+                        $cipher.decrypt_block(block);
                     }
                 }
             }};
         }
-        match self.key.len() {
-            16 => run_cipher!(aes::Aes128),
-            24 => run_cipher!(aes::Aes192),
-            32 => run_cipher!(aes::Aes256),
-            _ => unreachable!("validated key length"),
+        match &self.schedule {
+            AesSchedule::Aes128(c) => run_cipher!(c),
+            AesSchedule::Aes192(c) => run_cipher!(c),
+            AesSchedule::Aes256(c) => run_cipher!(c),
         }
     }
 }

@@ -14,7 +14,7 @@ use openlife_proto::{
 };
 use std::{collections::VecDeque, time::Duration};
 use tokio::{
-    sync::mpsc,
+    sync::{mpsc, oneshot},
     time::{self, Instant},
 };
 use writes::Writes;
@@ -31,8 +31,10 @@ struct Session<'a, F> {
     early_video: VecDeque<Event>,
     early_mobile: Option<proto::MobileIdentity>,
     admitted: bool,
+    admit_acked: bool,
     encrypt_ready: bool,
     pre_rsa: Option<(RsaKeyExchange, String)>,
+    rsa_requested: bool,
     rsa_exchange: Option<RsaKeyExchange>,
     pending_cipher: Option<ContentCipher>,
     decrypt_cipher: Option<ContentCipher>,
@@ -63,15 +65,13 @@ pub async fn run<T: Transport>(
     let mut heartbeat = time::interval(Duration::from_secs(1));
     heartbeat.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
     let timeout = config.timeout;
-    let pre_rsa = if config.dialect == crate::HandshakeDialect::CarWithEncrypted41 {
-        Some(
-            tokio::task::spawn_blocking(|| RsaKeyExchange::generate(&mut rand::thread_rng()))
-                .await?
-                .map_err(|e| anyhow::anyhow!(e))?,
-        )
-    } else {
-        None
-    };
+    let (pre_rsa_tx, mut pre_rsa_rx) = oneshot::channel();
+    let mut pre_rsa_pending = config.dialect == crate::HandshakeDialect::CarWithEncrypted41;
+    if pre_rsa_pending {
+        tokio::task::spawn_blocking(move || {
+            let _ = pre_rsa_tx.send(RsaKeyExchange::generate(&mut rand::thread_rng()));
+        });
+    }
     let mut session = Session {
         phase: Phase::Version,
         deadline: Instant::now() + timeout,
@@ -82,8 +82,10 @@ pub async fn run<T: Transport>(
         early_video: VecDeque::new(),
         early_mobile: None,
         admitted: false,
+        admit_acked: false,
         encrypt_ready: false,
-        pre_rsa,
+        pre_rsa: None,
+        rsa_requested: false,
         rsa_exchange: None,
         pending_cipher: None,
         decrypt_cipher: None,
@@ -112,6 +114,13 @@ pub async fn run<T: Transport>(
         // without cancelling a partial write when the phone sends more frames.
         loop {
             tokio::select! {
+                result = &mut pre_rsa_rx, if pre_rsa_pending => {
+                    pre_rsa_pending = false;
+                    let pair = result
+                        .context("RSA key generation cancelled")?
+                        .map_err(|e| anyhow::anyhow!(e))?;
+                    session.on_pre_rsa_ready(pair)?;
+                }
                 result = &mut pending, if !idle => session.written(result?)?,
                 _ = time::sleep_until(session.deadline), if idle && !matches!(session.phase, Phase::Paused) => {
                     anyhow::bail!("HU session timed out during {}", session.phase.name())
@@ -120,10 +129,12 @@ pub async fn run<T: Transport>(
                     retry_at = Instant::now() + Duration::from_millis(1500);
                     if !pause_sent {
                         pause_sent = true;
-                        eprintln!("No USB version reply after 1.5s, retrying with PAUSE then VERSION");
+                        #[cfg(feature = "usb")]
+                        tracing::debug!("No USB version reply after 1.5s, retrying with PAUSE then VERSION");
                         session.writes.send(HU_VIDEO_ENCODER_PAUSE, &[], After::Sent)?;
                     } else {
-                        eprintln!("Waiting for phone USB accessory permission / VERSION reply, retrying VERSION");
+                        #[cfg(feature = "usb")]
+                        tracing::debug!("Waiting for phone USB accessory permission / VERSION reply, retrying VERSION");
                     }
                     session.version()?;
                 }
@@ -156,8 +167,8 @@ impl<F: FnMut(Event)> Session<'_, F> {
         if let Some(cipher) = &self.decrypt_cipher {
             // Xiaomi 4.1 encrypts CMD, VIDEO, TTS, VR, and MEDIA_INIT, while MEDIA_DATA remains raw PCM.
             if !msg.body.is_empty() && msg.service_type != MEDIA_DATA {
-                msg.body = cipher
-                    .decrypt(&msg.body)
+                cipher
+                    .decrypt_in_place(&mut msg.body)
                     .map_err(|e| anyhow::anyhow!("decrypt {:#x}: {e}", msg.service_type))?;
             }
         }
@@ -206,7 +217,6 @@ enum Phase {
     Challenge {
         mobile: proto::MobileIdentity,
         nonce: String,
-        legal: bool,
     },
     KeyExchange(proto::MobileIdentity),
     Init(proto::MobileIdentity),

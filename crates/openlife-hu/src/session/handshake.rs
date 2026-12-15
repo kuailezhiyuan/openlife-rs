@@ -27,6 +27,35 @@ impl<F> Session<'_, F> {
         }
     }
 
+    pub(super) fn on_pre_rsa_ready(&mut self, pair: (RsaKeyExchange, String)) -> Result<()> {
+        if self.rsa_requested {
+            self.rsa_requested = false;
+            self.rsa_exchange = Some(pair.0);
+            self.writes.send(
+                HU_RSA_PUBLIC_KEY,
+                &proto::crypto_payload(&pair.1),
+                After::Sent,
+            )?;
+        } else {
+            self.pre_rsa = Some(pair);
+        }
+        Ok(())
+    }
+
+    fn maybe_ack_admission(&mut self) -> Result<()> {
+        if self.admitted
+            && !self.admit_acked
+            && matches!(
+                self.config.dialect,
+                HandshakeDialect::SystemPlain32 | HandshakeDialect::CarWithEncrypted41
+            )
+        {
+            self.admit_acked = true;
+            self.writes.send(HU_MD_AUTH_RESULT_ACK, &[], After::Sent)?;
+        }
+        Ok(())
+    }
+
     fn on_mobile_identity(&mut self, mobile: proto::MobileIdentity) -> Result<()> {
         self.writes.send(
             HU_STATISTIC_INFO,
@@ -40,17 +69,16 @@ impl<F> Session<'_, F> {
         )?;
         match self.config.dialect {
             HandshakeDialect::Standard | HandshakeDialect::CarWithEncrypted41 => {
+                if self.config.dialect == HandshakeDialect::CarWithEncrypted41 {
+                    self.maybe_ack_admission()?;
+                }
                 let nonce = format!("{:032x}", rand::random::<u128>());
                 self.writes.send(
                     HU_AUTHEN_REQUEST,
                     &proto::authen_request(&format!("2.0;{nonce}")),
                     After::Sent,
                 )?;
-                self.phase = Phase::Challenge {
-                    mobile,
-                    nonce,
-                    legal: false,
-                };
+                self.phase = Phase::Challenge { mobile, nonce };
             }
             HandshakeDialect::SystemPlain30 => {
                 self.writes.send(
@@ -62,8 +90,7 @@ impl<F> Session<'_, F> {
             }
             HandshakeDialect::SystemPlain32 => {
                 if self.admitted {
-                    self.writes
-                        .send(HU_MD_AUTH_RESULT_ACK, &[], After::Sent)?;
+                    self.maybe_ack_admission()?;
                     self.writes.send(
                         HU_VIDEO_ENCODER_INIT,
                         &proto::video_encoder_info(self.config.video),
@@ -113,22 +140,14 @@ impl<F> Session<'_, F> {
                 );
                 self.admitted = true;
                 match std::mem::replace(&mut self.phase, Phase::Identity) {
-                    Phase::Challenge {
-                        mobile,
-                        nonce,
-                        legal: _,
-                    } => {
+                    Phase::Challenge { mobile, nonce } => {
                         if self.config.dialect == HandshakeDialect::CarWithEncrypted41 {
-                            self.writes.send(HU_MD_AUTH_RESULT_ACK, &[], After::Sent)?;
+                            self.maybe_ack_admission()?;
                         }
-                        self.phase = Phase::Challenge {
-                            mobile,
-                            nonce,
-                            legal: true,
-                        };
+                        self.phase = Phase::Challenge { mobile, nonce };
                     }
                     Phase::KeyExchange(mobile) => {
-                        self.writes.send(HU_MD_AUTH_RESULT_ACK, &[], After::Sent)?;
+                        self.maybe_ack_admission()?;
                         if self.encrypt_ready {
                             self.writes.send(
                                 HU_VIDEO_ENCODER_INIT,
@@ -141,8 +160,7 @@ impl<F> Session<'_, F> {
                         }
                     }
                     Phase::Admission32(mobile) => {
-                        self.writes
-                            .send(HU_MD_AUTH_RESULT_ACK, &[], After::Sent)?;
+                        self.maybe_ack_admission()?;
                         self.writes.send(
                             HU_VIDEO_ENCODER_INIT,
                             &proto::video_encoder_info(self.config.video),
@@ -159,16 +177,14 @@ impl<F> Session<'_, F> {
                 After::Sent,
             )?,
             MD_AUTHEN_RESPONSE => {
-                let Phase::Challenge {
-                    mobile,
-                    nonce,
-                    legal,
-                } = std::mem::replace(&mut self.phase, Phase::Rejecting)
+                let Phase::Challenge { mobile, nonce } =
+                    std::mem::replace(&mut self.phase, Phase::Rejecting)
                 else {
                     anyhow::bail!("unexpected MD_AUTHEN_RESPONSE")
                 };
                 let expected = auth::answer_md5_v2(&mobile, &nonce);
-                let after = if !legal && self.config.dialect != HandshakeDialect::CarWithEncrypted41
+                let after = if !self.admitted
+                    && self.config.dialect != HandshakeDialect::CarWithEncrypted41
                 {
                     After::Reject("missing MD_AUTHEN_RESULT during challenge")
                 } else if self.config.strict_auth
@@ -198,23 +214,23 @@ impl<F> Session<'_, F> {
                 ensure!(
                     self.config.dialect == HandshakeDialect::CarWithEncrypted41
                         && matches!(self.phase, Phase::KeyExchange(_))
-                        && self.rsa_exchange.is_none(),
+                        && self.rsa_exchange.is_none()
+                        && !self.rsa_requested,
                     "unexpected MD_RSA_KEY_REQUEST"
                 );
-                let (exchange, pub_b64) = match self.pre_rsa.take() {
-                    Some(pair) => pair,
-                    None => RsaKeyExchange::generate(&mut rand::thread_rng())
-                        .map_err(|e| anyhow::anyhow!(e))?,
-                };
                 if let Some(probe) = &self.config.probe {
                     probe.authentication.store(true, Ordering::Relaxed);
                 }
-                self.rsa_exchange = Some(exchange);
-                self.writes.send(
-                    HU_RSA_PUBLIC_KEY,
-                    &proto::crypto_payload(&pub_b64),
-                    After::Sent,
-                )?;
+                if let Some((exchange, pub_b64)) = self.pre_rsa.take() {
+                    self.rsa_exchange = Some(exchange);
+                    self.writes.send(
+                        HU_RSA_PUBLIC_KEY,
+                        &proto::crypto_payload(&pub_b64),
+                        After::Sent,
+                    )?;
+                } else {
+                    self.rsa_requested = true;
+                }
             }
             MD_AES_SEED => {
                 ensure!(
@@ -254,6 +270,7 @@ impl<F> Session<'_, F> {
                 self.decrypt_cipher = Some(cipher);
                 self.encrypt_ready = true;
                 if self.admitted {
+                    self.maybe_ack_admission()?;
                     self.writes.send(
                         HU_VIDEO_ENCODER_INIT,
                         &proto::video_encoder_info(self.config.video),

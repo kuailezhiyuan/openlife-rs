@@ -198,6 +198,9 @@ pub fn validate_inner(channel: u32, bytes: &[u8]) -> io::Result<()> {
 
 /// Validate an exact message boundary under the given channel-7 mode.
 pub fn validate_inner_for(channel: u32, mode: Channel7Mode, bytes: &[u8]) -> io::Result<()> {
+    if channel == CMD && bytes == [0, 0, 0, 0, 0, 2, 0, 2] {
+        return Ok(());
+    }
     if inner_size_for(channel, mode, bytes)? != bytes.len() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,

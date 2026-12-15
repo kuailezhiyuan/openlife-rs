@@ -186,10 +186,12 @@ fn auto_probe_stops_on_transport_video_sync_or_exhausted_dialects() {
 
     let mut selection = DialectSelection::new(true, HandshakeDialect::CarWithEncrypted41);
     let mut tried = vec![selection.current()];
+    let mut rounds = 1;
 
     assert!(next_auto_probe_delay(
         &mut selection,
         &mut tried,
+        &mut rounds,
         ProbeEvidence::default(),
         RoundEnd::Transport,
     )
@@ -198,6 +200,7 @@ fn auto_probe_stops_on_transport_video_sync_or_exhausted_dialects() {
     assert!(next_auto_probe_delay(
         &mut selection,
         &mut tried,
+        &mut rounds,
         ProbeEvidence {
             video_sync: true,
             ..Default::default()
@@ -210,12 +213,36 @@ fn auto_probe_stops_on_transport_video_sync_or_exhausted_dialects() {
         version_rejected: true,
         ..Default::default()
     };
-    assert!(next_auto_probe_delay(&mut selection, &mut tried, reject, RoundEnd::Command).is_some());
+    assert!(
+        next_auto_probe_delay(&mut selection, &mut tried, &mut rounds, reject, RoundEnd::Command)
+            .is_some()
+    );
     assert_eq!(selection.current(), HandshakeDialect::SystemPlain30);
-    assert!(next_auto_probe_delay(&mut selection, &mut tried, reject, RoundEnd::Command).is_some());
+
+    // Same-dialect retries (switched: false) are allowed within MAX_AUTO_PROBE_ROUNDS.
+    assert!(next_auto_probe_delay(
+        &mut selection,
+        &mut tried,
+        &mut rounds,
+        ProbeEvidence::default(),
+        RoundEnd::Command
+    )
+    .is_some());
+    assert_eq!(selection.current(), HandshakeDialect::SystemPlain30);
+
+    assert!(
+        next_auto_probe_delay(&mut selection, &mut tried, &mut rounds, reject, RoundEnd::Command)
+            .is_some()
+    );
     assert_eq!(selection.current(), HandshakeDialect::SystemPlain32);
-    assert!(next_auto_probe_delay(&mut selection, &mut tried, reject, RoundEnd::Command).is_some());
+    assert!(
+        next_auto_probe_delay(&mut selection, &mut tried, &mut rounds, reject, RoundEnd::Command)
+            .is_some()
+    );
     assert_eq!(selection.current(), HandshakeDialect::Standard);
     // Do not cycle back into already-tried dialects.
-    assert!(next_auto_probe_delay(&mut selection, &mut tried, reject, RoundEnd::Command).is_none());
+    assert!(
+        next_auto_probe_delay(&mut selection, &mut tried, &mut rounds, reject, RoundEnd::Command)
+            .is_none()
+    );
 }

@@ -238,13 +238,16 @@ fn build_features(
     features
 }
 
+const MAX_AUTO_PROBE_ROUNDS: u8 = 6;
+
 fn next_auto_probe_delay(
     selection: &mut DialectSelection,
     tried: &mut Vec<HandshakeDialect>,
+    rounds: &mut u8,
     evidence: ProbeEvidence,
     cause: RoundEnd,
 ) -> Option<Duration> {
-    if cause == RoundEnd::Transport || evidence.video_sync {
+    if cause == RoundEnd::Transport || evidence.video_sync || *rounds >= MAX_AUTO_PROBE_ROUNDS {
         return None;
     }
     match selection.on_round_ended(evidence, cause) {
@@ -252,7 +255,15 @@ fn next_auto_probe_delay(
             delay,
             switched: true,
         } if !tried.contains(&selection.current()) => {
+            *rounds += 1;
             tried.push(selection.current());
+            Some(delay)
+        }
+        ProbeAction::Retry {
+            delay,
+            switched: false,
+        } => {
+            *rounds += 1;
             Some(delay)
         }
         _ => None,
@@ -282,6 +293,7 @@ async fn connect(
         RequestedProfile::Fixed((_, dialect, _)) => DialectSelection::new(false, dialect),
     };
     let mut tried = vec![selection.current()];
+    let mut rounds = 1u8;
     let progress = Arc::new(ProbeProgress::default());
 
     loop {
@@ -392,7 +404,7 @@ async fn connect(
                     RoundEnd::Command
                 });
                 if let Some(delay) =
-                    next_auto_probe_delay(&mut selection, &mut tried, evidence, cause)
+                    next_auto_probe_delay(&mut selection, &mut tried, &mut rounds, evidence, cause)
                 {
                     eprintln!(
                         "Auto dialect probe round ended ({err:#}); switching in {:.1}s -> {}.{} ({:?})",
@@ -523,7 +535,7 @@ async fn bridge(ws: &mut WebSocket, connection: impl Transport, config: Config<'
     let hu = openlife_hu::run(connection, config, rx, move |e| {
         if let Err(err) = events.try_send(e) {
             if let Some(notify) = failed.take() {
-                notify.send(err.to_string()).expect("bridge alive");
+                let _ = notify.send(err.to_string());
             }
         }
     });
