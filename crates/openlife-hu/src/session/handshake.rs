@@ -42,6 +42,11 @@ impl<F: FnMut(Event)> Session<F> {
         Ok(())
     }
 
+    pub(super) fn on_aes_seed_ready(&mut self, cipher: openlife_proto::ContentCipher) -> Result<()> {
+        self.pending_cipher = Some(cipher);
+        self.writes.send(HU_AES_ACK, &[], After::Sent)
+    }
+
     fn maybe_ack_admission(&mut self) -> Result<()> {
         if self.admitted
             && !self.admit_acked
@@ -246,20 +251,22 @@ impl<F: FnMut(Event)> Session<F> {
                 ensure!(
                     self.config.dialect == HandshakeDialect::CarWithEncrypted41
                         && self.phase == Phase::KeyExchange
-                        && self.pending_cipher.is_none(),
+                        && self.pending_cipher.is_none()
+                        && self.seed_decrypt_rx.is_none(),
                     "unexpected MD_AES_SEED"
                 );
                 let exchange = self
                     .rsa_exchange
-                    .as_ref()
+                    .clone()
                     .context("MD_AES_SEED before RSA key")?;
-                let seed_b64 =
-                    proto::decode_crypto_payload(body).context("invalid MD_AES_SEED payload")?;
-                let cipher = exchange
-                    .decrypt_seed(seed_b64)
-                    .map_err(|e| anyhow::anyhow!(e))?;
-                self.pending_cipher = Some(cipher);
-                self.writes.send(HU_AES_ACK, &[], After::Sent)?;
+                let seed_b64 = proto::decode_crypto_payload(body)
+                    .context("invalid MD_AES_SEED payload")?
+                    .to_owned();
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                self.seed_decrypt_rx = Some(rx);
+                tokio::task::spawn_blocking(move || {
+                    let _ = tx.send(exchange.decrypt_seed(&seed_b64));
+                });
             }
             MD_ENCRYPT_READY => {
                 ensure!(

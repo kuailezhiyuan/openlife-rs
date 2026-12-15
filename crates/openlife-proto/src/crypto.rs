@@ -80,7 +80,24 @@ impl ContentCipher {
     fn apply(&self, data: &mut [u8], encrypt: bool) {
         macro_rules! run_cipher {
             ($cipher:expr) => {{
-                for block in data.chunks_exact_mut(16) {
+                let mut blocks = [GenericArray::default(); 8];
+                let mut rest = data;
+                while rest.len() >= 16 * 8 {
+                    let (head, tail) = rest.split_at_mut(16 * 8);
+                    for (dst, src) in blocks.iter_mut().zip(head.chunks_exact(16)) {
+                        dst.copy_from_slice(src);
+                    }
+                    if encrypt {
+                        $cipher.encrypt_blocks(&mut blocks);
+                    } else {
+                        $cipher.decrypt_blocks(&mut blocks);
+                    }
+                    for (dst, src) in head.chunks_exact_mut(16).zip(blocks.iter()) {
+                        dst.copy_from_slice(src);
+                    }
+                    rest = tail;
+                }
+                for block in rest.chunks_exact_mut(16) {
                     let block = GenericArray::from_mut_slice(block);
                     if encrypt {
                         $cipher.encrypt_block(block);

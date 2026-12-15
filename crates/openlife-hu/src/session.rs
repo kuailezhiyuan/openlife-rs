@@ -20,6 +20,7 @@ use tokio::{
 use writes::Writes;
 
 const MAX_EARLY_VIDEO: usize = 8;
+const MAX_EARLY_VIDEO_BYTES: usize = 512 * 1024;
 
 struct Session<F> {
     phase: Phase,
@@ -29,6 +30,7 @@ struct Session<F> {
     writes: Writes,
     heartbeat: time::Interval,
     early_video: VecDeque<Event>,
+    early_video_bytes: usize,
     mobile: Option<proto::MobileIdentity>,
     challenge_nonce: Option<String>,
     admitted: bool,
@@ -37,6 +39,7 @@ struct Session<F> {
     pre_rsa: Option<(RsaKeyExchange, String)>,
     rsa_requested: bool,
     rsa_exchange: Option<RsaKeyExchange>,
+    seed_decrypt_rx: Option<oneshot::Receiver<std::result::Result<ContentCipher, &'static str>>>,
     pending_cipher: Option<ContentCipher>,
     decrypt_cipher: Option<ContentCipher>,
 }
@@ -81,6 +84,7 @@ pub async fn run<T: Transport>(
         writes: Writes::default(),
         heartbeat,
         early_video: VecDeque::new(),
+        early_video_bytes: 0,
         mobile: None,
         challenge_nonce: None,
         admitted: false,
@@ -89,6 +93,7 @@ pub async fn run<T: Transport>(
         pre_rsa: None,
         rsa_requested: false,
         rsa_exchange: None,
+        seed_decrypt_rx: None,
         pending_cipher: None,
         decrypt_cipher: None,
     };
@@ -100,15 +105,10 @@ pub async fn run<T: Transport>(
     tokio::pin!(incoming);
     let deadline_sleep = time::sleep_until(session.deadline);
     tokio::pin!(deadline_sleep);
-    let mut current_deadline = session.deadline;
     let retry_sleep = time::sleep_until(retry_at);
     tokio::pin!(retry_sleep);
     let mut eof = false;
     loop {
-        if session.deadline != current_deadline {
-            current_deadline = session.deadline;
-            deadline_sleep.as_mut().reset(current_deadline);
-        }
         let next = session.writes.next();
         if eof && next.is_none() {
             ensure!(session.phase.ready(), "MD disconnected during handshake");
@@ -126,10 +126,7 @@ pub async fn run<T: Transport>(
         // Submission itself can block on a serial transport. Keep polling both halves
         // without cancelling a partial write when the phone sends more frames.
         loop {
-            if session.deadline != current_deadline {
-                current_deadline = session.deadline;
-                deadline_sleep.as_mut().reset(current_deadline);
-            }
+            let seed_pending = session.seed_decrypt_rx.is_some();
             tokio::select! {
                 result = &mut pre_rsa_rx, if pre_rsa_pending => {
                     pre_rsa_pending = false;
@@ -138,9 +135,25 @@ pub async fn run<T: Transport>(
                         .map_err(|e| anyhow::anyhow!(e))?;
                     session.on_pre_rsa_ready(pair)?;
                 }
+                result = async {
+                    match session.seed_decrypt_rx.as_mut() {
+                        Some(rx) => rx.await,
+                        None => std::future::pending().await,
+                    }
+                }, if seed_pending => {
+                    session.seed_decrypt_rx = None;
+                    let cipher = result
+                        .context("AES seed decryption cancelled")?
+                        .map_err(|e| anyhow::anyhow!(e))?;
+                    session.on_aes_seed_ready(cipher)?;
+                }
                 result = &mut pending, if !idle => session.written(result?)?,
                 _ = &mut deadline_sleep, if idle && !matches!(session.phase, Phase::Paused) => {
-                    anyhow::bail!("HU session timed out during {}", session.phase.name())
+                    if Instant::now() < session.deadline {
+                        deadline_sleep.as_mut().reset(session.deadline);
+                    } else {
+                        anyhow::bail!("HU session timed out during {}", session.phase.name());
+                    }
                 }
                 _ = &mut retry_sleep, if idle && session.config.resume_usb && matches!(session.phase, Phase::Version) => {
                     retry_at = Instant::now() + Duration::from_millis(1500);
@@ -219,9 +232,20 @@ impl<F: FnMut(Event)> Session<F> {
                     if matches!(self.phase, Phase::Playing) {
                         (self.emit)(event);
                     } else {
-                        if self.early_video.len() >= MAX_EARLY_VIDEO {
-                            self.early_video.pop_front();
+                        let incoming_bytes = match &event {
+                            Event::Video { data, .. } => data.len(),
+                            _ => 0,
+                        };
+                        while self.early_video.len() >= MAX_EARLY_VIDEO
+                            || (!self.early_video.is_empty()
+                                && self.early_video_bytes + incoming_bytes > MAX_EARLY_VIDEO_BYTES)
+                        {
+                            if let Some(Event::Video { data, .. }) = self.early_video.pop_front() {
+                                self.early_video_bytes =
+                                    self.early_video_bytes.saturating_sub(data.len());
+                            }
                         }
+                        self.early_video_bytes += incoming_bytes;
                         self.early_video.push_back(event);
                     }
                 }

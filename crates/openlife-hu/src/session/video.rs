@@ -70,7 +70,8 @@ impl<F: FnMut(Event)> Session<F> {
                 self.deadline = Instant::now() + self.config.timeout;
             }
         }
-        if matches!(self.phase, Phase::Playing) {
+        if self.phase == Phase::Playing {
+            self.early_video_bytes = 0;
             for event in self.early_video.drain(..) {
                 (self.emit)(event);
             }

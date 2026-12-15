@@ -74,9 +74,10 @@ where
         });
         let (writes, mut requests) = mpsc::channel::<Request>(1);
         tokio::task::spawn_blocking(move || {
+            let mut scratch = vec![0u8; 16 * 1024];
             while let Some(request) = requests.blocking_recv() {
                 let mut timeouts = 0u8;
-                let result = write_frame(&request.chunk, |bytes| loop {
+                let result = write_frame(&request.chunk, &mut scratch, |bytes| loop {
                     if requests.is_closed() {
                         return Err(rusb::Error::Interrupted);
                     }
@@ -125,15 +126,15 @@ impl AsyncRead for Input {
 
 fn write_frame(
     chunk: &Chunk,
+    scratch: &mut [u8],
     mut write: impl FnMut(&[u8]) -> rusb::Result<usize>,
 ) -> io::Result<()> {
     let header = frame::outer_head(chunk.channel, chunk.body.len());
     let total = header.len() + chunk.body.len();
-    if total <= 16 * 1024 {
-        let mut combined = Vec::with_capacity(total);
-        combined.extend_from_slice(&header);
-        combined.extend_from_slice(&chunk.body);
-        let mut bytes = combined.as_slice();
+    if total <= scratch.len() {
+        scratch[..header.len()].copy_from_slice(&header);
+        scratch[header.len()..total].copy_from_slice(&chunk.body);
+        let mut bytes = &scratch[..total];
         while !bytes.is_empty() {
             let n = write(bytes).map_err(io::Error::other)?;
             if n == 0 {
