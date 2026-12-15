@@ -76,7 +76,7 @@ fn int_of(body: &[u8], number: u32) -> Option<i64> {
 }
 
 /// The value of a single string field, left as bytes.
-fn bytes_of<'a>(body: &'a [u8], number: u32) -> Option<&'a [u8]> {
+fn bytes_of(body: &[u8], number: u32) -> Option<&[u8]> {
     let mut fields = Fields::new(body);
     while let Some(field) = fields.next_field() {
         if let Field::Bytes { number: n, value } = field {
@@ -89,7 +89,7 @@ fn bytes_of<'a>(body: &'a [u8], number: u32) -> Option<&'a [u8]> {
 }
 
 /// The value of a single string field, as the text it is.
-fn str_of<'a>(body: &'a [u8], number: u32) -> Option<&'a str> {
+fn str_of(body: &[u8], number: u32) -> Option<&str> {
     std::str::from_utf8(bytes_of(body, number)?).ok()
 }
 

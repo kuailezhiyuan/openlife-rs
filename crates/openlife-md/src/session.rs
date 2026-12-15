@@ -1068,7 +1068,7 @@ impl<W: Sender> Session<'_, W> {
                 let gps = offered
                     .iter()
                     .find(|info| info.module == proto::CAR_DATA_GPS);
-                let asked = gps.map_or(true, |info| matches!(info.flag, 1 | 2));
+                let asked = gps.is_none_or(|info| matches!(info.flag, 1 | 2));
                 let mut said = format!(
                     "carlife.msg.recv service_type={} cnt={}",
                     names::ServiceType(HU_CAR_DATA_SUBSCRIBE_DONE),
@@ -1647,7 +1647,7 @@ impl<W: Sender> Session<'_, W> {
         }
         let idle = self
             .channel_touched
-            .map_or(true, |touched| touched.elapsed() >= HEARTBEAT);
+            .is_none_or(|touched| touched.elapsed() >= HEARTBEAT);
         if idle {
             self.channel_touched = Some(Instant::now());
             self.send(VIDEO_HEARTBEAT, &[]).await

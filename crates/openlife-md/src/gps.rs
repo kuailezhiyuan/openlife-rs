@@ -100,7 +100,12 @@ fn clock(fix: &CarGps) -> Option<(String, String)> {
         return None;
     }
     let time = format!("{:02}{:02}{:02}.00", fix.hour, fix.minute, fix.second);
-    let date = format!("{:02}{:02}{:02}", fix.day, fix.month, fix.year.rem_euclid(100));
+    let date = format!(
+        "{:02}{:02}{:02}",
+        fix.day,
+        fix.month,
+        fix.year.rem_euclid(100)
+    );
     Some((time, date))
 }
 
@@ -225,7 +230,9 @@ mod tests {
         );
         // The checksums are the sentences', not a constant of this test.
         for line in said.lines() {
-            let (body, said) = line[1..].split_once('*').expect("a sentence names its checksum");
+            let (body, said) = line[1..]
+                .split_once('*')
+                .expect("a sentence names its checksum");
             assert_eq!(checksum(body), said, "in {line}");
         }
     }
@@ -234,12 +241,33 @@ mod tests {
     /// position of zeroes would put the phone in the Gulf of Guinea.
     #[test]
     fn a_car_without_a_fix_has_no_position_to_give() {
-        assert!(sentences(&CarGps { antenna_state: -1, ..fix() }, false).is_none());
-        assert!(sentences(&CarGps { antenna_state: 0, ..fix() }, false).is_none());
+        assert!(sentences(
+            &CarGps {
+                antenna_state: -1,
+                ..fix()
+            },
+            false
+        )
+        .is_none());
+        assert!(sentences(
+            &CarGps {
+                antenna_state: 0,
+                ..fix()
+            },
+            false
+        )
+        .is_none());
         // And one whose clock was never set has no time to stamp it with.
         assert!(sentences(&CarGps { year: 0, ..fix() }, false).is_none());
         assert!(sentences(&CarGps { month: 0, ..fix() }, false).is_none());
-        assert!(sentences(&CarGps { latitude: 95_000_000, ..fix() }, false).is_none());
+        assert!(sentences(
+            &CarGps {
+                latitude: 95_000_000,
+                ..fix()
+            },
+            false
+        )
+        .is_none());
     }
 
     /// A car that has had a fix and lost it is not a car that was never there:
@@ -254,7 +282,9 @@ mod tests {
              $GPRMC,143357.00,V,,,,,,,201026,,*1F\r\n"
         );
         for line in said.lines() {
-            let (body, said) = line[1..].split_once('*').expect("a sentence names its checksum");
+            let (body, said) = line[1..]
+                .split_once('*')
+                .expect("a sentence names its checksum");
             assert_eq!(checksum(body), said, "in {line}");
         }
         // A clock the car never set is not one to stamp a sentence with, here
@@ -277,6 +307,9 @@ mod tests {
         assert!((back_lng - 120.128_094).abs() < 1e-7, "{back_lng}");
 
         // Berlin is not in China, so nothing about it is shifted.
-        assert_eq!(gcj02_to_wgs84(52.520_008, 13.404_954), (52.520_008, 13.404_954));
+        assert_eq!(
+            gcj02_to_wgs84(52.520_008, 13.404_954),
+            (52.520_008, 13.404_954)
+        );
     }
 }

@@ -124,7 +124,10 @@ impl Signer {
     /// has been found to accept it.
     pub fn answer(&self, challenge: &str) -> Option<String> {
         let text = answer_text(challenge);
-        match self.key.sign(Pkcs1v15Sign::new_unprefixed(), text.as_bytes()) {
+        match self
+            .key
+            .sign(Pkcs1v15Sign::new_unprefixed(), text.as_bytes())
+        {
             Ok(answer) => Some(BASE64.encode(answer)),
             Err(e) => {
                 tracing::warn!("carlife.auth.challenge_unanswered err={e}");
@@ -271,9 +274,16 @@ mod tests {
         // What a PKCS#1 v1.5 block is: a null, a type, a run of padding, a null,
         // and then the message at the end of the block.
         let block = recovered(&key, &sealed);
-        assert_eq!(&block[..2], [0x00, 0x01], "the type the app's cipher writes");
+        assert_eq!(
+            &block[..2],
+            [0x00, 0x01],
+            "the type the app's cipher writes"
+        );
         let padding = block[2..].iter().take_while(|b| **b == 0xff).count();
-        assert!(padding >= 8, "at least eight bytes of padding, got {padding}");
+        assert!(
+            padding >= 8,
+            "at least eight bytes of padding, got {padding}"
+        );
         assert_eq!(block[2 + padding], 0x00);
         assert_eq!(
             &block[3 + padding..],
@@ -356,10 +366,16 @@ mod tests {
         // read from a file: the DER, Base64, with no envelope around it.
         let bare = BASE64.encode(&pkcs8);
         assert_eq!(pem_body(&bare), None);
-        assert!(Signer::from_pem(&bare).is_some(), "bare Base64 is a key too");
+        assert!(
+            Signer::from_pem(&bare).is_some(),
+            "bare Base64 is a key too"
+        );
 
         // Anything that is not a PEM block is not one, rather than a panic.
         assert_eq!(pem_body("no key here"), None);
-        assert_eq!(pem_body("-----BEGIN PRIVATE KEY-----\nnot base64!\n-----END"), None);
+        assert_eq!(
+            pem_body("-----BEGIN PRIVATE KEY-----\nnot base64!\n-----END"),
+            None
+        );
     }
 }
