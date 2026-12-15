@@ -13,12 +13,15 @@ pub struct UsbDeviceCandidate {
     pub interface_classes: Vec<u8>,
 }
 
-fn is_peripheral_only(device: &UsbDeviceCandidate) -> bool {
-    !device.interface_classes.is_empty()
-        && device
-            .interface_classes
+pub(super) fn is_peripheral_interface_classes(classes: &[u8]) -> bool {
+    !classes.is_empty()
+        && classes
             .iter()
-            .all(|c| matches!(c, 0x01 | 0x03 | 0x07 | 0x09 | 0x0e))
+            .all(|c| matches!(c, 0x01 | 0x02 | 0x03 | 0x07 | 0x08 | 0x09 | 0x0a | 0x0e | 0xe0))
+}
+
+fn is_peripheral_only(device: &UsbDeviceCandidate) -> bool {
+    is_peripheral_interface_classes(&device.interface_classes)
 }
 
 fn describe_candidates(devices: &[UsbDeviceCandidate], indices: &[usize]) -> String {

@@ -13,12 +13,13 @@ pub(super) fn check_video(video: VideoEncoderInfo) -> Result<()> {
     Ok(())
 }
 
-impl<F: FnMut(Event)> Session<'_, F> {
+impl<F: FnMut(Event)> Session<F> {
     pub(super) fn start(&mut self, body: &[u8]) -> Result<()> {
-        let Phase::Init(mobile) = std::mem::replace(&mut self.phase, Phase::Playing) else {
-            anyhow::bail!("unexpected VIDEO_ENCODER_INIT_DONE")
-        };
-        self.phase = Phase::Starting(mobile);
+        ensure!(
+            self.phase == Phase::Init,
+            "unexpected VIDEO_ENCODER_INIT_DONE"
+        );
+        self.phase = Phase::Starting;
         if let Some(probe) = &self.config.probe {
             probe.started.store(true, Ordering::Relaxed);
         }
@@ -42,6 +43,9 @@ impl<F: FnMut(Event)> Session<'_, F> {
                 self.writes.send(HU_VIDEO_ENCODER_START, &[], After::Resume)
             }
             Command::Pause | Command::Resume => Ok(()),
+            Command::Raw { service_type, body } => {
+                self.writes.send(service_type, &body, After::Sent)
+            }
         }
     }
 
@@ -50,10 +54,12 @@ impl<F: FnMut(Event)> Session<'_, F> {
             After::Sent => (),
             After::Reject(reason) => anyhow::bail!(reason),
             After::Ready(video) => {
-                let Phase::Starting(mobile) = std::mem::replace(&mut self.phase, Phase::Playing)
-                else {
-                    anyhow::bail!("unexpected VIDEO_ENCODER_INIT_DONE")
-                };
+                ensure!(
+                    self.phase == Phase::Starting,
+                    "unexpected VIDEO_ENCODER_INIT_DONE"
+                );
+                let mobile = self.mobile.take().context("missing MD_INFO")?;
+                self.phase = Phase::Playing;
                 self.heartbeat.reset();
                 self.deadline = Instant::now() + self.config.timeout;
                 (self.emit)(Event::Ready { mobile, video });

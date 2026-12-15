@@ -135,10 +135,14 @@ impl DialectSelection {
     }
 
     pub fn reconnect_delay(&self) -> Duration {
+        self.reconnect_delay_at(Instant::now())
+    }
+
+    pub fn reconnect_delay_at(&self, now: Instant) -> Duration {
         let normal = Duration::from_secs(1);
         match self.stage {
             ProbeStage::Plain32Backoff { until, .. } => {
-                until.saturating_duration_since(Instant::now()).max(normal)
+                until.saturating_duration_since(now).max(normal)
             }
             ProbeStage::ExhaustedAfterPlain32 { .. } => PLAIN_RECOVERY_BACKOFF,
             _ => normal,
@@ -146,6 +150,10 @@ impl DialectSelection {
     }
 
     pub fn command_listener_unavailable(&mut self) {
+        self.command_listener_unavailable_at(Instant::now());
+    }
+
+    pub fn command_listener_unavailable_at(&mut self, now: Instant) {
         if matches!(
             self.stage,
             ProbeStage::AfterPlain32 { .. }
@@ -159,7 +167,7 @@ impl DialectSelection {
         ) {
             self.delayed_recovery_used = false;
             self.missed_restart_recovery_used = false;
-            let until = Instant::now() + PLAIN_RECOVERY_BACKOFF;
+            let until = now + PLAIN_RECOVERY_BACKOFF;
             self.select(
                 HandshakeDialect::CarWithEncrypted41,
                 ProbeStage::Plain32Backoff {
@@ -173,31 +181,49 @@ impl DialectSelection {
     /// Evaluate the outcome of a round and decide whether to retry (and with
     /// which dialect) or stop probing.
     pub fn on_round_ended(&mut self, evidence: ProbeEvidence, cause: RoundEnd) -> ProbeAction {
+        self.on_round_ended_at(evidence, cause, Instant::now())
+    }
+
+    pub fn on_round_ended_at(
+        &mut self,
+        evidence: ProbeEvidence,
+        cause: RoundEnd,
+        now: Instant,
+    ) -> ProbeAction {
         if !self.automatic {
             return ProbeAction::Stop;
         }
         let prev = self.current;
-        let changed = self.round_ended(evidence, cause);
+        let changed = self.round_ended_at(evidence, cause, now);
         if self.stage == ProbeStage::Exhausted {
             return ProbeAction::Stop;
         }
-        if !changed && cause == RoundEnd::Command && !evidence.video_sync {
-            // Bounded retries within the same dialect (e.g. SystemPlain30 < 3)
-            // still continue unless we have hit a terminal exhausted state.
-            if matches!(
+        if !changed
+            && cause == RoundEnd::Command
+            && !evidence.video_sync
+            && matches!(
                 self.stage,
                 ProbeStage::Exhausted | ProbeStage::ExhaustedAfterPlain32 { .. }
-            ) {
-                return ProbeAction::Stop;
-            }
+            )
+        {
+            return ProbeAction::Stop;
         }
         ProbeAction::Retry {
-            delay: self.reconnect_delay(),
+            delay: self.reconnect_delay_at(now),
             switched: prev != self.current || changed,
         }
     }
 
     pub fn round_ended(&mut self, evidence: ProbeEvidence, cause: RoundEnd) -> bool {
+        self.round_ended_at(evidence, cause, Instant::now())
+    }
+
+    pub fn round_ended_at(
+        &mut self,
+        evidence: ProbeEvidence,
+        cause: RoundEnd,
+        now: Instant,
+    ) -> bool {
         if !self.automatic {
             return false;
         }
@@ -220,7 +246,7 @@ impl DialectSelection {
                     recheck,
                     on_exhaustion,
                 } => self.recheck_plain(recheck, on_exhaustion),
-                ProbeStage::Plain32Backoff { recheck, until } if Instant::now() >= until => {
+                ProbeStage::Plain32Backoff { recheck, until } if now >= until => {
                     match recheck {
                         Some(dialect) => {
                             self.delayed_recovery_used = true;
@@ -232,7 +258,7 @@ impl DialectSelection {
                 ProbeStage::ExhaustedAfterPlain32 { retry_at }
                     if evidence.version_rejected
                         && !self.missed_restart_recovery_used
-                        && Instant::now() >= retry_at =>
+                        && now >= retry_at =>
                 {
                     self.missed_restart_recovery_used = true;
                     self.begin_restart_probe()
@@ -256,12 +282,13 @@ impl DialectSelection {
                 if self.current == HandshakeDialect::SystemPlain32 {
                     return self.select(HandshakeDialect::Standard, ProbeStage::RestartProbe);
                 }
-                return self.exhaust_after_plain32(HandshakeDialect::SystemPlain32, true);
+                return self.exhaust_after_plain32(HandshakeDialect::SystemPlain32, true, now);
             }
             if self.current == HandshakeDialect::Standard {
                 return self.fall_back_from_plain32(
                     HandshakeDialect::SystemPlain30,
                     HandshakeDialect::Standard,
+                    now,
                 );
             }
             if self.current == HandshakeDialect::SystemPlain32 {
@@ -271,12 +298,13 @@ impl DialectSelection {
                 return self.fall_back_from_plain32(
                     HandshakeDialect::SystemPlain30,
                     HandshakeDialect::SystemPlain30,
+                    now,
                 );
             }
             if self.stage == ProbeStage::Probing {
                 return self.select(HandshakeDialect::SystemPlain32, ProbeStage::Probing);
             }
-            return self.exhaust_plain30(true);
+            return self.exhaust_plain30(true, now);
         }
 
         if self.current == HandshakeDialect::SystemPlain30 {
@@ -301,6 +329,7 @@ impl DialectSelection {
             return self.fall_back_from_plain32(
                 HandshakeDialect::SystemPlain30,
                 HandshakeDialect::SystemPlain32,
+                now,
             );
         }
 
@@ -313,11 +342,12 @@ impl DialectSelection {
                 return self.select(HandshakeDialect::Standard, ProbeStage::Probing);
             }
             if self.stage == ProbeStage::RestartProbe {
-                return self.exhaust_after_plain32(HandshakeDialect::SystemPlain32, false);
+                return self.exhaust_after_plain32(HandshakeDialect::SystemPlain32, false, now);
             }
             return self.fall_back_from_plain32(
                 HandshakeDialect::SystemPlain32,
                 HandshakeDialect::SystemPlain32,
+                now,
             );
         }
 
@@ -331,7 +361,7 @@ impl DialectSelection {
         if self.plain_30_matched && self.stage == ProbeStage::Probing {
             return self.select(HandshakeDialect::SystemPlain32, ProbeStage::Probing);
         }
-        self.exhaust_plain30(false)
+        self.exhaust_plain30(false, now)
     }
 
     fn begin_restart_probe(&mut self) -> bool {
@@ -347,13 +377,13 @@ impl DialectSelection {
         self.select(dialect, ProbeStage::RecheckingPlain { on_exhaustion })
     }
 
-    fn exhaust_plain30(&mut self, rejected: bool) -> bool {
+    fn exhaust_plain30(&mut self, rejected: bool, now: Instant) -> bool {
         match self.stage {
             ProbeStage::RecheckingPlain { on_exhaustion } => {
-                self.exhaust_after_plain32(on_exhaustion, rejected)
+                self.exhaust_after_plain32(on_exhaustion, rejected, now)
             }
             ProbeStage::ExhaustedAfterPlain32 { .. } => {
-                self.exhaust_after_plain32(HandshakeDialect::SystemPlain30, rejected)
+                self.exhaust_after_plain32(HandshakeDialect::SystemPlain30, rejected, now)
             }
             ProbeStage::Probing => self.select(HandshakeDialect::Standard, ProbeStage::Probing),
             _ => self.select(HandshakeDialect::CarWithEncrypted41, ProbeStage::Exhausted),
@@ -364,11 +394,12 @@ impl DialectSelection {
         &mut self,
         recheck: HandshakeDialect,
         on_exhaustion: HandshakeDialect,
+        now: Instant,
     ) -> bool {
         if matches!(self.stage, ProbeStage::RecheckingPlain { .. })
             && recheck == HandshakeDialect::SystemPlain32
         {
-            return self.exhaust_after_plain32(on_exhaustion, false);
+            return self.exhaust_after_plain32(on_exhaustion, false, now);
         }
         self.select(
             HandshakeDialect::CarWithEncrypted41,
@@ -379,17 +410,22 @@ impl DialectSelection {
         )
     }
 
-    fn exhaust_after_plain32(&mut self, recheck: HandshakeDialect, rejected: bool) -> bool {
+    fn exhaust_after_plain32(
+        &mut self,
+        recheck: HandshakeDialect,
+        rejected: bool,
+        now: Instant,
+    ) -> bool {
         if self.delayed_recovery_used {
             let dialect = if rejected {
                 HandshakeDialect::CarWithEncrypted41
             } else {
                 self.current
             };
-            let retry_at = Instant::now() + PLAIN_RECOVERY_BACKOFF;
+            let retry_at = now + PLAIN_RECOVERY_BACKOFF;
             return self.select(dialect, ProbeStage::ExhaustedAfterPlain32 { retry_at });
         }
-        let until = Instant::now() + PLAIN_RECOVERY_BACKOFF;
+        let until = now + PLAIN_RECOVERY_BACKOFF;
         self.select(
             HandshakeDialect::CarWithEncrypted41,
             ProbeStage::Plain32Backoff {
@@ -477,5 +513,52 @@ mod tests {
             choice.on_round_ended(version_rejection(), RoundEnd::Command),
             ProbeAction::Stop
         );
+    }
+
+    #[test]
+    fn backoff_and_restart_probe_recover_after_delay() {
+        let t0 = Instant::now();
+        let mut choice = DialectSelection::new(true, Standard);
+
+        // Confirm Plain32, then hit 3 startup failures -> AfterPlain32 (CarWithEncrypted41).
+        assert!(choice.round_ended_at(version_rejection(), RoundEnd::Command, t0));
+        assert!(choice.round_ended_at(version_rejection(), RoundEnd::Command, t0));
+        assert_eq!(choice.current(), SystemPlain32);
+        assert!(!choice.round_ended_at(
+            ProbeEvidence {
+                video_sync: true,
+                ..Default::default()
+            },
+            RoundEnd::VideoStartup,
+            t0
+        ));
+        for _ in 0..2 {
+            assert!(!choice.round_ended_at(ProbeEvidence::default(), RoundEnd::Command, t0));
+        }
+        assert!(choice.round_ended_at(ProbeEvidence::default(), RoundEnd::Command, t0));
+        assert_eq!(choice.current(), CarWithEncrypted41);
+
+        // Listener unavailable -> Plain32Backoff for 15s, then RestartProbe on SystemPlain30.
+        choice.command_listener_unavailable_at(t0);
+        assert_eq!(choice.reconnect_delay_at(t0), PLAIN_RECOVERY_BACKOFF);
+        assert!(!choice.round_ended_at(
+            version_rejection(),
+            RoundEnd::Command,
+            t0 + Duration::from_secs(5),
+        ));
+        assert!(choice.round_ended_at(
+            version_rejection(),
+            RoundEnd::Command,
+            t0 + PLAIN_RECOVERY_BACKOFF,
+        ));
+        assert_eq!(choice.current(), SystemPlain30);
+
+        // Version rejection during RestartProbe advances to SystemPlain32.
+        assert!(choice.round_ended_at(
+            version_rejection(),
+            RoundEnd::Command,
+            t0 + PLAIN_RECOVERY_BACKOFF,
+        ));
+        assert_eq!(choice.current(), SystemPlain32);
     }
 }

@@ -1,10 +1,10 @@
 use super::{After, Phase, Session};
-use crate::HandshakeDialect;
+use crate::{Event, HandshakeDialect};
 use anyhow::{ensure, Context, Result};
 use openlife_proto::{auth, proto, service::*, Message, RsaKeyExchange};
 use std::sync::atomic::Ordering;
 
-impl<F> Session<'_, F> {
+impl<F: FnMut(Event)> Session<F> {
     pub(super) fn version(&mut self) -> Result<()> {
         let (major, minor) = self.config.version;
         self.writes.send(
@@ -57,6 +57,7 @@ impl<F> Session<'_, F> {
     }
 
     fn on_mobile_identity(&mut self, mobile: proto::MobileIdentity) -> Result<()> {
+        self.mobile = Some(mobile);
         self.writes.send(
             HU_STATISTIC_INFO,
             &proto::statistic_info(&self.config.statistics),
@@ -78,7 +79,8 @@ impl<F> Session<'_, F> {
                     &proto::authen_request(&format!("2.0;{nonce}")),
                     After::Sent,
                 )?;
-                self.phase = Phase::Challenge { mobile, nonce };
+                self.challenge_nonce = Some(nonce);
+                self.phase = Phase::Challenge;
             }
             HandshakeDialect::SystemPlain30 => {
                 self.writes.send(
@@ -86,7 +88,7 @@ impl<F> Session<'_, F> {
                     &proto::video_encoder_info(self.config.video),
                     After::Sent,
                 )?;
-                self.phase = Phase::Init(mobile);
+                self.phase = Phase::Init;
             }
             HandshakeDialect::SystemPlain32 => {
                 if self.admitted {
@@ -96,9 +98,9 @@ impl<F> Session<'_, F> {
                         &proto::video_encoder_info(self.config.video),
                         After::Sent,
                     )?;
-                    self.phase = Phase::Init(mobile);
+                    self.phase = Phase::Init;
                 } else {
-                    self.phase = Phase::Admission32(mobile);
+                    self.phase = Phase::Admission32;
                 }
             }
         }
@@ -118,18 +120,18 @@ impl<F> Session<'_, F> {
                     }
                 }
                 ensure!(matched, "protocol version mismatch");
-                if matches!(self.phase, Phase::Version) {
-                    if let Some(mobile) = self.early_mobile.take() {
+                if self.phase == Phase::Version {
+                    if let Some(mobile) = self.mobile.take() {
                         self.on_mobile_identity(mobile)?;
                     } else {
                         self.phase = Phase::Identity;
                     }
                 }
             }
-            MD_INFO if matches!(self.phase, Phase::Version) => {
-                self.early_mobile = Some(self.decode_mobile(body)?);
+            MD_INFO if self.phase == Phase::Version => {
+                self.mobile = Some(self.decode_mobile(body)?);
             }
-            MD_INFO if matches!(self.phase, Phase::Identity) => {
+            MD_INFO if self.phase == Phase::Identity => {
                 let mobile = self.decode_mobile(body)?;
                 self.on_mobile_identity(mobile)?;
             }
@@ -139,14 +141,13 @@ impl<F> Session<'_, F> {
                     "MD rejected HU channel"
                 );
                 self.admitted = true;
-                match std::mem::replace(&mut self.phase, Phase::Identity) {
-                    Phase::Challenge { mobile, nonce } => {
+                match self.phase {
+                    Phase::Challenge => {
                         if self.config.dialect == HandshakeDialect::CarWithEncrypted41 {
                             self.maybe_ack_admission()?;
                         }
-                        self.phase = Phase::Challenge { mobile, nonce };
                     }
-                    Phase::KeyExchange(mobile) => {
+                    Phase::KeyExchange => {
                         self.maybe_ack_admission()?;
                         if self.encrypt_ready {
                             self.writes.send(
@@ -154,35 +155,42 @@ impl<F> Session<'_, F> {
                                 &proto::video_encoder_info(self.config.video),
                                 After::Sent,
                             )?;
-                            self.phase = Phase::Init(mobile);
-                        } else {
-                            self.phase = Phase::KeyExchange(mobile);
+                            self.phase = Phase::Init;
                         }
                     }
-                    Phase::Admission32(mobile) => {
+                    Phase::Admission32 => {
                         self.maybe_ack_admission()?;
                         self.writes.send(
                             HU_VIDEO_ENCODER_INIT,
                             &proto::video_encoder_info(self.config.video),
                             After::Sent,
                         )?;
-                        self.phase = Phase::Init(mobile);
+                        self.phase = Phase::Init;
                     }
-                    other => self.phase = other,
+                    _ => {}
                 }
             }
-            FEATURE_CONFIG_REQUEST => self.writes.send(
-                HU_FEATURE_CONFIG_RESPONSE,
-                &proto::feature_configs(self.config.features),
-                After::Sent,
-            )?,
+            FEATURE_CONFIG_REQUEST => {
+                let pairs: Vec<(&str, i32)> = self
+                    .config
+                    .features
+                    .iter()
+                    .map(|(k, v)| (k.as_ref(), *v))
+                    .collect();
+                self.writes.send(
+                    HU_FEATURE_CONFIG_RESPONSE,
+                    &proto::feature_configs(&pairs),
+                    After::Sent,
+                )?;
+            }
             MD_AUTHEN_RESPONSE => {
-                let Phase::Challenge { mobile, nonce } =
-                    std::mem::replace(&mut self.phase, Phase::Rejecting)
-                else {
-                    anyhow::bail!("unexpected MD_AUTHEN_RESPONSE")
-                };
-                let expected = auth::answer_md5_v2(&mobile, &nonce);
+                ensure!(
+                    self.phase == Phase::Challenge,
+                    "unexpected MD_AUTHEN_RESPONSE"
+                );
+                let mobile = self.mobile.as_ref().context("missing MD_INFO")?;
+                let nonce = self.challenge_nonce.as_deref().context("missing challenge nonce")?;
+                let expected = auth::answer_md5_v2(mobile, nonce);
                 let after = if !self.admitted
                     && self.config.dialect != HandshakeDialect::CarWithEncrypted41
                 {
@@ -199,21 +207,23 @@ impl<F> Session<'_, F> {
                     .send(HU_AUTHEN_RESULT, &proto::authen_result(accepted), after)?;
                 if accepted {
                     if self.config.dialect == HandshakeDialect::CarWithEncrypted41 {
-                        self.phase = Phase::KeyExchange(mobile);
+                        self.phase = Phase::KeyExchange;
                     } else {
                         self.writes.send(
                             HU_VIDEO_ENCODER_INIT,
                             &proto::video_encoder_info(self.config.video),
                             After::Sent,
                         )?;
-                        self.phase = Phase::Init(mobile);
+                        self.phase = Phase::Init;
                     }
+                } else {
+                    self.phase = Phase::Rejecting;
                 }
             }
             MD_RSA_KEY_REQUEST => {
                 ensure!(
                     self.config.dialect == HandshakeDialect::CarWithEncrypted41
-                        && matches!(self.phase, Phase::KeyExchange(_))
+                        && self.phase == Phase::KeyExchange
                         && self.rsa_exchange.is_none()
                         && !self.rsa_requested,
                     "unexpected MD_RSA_KEY_REQUEST"
@@ -235,7 +245,7 @@ impl<F> Session<'_, F> {
             MD_AES_SEED => {
                 ensure!(
                     self.config.dialect == HandshakeDialect::CarWithEncrypted41
-                        && matches!(self.phase, Phase::KeyExchange(_))
+                        && self.phase == Phase::KeyExchange
                         && self.pending_cipher.is_none(),
                     "unexpected MD_AES_SEED"
                 );
@@ -254,14 +264,10 @@ impl<F> Session<'_, F> {
             MD_ENCRYPT_READY => {
                 ensure!(
                     self.config.dialect == HandshakeDialect::CarWithEncrypted41
-                        && body.is_empty(),
+                        && body.is_empty()
+                        && self.phase == Phase::KeyExchange,
                     "unexpected MD_ENCRYPT_READY"
                 );
-                let Phase::KeyExchange(mobile) =
-                    std::mem::replace(&mut self.phase, Phase::Identity)
-                else {
-                    anyhow::bail!("MD_ENCRYPT_READY outside key exchange");
-                };
                 let cipher = self
                     .pending_cipher
                     .take()
@@ -276,11 +282,10 @@ impl<F> Session<'_, F> {
                         &proto::video_encoder_info(self.config.video),
                         After::Sent,
                     )?;
-                    self.phase = Phase::Init(mobile);
-                } else {
-                    self.phase = Phase::KeyExchange(mobile);
+                    self.phase = Phase::Init;
                 }
             }
+            _ if self.phase.ready() => (self.emit)(Event::Control(msg)),
             _ => {}
         }
         Ok(())

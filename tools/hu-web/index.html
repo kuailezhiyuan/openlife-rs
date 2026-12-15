@@ -100,9 +100,12 @@ function video(data) {
       data = frame;
     }
   }
-  if (codec && (key || slice)) decoder.decode(new EncodedVideoChunk({
-    type:key ? 'key' : 'delta', timestamp:Math.round(performance.now()*1000), data
-  }));
+  if (codec && (key || slice)) {
+    if (!key && decoder.decodeQueueSize > 4) return;
+    decoder.decode(new EncodedVideoChunk({
+      type:key ? 'key' : 'delta', timestamp:Math.round(performance.now()*1000), data
+    }));
+  }
 }
 
 function pcm(channel, view) {

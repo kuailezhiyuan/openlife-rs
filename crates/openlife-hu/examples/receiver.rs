@@ -66,7 +66,7 @@ async fn main() -> Result<()> {
 
 async fn receive(
     connection: impl openlife_proto::transport::Transport,
-    config: Config<'_>,
+    config: Config,
 ) -> Result<()> {
     let (commands, rx) = tokio::sync::mpsc::channel(1);
     let (frames, mut output) = mpsc::channel::<Vec<u8>>(8);
@@ -91,7 +91,7 @@ async fn receive(
                 commands.take();
             }
         }
-        Event::Audio(_) | Event::Video { .. } => (),
+        Event::Audio(_) | Event::Control(_) | Event::Video { .. } => (),
     });
     let result = until_output_closes(&frames, session).await;
     drop(frames);

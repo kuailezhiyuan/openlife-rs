@@ -138,6 +138,11 @@ pub fn encode_for(
     body: &[u8],
 ) -> Vec<u8> {
     let size = head_len_for(channel, mode);
+    assert!(
+        size != 8 || body.len() <= u16::MAX as usize,
+        "8-byte CarLife frame body exceeds u16::MAX ({})",
+        body.len()
+    );
     let mut out = Vec::with_capacity(size + body.len());
     match size {
         8 => {
@@ -258,6 +263,42 @@ fn body_length(size: usize, bytes: &[u8]) -> u32 {
 /// larger than the channel allows — either way the chunk is not usable.
 pub fn decode(channel: u32, message: &[u8]) -> Option<Message> {
     decode_for(channel, Channel7Mode::Vehicle12, message)
+}
+
+/// Owned variant of [`decode`] that reuses `message`'s allocation.
+pub fn decode_owned(channel: u32, message: Vec<u8>) -> Option<Message> {
+    decode_owned_for(channel, Channel7Mode::Vehicle12, message)
+}
+
+/// Owned variant of [`decode_for`] that reuses `message`'s allocation.
+pub fn decode_owned_for(
+    channel: u32,
+    mode: Channel7Mode,
+    mut message: Vec<u8>,
+) -> Option<Message> {
+    let head_len = head_len_for(channel, mode);
+    if message.len() < head_len {
+        return None;
+    }
+    let body_len = body_length(head_len, &message) as usize;
+    let timestamp_ms =
+        (head_len == 12).then(|| u32::from_be_bytes(message[4..8].try_into().unwrap()));
+    if body_len > max_body(channel) as usize || head_len + body_len > message.len() {
+        return None;
+    }
+    let service_type = u32::from_be_bytes([
+        message[head_len - 4],
+        message[head_len - 3],
+        message[head_len - 2],
+        message[head_len - 1],
+    ]);
+    message.drain(..head_len);
+    message.truncate(body_len);
+    Some(Message {
+        service_type,
+        timestamp_ms,
+        body: message,
+    })
 }
 
 /// Splits a message back into its header and body under the given channel-7 mode.

@@ -58,7 +58,7 @@ fn independent_audio_lanes_and_stop() {
         send(MEDIA_STOP, vec![]).unwrap().unwrap(),
         [3, 0, 0, 0, 0, 0]
     );
-    assert!(send(MEDIA_DATA, vec![1, 2]).is_err());
+    assert!(send(MEDIA_DATA, vec![1, 2]).unwrap().is_none());
 }
 
 #[test]

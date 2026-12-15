@@ -6,7 +6,7 @@ pub use session::run;
 pub mod usb;
 
 use openlife_proto::{proto, DeviceInfo, InputEvent, Message, StatisticInfo, VideoEncoderInfo};
-use std::{sync::Arc, time::Duration};
+use std::{borrow::Cow, sync::Arc, time::Duration};
 
 /// Protocol handshake dialect for the head unit session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -25,12 +25,12 @@ pub enum HandshakeDialect {
 }
 
 #[derive(Debug, Clone)]
-pub struct Config<'a> {
+pub struct Config {
     pub version: (i32, i32),
     pub dialect: HandshakeDialect,
     pub device: DeviceInfo,
-    pub statistics: StatisticInfo<'a>,
-    pub features: &'a [(&'a str, i32)],
+    pub statistics: StatisticInfo<'static>,
+    pub features: Vec<(Cow<'static, str>, i32)>,
     pub video: VideoEncoderInfo,
     /// Retry VERSION once after PAUSE on a persistent USB session.
     pub resume_usb: bool,
@@ -42,7 +42,7 @@ pub struct Config<'a> {
     pub probe: Option<Arc<probe::ProbeProgress>>,
 }
 
-impl Default for Config<'_> {
+impl Default for Config {
     fn default() -> Self {
         Self {
             version: (4, 2),
@@ -62,7 +62,7 @@ impl Default for Config<'_> {
                 channel: "20029999",
                 ..Default::default()
             },
-            features: &[],
+            features: Vec::new(),
             video: VideoEncoderInfo {
                 width: 1280,
                 height: 720,
@@ -81,6 +81,11 @@ pub enum Command {
     Input(InputEvent),
     Pause,
     Resume,
+    /// Send a raw CarLife service frame on the channel implied by `service_type`.
+    Raw {
+        service_type: u32,
+        body: Vec<u8>,
+    },
 }
 
 #[derive(Debug)]
@@ -96,4 +101,6 @@ pub enum Event {
     /// Native MEDIA, TTS and VR messages including format and playback controls.
     /// Independent audio lanes can deliver frames before the handshake.
     Audio(Message),
+    /// Unhandled runtime command or vehicle messages received after `Ready`.
+    Control(Message),
 }

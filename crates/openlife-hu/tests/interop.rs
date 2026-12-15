@@ -135,7 +135,7 @@ async fn exercise(
     ];
     let config = Config {
         version,
-        features: FEATURES,
+        features: FEATURES.iter().map(|&(k, v)| (k.into(), v)).collect(),
         ..Config::default()
     };
     let requested = config.video;
@@ -165,8 +165,12 @@ async fn exercise(
                 .eq(FEATURES.iter().copied()));
         });
         sink.video(FRAME.to_vec(), true);
-        let Some(Event::Video { data, .. }) = received.recv().await else {
-            panic!("expected first frame")
+        let data = loop {
+            match received.recv().await {
+                Some(Event::Control(_)) => continue,
+                Some(Event::Video { data, .. }) => break data,
+                _ => panic!("expected first frame"),
+            }
         };
         assert_eq!(data, FRAME);
         commands
@@ -188,8 +192,12 @@ async fn exercise(
             (MEDIA_INIT, proto::media_init(44100, 2), 0),
             (MEDIA_DATA, vec![1, 2, 3, 4], 123),
         ] {
-            let Some(Event::Audio(message)) = received.recv().await else {
-                panic!("expected media")
+            let message = loop {
+                match received.recv().await {
+                    Some(Event::Control(_)) => continue,
+                    Some(Event::Audio(message)) => break message,
+                    _ => panic!("expected media"),
+                }
             };
             assert_eq!(
                 message,
@@ -206,8 +214,12 @@ async fn exercise(
         commands.send(Command::Resume).await.unwrap();
         wait_encoding(report, true).await;
         sink.video(FRAME.to_vec(), true);
-        let Some(Event::Video { data, .. }) = received.recv().await else {
-            panic!("expected resumed frame")
+        let data = loop {
+            match received.recv().await {
+                Some(Event::Control(_)) => continue,
+                Some(Event::Video { data, .. }) => break data,
+                _ => panic!("expected resumed frame"),
+            }
         };
         assert_eq!(data, FRAME);
         drop(commands);
@@ -353,6 +365,7 @@ async fn startup_audio(md: impl Transport, hu: impl Transport) {
             Event::Ready { .. } => ready = true,
             Event::Audio(msg) => audio.push(msg.service_type),
             Event::Video { .. } => panic!("unexpected video"),
+            Event::Control(_) => {}
         }
         if ready && audio.len() == 10 {
             commands.take();

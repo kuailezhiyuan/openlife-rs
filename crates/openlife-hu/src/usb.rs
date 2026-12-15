@@ -112,6 +112,7 @@ struct ScannedDevice {
 
 fn scan_candidates(allow_switch: bool) -> Result<Vec<ScannedDevice>> {
     let mut out = Vec::new();
+    let mut busy_accessory: Option<anyhow::Error> = None;
     for device in rusb::devices()?.iter() {
         let desc = match device.device_descriptor() {
             Ok(d) => d,
@@ -128,18 +129,33 @@ fn scan_candidates(allow_switch: bool) -> Result<Vec<ScannedDevice>> {
         ) {
             continue;
         }
+        let interface_classes: Vec<u8> = device
+            .active_config_descriptor()
+            .or_else(|_| device.config_descriptor(0))
+            .map(|cfg| {
+                cfg.interfaces()
+                    .flat_map(|iface| iface.descriptors().map(|alt| alt.class_code()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !aoa::is_accessory(desc.vendor_id(), desc.product_id())
+            && discovery::is_peripheral_interface_classes(&interface_classes)
+        {
+            continue;
+        }
         let handle = match device.open() {
             Ok(h) => h,
             Err(e @ (rusb::Error::Access | rusb::Error::NotSupported))
                 if aoa::is_accessory(desc.vendor_id(), desc.product_id()) =>
             {
-                return Err(e).with_context(|| {
-                    format!(
+                if busy_accessory.is_none() {
+                    busy_accessory = Some(anyhow::Error::new(e).context(format!(
                         "USB accessory {:04x}:{:04x} is busy or inaccessible (close adb or other holders)",
                         desc.vendor_id(),
                         desc.product_id()
-                    )
-                });
+                    )));
+                }
+                continue;
             }
             Err(e @ (rusb::Error::Access | rusb::Error::NotSupported | rusb::Error::NoDevice)) => {
                 tracing::debug!(
@@ -160,15 +176,6 @@ fn scan_candidates(allow_switch: bool) -> Result<Vec<ScannedDevice>> {
         } else {
             None
         };
-        let interface_classes = device
-            .active_config_descriptor()
-            .or_else(|_| device.config_descriptor(0))
-            .map(|cfg| {
-                cfg.interfaces()
-                    .flat_map(|iface| iface.descriptors().map(|alt| alt.class_code()))
-                    .collect()
-            })
-            .unwrap_or_default();
         out.push(ScannedDevice {
             info: UsbDeviceCandidate {
                 vid: desc.vendor_id(),
@@ -182,6 +189,11 @@ fn scan_candidates(allow_switch: bool) -> Result<Vec<ScannedDevice>> {
             handle,
         });
     }
+    if out.is_empty() {
+        if let Some(err) = busy_accessory {
+            return Err(err);
+        }
+    }
     Ok(out)
 }
 
@@ -194,7 +206,10 @@ fn open(config: &UsbConfig) -> Result<(Handle, u8, u8)> {
     let infos: Vec<UsbDeviceCandidate> = scanned.iter().map(|s| s.info.clone()).collect();
     let selection = discovery::select_device(&infos, &filter)?;
     let needs_switch = selection.needs_aoa_switch;
-    let chosen = scanned.into_iter().nth(selection.index).unwrap();
+    let chosen = scanned
+        .into_iter()
+        .nth(selection.index)
+        .context("selected USB device missing")?;
 
     let handle = if needs_switch {
         aoa::request_accessory_with(&RusbAoa(&chosen.handle), &config.identity)?;
@@ -212,7 +227,11 @@ fn open(config: &UsbConfig) -> Result<(Handle, u8, u8)> {
                 config.serial.as_deref(),
                 allow_fallback,
             )? {
-                break re_scanned.into_iter().nth(idx).unwrap().handle;
+                break re_scanned
+                    .into_iter()
+                    .nth(idx)
+                    .context("reenumerated USB accessory missing")?
+                    .handle;
             }
             ensure!(
                 Instant::now() < deadline,

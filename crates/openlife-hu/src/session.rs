@@ -21,15 +21,16 @@ use writes::Writes;
 
 const MAX_EARLY_VIDEO: usize = 8;
 
-struct Session<'a, F> {
+struct Session<F> {
     phase: Phase,
     emit: F,
     deadline: Instant,
-    config: Config<'a>,
+    config: Config,
     writes: Writes,
     heartbeat: time::Interval,
     early_video: VecDeque<Event>,
-    early_mobile: Option<proto::MobileIdentity>,
+    mobile: Option<proto::MobileIdentity>,
+    challenge_nonce: Option<String>,
     admitted: bool,
     admit_acked: bool,
     encrypt_ready: bool,
@@ -54,7 +55,7 @@ enum After {
 /// so the video receive timeout restarts on resume.
 pub async fn run<T: Transport>(
     transport: T,
-    config: Config<'_>,
+    config: Config,
     mut commands: mpsc::Receiver<Command>,
     emit: impl FnMut(Event),
 ) -> Result<()> {
@@ -80,7 +81,8 @@ pub async fn run<T: Transport>(
         writes: Writes::default(),
         heartbeat,
         early_video: VecDeque::new(),
-        early_mobile: None,
+        mobile: None,
+        challenge_nonce: None,
         admitted: false,
         admit_acked: false,
         encrypt_ready: false,
@@ -96,8 +98,17 @@ pub async fn run<T: Transport>(
         reader.recv().await.map(|chunk| chunk.map(|c| (c, reader)))
     });
     tokio::pin!(incoming);
+    let deadline_sleep = time::sleep_until(session.deadline);
+    tokio::pin!(deadline_sleep);
+    let mut current_deadline = session.deadline;
+    let retry_sleep = time::sleep_until(retry_at);
+    tokio::pin!(retry_sleep);
     let mut eof = false;
     loop {
+        if session.deadline != current_deadline {
+            current_deadline = session.deadline;
+            deadline_sleep.as_mut().reset(current_deadline);
+        }
         let next = session.writes.next();
         if eof && next.is_none() {
             ensure!(session.phase.ready(), "MD disconnected during handshake");
@@ -105,14 +116,20 @@ pub async fn run<T: Transport>(
         }
         let idle = next.is_none();
         let pending = async {
-            next.expect("only polled with an outstanding write")
-                .confirm(&mut tx, timeout)
-                .await
+            if let Some(write) = next {
+                write.confirm(&mut tx, timeout).await
+            } else {
+                std::future::pending().await
+            }
         };
         tokio::pin!(pending);
         // Submission itself can block on a serial transport. Keep polling both halves
         // without cancelling a partial write when the phone sends more frames.
         loop {
+            if session.deadline != current_deadline {
+                current_deadline = session.deadline;
+                deadline_sleep.as_mut().reset(current_deadline);
+            }
             tokio::select! {
                 result = &mut pre_rsa_rx, if pre_rsa_pending => {
                     pre_rsa_pending = false;
@@ -122,11 +139,12 @@ pub async fn run<T: Transport>(
                     session.on_pre_rsa_ready(pair)?;
                 }
                 result = &mut pending, if !idle => session.written(result?)?,
-                _ = time::sleep_until(session.deadline), if idle && !matches!(session.phase, Phase::Paused) => {
+                _ = &mut deadline_sleep, if idle && !matches!(session.phase, Phase::Paused) => {
                     anyhow::bail!("HU session timed out during {}", session.phase.name())
                 }
-                _ = time::sleep_until(retry_at), if idle && session.config.resume_usb && matches!(session.phase, Phase::Version) => {
+                _ = &mut retry_sleep, if idle && session.config.resume_usb && matches!(session.phase, Phase::Version) => {
                     retry_at = Instant::now() + Duration::from_millis(1500);
+                    retry_sleep.as_mut().reset(retry_at);
                     if !pause_sent {
                         pause_sent = true;
                         #[cfg(feature = "usb")]
@@ -138,7 +156,7 @@ pub async fn run<T: Transport>(
                     }
                     session.version()?;
                 }
-                chunk = incoming.next(), if !eof && session.early_video.len() < MAX_EARLY_VIDEO => {
+                chunk = incoming.next(), if !eof => {
                     match chunk.transpose().context("receive MD frame")? {
                         // Drain the peer until our rejection is written, without dispatching further events.
                         Some(_) if matches!(session.phase, Phase::Rejecting) => {}
@@ -155,15 +173,17 @@ pub async fn run<T: Transport>(
                     Some(command) => session.command(command)?,
                 }
             }
-            break;
+            if !idle || !session.writes.is_empty() || eof {
+                break;
+            }
         }
     }
 }
 
-impl<F: FnMut(Event)> Session<'_, F> {
+impl<F: FnMut(Event)> Session<F> {
     fn handle(&mut self, chunk: Chunk) -> Result<()> {
         frame::validate_inner(chunk.channel, &chunk.body).context("receive MD frame")?;
-        let mut msg = frame::decode(chunk.channel, &chunk.body).context("invalid MD frame")?;
+        let mut msg = frame::decode_owned(chunk.channel, chunk.body).context("invalid MD frame")?;
         if let Some(cipher) = &self.decrypt_cipher {
             // Xiaomi 4.1 encrypts CMD, VIDEO, TTS, VR, and MEDIA_INIT, while MEDIA_DATA remains raw PCM.
             if !msg.body.is_empty() && msg.service_type != MEDIA_DATA {
@@ -178,7 +198,7 @@ impl<F: FnMut(Event)> Session<'_, F> {
             VIDEO_DATA | VIDEO_HEARTBEAT
                 if matches!(
                     self.phase,
-                    Phase::Playing | Phase::Starting(_) | Phase::Resuming
+                    Phase::Playing | Phase::Starting | Phase::Resuming
                 ) =>
             {
                 if matches!(self.phase, Phase::Playing) {
@@ -199,6 +219,9 @@ impl<F: FnMut(Event)> Session<'_, F> {
                     if matches!(self.phase, Phase::Playing) {
                         (self.emit)(event);
                     } else {
+                        if self.early_video.len() >= MAX_EARLY_VIDEO {
+                            self.early_video.pop_front();
+                        }
                         self.early_video.push_back(event);
                     }
                 }
@@ -209,36 +232,34 @@ impl<F: FnMut(Event)> Session<'_, F> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Phase {
     Rejecting,
     Version,
     Identity,
-    Admission32(proto::MobileIdentity),
-    Challenge {
-        mobile: proto::MobileIdentity,
-        nonce: String,
-    },
-    KeyExchange(proto::MobileIdentity),
-    Init(proto::MobileIdentity),
-    Starting(proto::MobileIdentity),
+    Admission32,
+    Challenge,
+    KeyExchange,
+    Init,
+    Starting,
     Resuming,
     Playing,
     Paused,
 }
 
 impl Phase {
-    fn ready(&self) -> bool {
+    fn ready(self) -> bool {
         matches!(self, Self::Playing | Self::Paused)
     }
-    fn name(&self) -> &'static str {
+    fn name(self) -> &'static str {
         match self {
             Self::Rejecting => "authentication rejection",
             Self::Version => "version negotiation",
             Self::Identity => "MD_INFO",
-            Self::Admission32(_) => "admission",
-            Self::Challenge { .. } => "authentication",
-            Self::KeyExchange(_) => "content encryption key exchange",
-            Self::Init(_) | Self::Starting(_) => "video initialization",
+            Self::Admission32 => "admission",
+            Self::Challenge => "authentication",
+            Self::KeyExchange => "content encryption key exchange",
+            Self::Init | Self::Starting => "video initialization",
             Self::Resuming => "video resume",
             Self::Playing => "video playback",
             Self::Paused => "pause",

@@ -52,6 +52,10 @@ impl Writes {
         Ok(())
     }
 
+    pub(super) fn is_empty(&self) -> bool {
+        self.queue.is_empty()
+    }
+
     pub(super) fn next(&mut self) -> Option<Pending> {
         self.queue.pop_front()
     }

@@ -310,13 +310,16 @@ async fn connect(
             ),
             RequestedProfile::Fixed(profile) => profile,
         };
-        let features = build_features(base_features, is_usb);
+        let features = build_features(base_features, is_usb)
+            .into_iter()
+            .map(|(k, v)| (k.into(), v))
+            .collect();
         let config = Config {
             version,
             dialect,
             resume_usb: is_usb,
             strict_auth,
-            features: &features,
+            features,
             timeout: if is_usb {
                 Duration::from_secs(20)
             } else {
@@ -527,7 +530,7 @@ impl<S: Sender> Sender for TracingTx<S> {
     }
 }
 
-async fn bridge(ws: &mut WebSocket, connection: impl Transport, config: Config<'_>) -> Result<()> {
+async fn bridge(ws: &mut WebSocket, connection: impl Transport, config: Config) -> Result<()> {
     let (tx, rx) = mpsc::channel(64);
     let (events, mut incoming) = mpsc::channel(32);
     let (failed, mut errors) = tokio::sync::oneshot::channel();
@@ -562,7 +565,12 @@ async fn bridge(ws: &mut WebSocket, connection: impl Transport, config: Config<'
                         size=Some((video.width,video.height));
                         Message::Text(ready_json(&mobile, video.width, video.height, video.frame_rate).into())
                     }
-                    Event::Video{mut data,..}=>{data.insert(0,2);Message::Binary(data.into())}
+                    Event::Video{data,..}=>{
+                        let mut packet = Vec::with_capacity(1 + data.len());
+                        packet.push(2);
+                        packet.extend_from_slice(&data);
+                        Message::Binary(packet.into())
+                    }
                     Event::Audio(msg)=>{
                         let prev = audio;
                         let payload = pcm(&mut audio, msg)?;
@@ -577,6 +585,7 @@ async fn bridge(ws: &mut WebSocket, connection: impl Transport, config: Config<'
                             None=>continue,
                         }
                     }
+                    Event::Control(_)=>continue,
                 };
                 timeout(Duration::from_secs(2),ws.send(msg)).await.context("browser stalled")??;
             }
@@ -594,8 +603,14 @@ async fn bridge(ws: &mut WebSocket, connection: impl Transport, config: Config<'
 
 fn pcm(formats: &mut [(u32, u8); 3], msg: openlife_proto::Message) -> Result<Option<Vec<u8>>> {
     let lane = (msg.service_type >> 16) as u8;
-    let format = &mut formats[usize::from(lane - 3)];
-    let mut packet = vec![lane];
+    let Some(format) = lane
+        .checked_sub(3)
+        .and_then(|i| formats.get_mut(usize::from(i)))
+    else {
+        return Ok(None);
+    };
+    let mut packet = Vec::with_capacity(6 + msg.body.len());
+    packet.push(lane);
     match msg.service_type {
         MEDIA_INIT | NAVI_TTS_INIT | VR_INIT => {
             let mut fields = Fields::new(&msg.body);
@@ -624,6 +639,7 @@ fn pcm(formats: &mut [(u32, u8); 3], msg: openlife_proto::Message) -> Result<Opt
         }
         MEDIA_STOP | VR_STOP => *format = (0, 0),
         MEDIA_PAUSE => return Ok(Some(vec![lane, 0, 0, 0, 0, 0])),
+        MEDIA_DATA if format.0 == 0 => return Ok(None),
         MEDIA_DATA | NAVI_TTS_DATA | VR_DATA => {
             ensure!(format.0 != 0, "PCM without format on {lane}")
         }
