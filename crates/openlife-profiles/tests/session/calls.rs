@@ -72,7 +72,7 @@ async fn tts_call_keeps_ch4_open_across_silence_and_only_releases_its_own_navi()
                         .send(Navigation(HostNavigation::RouteEnded(RouteId(2))))
                         .await
                         .unwrap();
-                    status(&mut hu, proto::NAVI_MODULE, 2).await;
+                    status(&mut hu, proto::NAVI_MODULE, proto::NAVI_IDLE).await;
                 }
                 sync_input(&mut hu).await;
             },
@@ -102,10 +102,9 @@ async fn media_call_retires_siri_then_waits_for_real_capture_demand() {
                 }))
                 .await
                 .unwrap();
-            status(&mut hu, proto::VR_MODULE, 1).await;
-            expect(&mut hu, MIC_RECORD_END).await;
-            expect(&mut hu, VR_INIT).await;
-            expect(&mut hu, VR_DATA).await;
+            status(&mut hu, proto::NAVI_MODULE, 1).await;
+            expect(&mut hu, NAVI_TTS_INIT).await;
+            expect(&mut hu, NAVI_TTS_DATA).await;
             session
                 .send(Call(Start {
                     muted: false,
@@ -113,8 +112,8 @@ async fn media_call_retires_siri_then_waits_for_real_capture_demand() {
                 }))
                 .await
                 .unwrap();
-            expect(&mut hu, VR_STOP).await;
-            status(&mut hu, proto::VR_MODULE, 0).await;
+            expect(&mut hu, NAVI_TTS_END).await;
+            status(&mut hu, proto::NAVI_MODULE, 0).await;
             status(&mut hu, proto::VR_MODULE, 1).await;
             assert_eq!(
                 expect(&mut hu, MEDIA_INIT).await,
@@ -142,8 +141,8 @@ async fn media_call_retires_siri_then_waits_for_real_capture_demand() {
                 .send(Assistant(AssistantCommand::Start { microphone: true }))
                 .await
                 .unwrap();
-            status(&mut hu, proto::VR_MODULE, 1).await;
             expect(&mut hu, MIC_RECOG_START).await;
+            status(&mut hu, proto::VR_MODULE, 1).await;
             session
                 .send(Assistant(AssistantCommand::End))
                 .await

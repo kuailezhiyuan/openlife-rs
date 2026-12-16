@@ -122,9 +122,9 @@ pub trait Delegate: Send + Sync {
     /// last release write. On disconnect clear state in session(false).
     fn assistant_changed(&self, _state: Option<crate::AssistantState>) {}
 
-    /// Called once after a final VR_IDLE in an audio batch is written locally.
-    /// A standalone idle report counts even without a preceding VR_RUNNING.
-    /// Intermediate reports and handshake snapshots do not trigger this callback.
+    /// Called after local VR release writes complete, including VR_STOP after
+    /// VR_IDLE for half-duplex Ch5 playback. A single assistant turn can
+    /// release capture and playback separately. See assistant_changed for turn end.
     fn voice_released(&self) {}
 
     /// `true` once the car has been given our device information, `false` when

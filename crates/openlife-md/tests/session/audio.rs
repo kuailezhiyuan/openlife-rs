@@ -204,41 +204,77 @@ async fn capture_alone_delimits_mic_delivery_without_starting_vr() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn mic_end_leaves_the_vr_module_running_during_a_half_duplex_reply() {
-    Host::default()
-        .connect(frame::OUTER_HEAD, |mut car, audio, mic| async move {
+async fn half_duplex_capture_releases_before_reply_and_waits_for_pcm() {
+    for (mode, releases) in [
+        (AssistantMode::TtsHalfDuplex, 1),
+        (AssistantMode::VrHalfDuplex, 2),
+    ] {
+        let host = &Host::with_assistant_mode(mode);
+        host.connect(frame::OUTER_HEAD, |mut car, audio, mic| async move {
             car.greet(1).await;
             car.expect(MODULE_STATUS).await;
             audio
-                .try_send(Assistant(Start { microphone: true }))
+                .try_send(Assistant(Start { microphone: false }))
                 .unwrap();
+            car.expect_silence(Duration::from_millis(20)).await;
+            audio.try_send(Assistant(Microphone(true))).unwrap();
+            car.expect(MIC_RECOG_START).await;
             assert_eq!(
                 car.expect(MODULE_STATUS).await.body,
                 proto::module_status(proto::VR_MODULE, proto::VR_RUNNING)
             );
-            car.expect(MIC_RECOG_START).await;
+            mic_block(&mut car, &[3, 4]).await;
+            assert_eq!(mic.next_block().await, [3, 4]);
             audio.try_send(Assistant(Reply)).unwrap();
             car.expect(MIC_RECORD_END).await;
-            car.expect_silence(Duration::from_millis(20)).await;
-            audio.try_send(Assistant(pcm())).unwrap();
-            assert_eq!(car.expect(VR_INIT).await.body, proto::media_init(16_000, 1));
-            car.expect(VR_DATA).await;
-            mic_block(&mut car, &[1, 2]).await;
-            assert!(mic.heard.lock().unwrap().is_empty());
-            audio.try_send(Assistant(End)).unwrap();
-            car.expect(VR_STOP).await;
             assert_eq!(
                 car.expect(MODULE_STATUS).await.body,
                 proto::module_status(proto::VR_MODULE, proto::MODULE_IDLE)
             );
+            car.expect_silence(Duration::from_millis(20)).await;
+            assert_eq!(*host.releases.lock().unwrap(), 1);
+            audio.try_send(Assistant(pcm())).unwrap();
+            if mode == AssistantMode::VrHalfDuplex {
+                assert_eq!(
+                    car.expect(MODULE_STATUS).await.body,
+                    proto::module_status(proto::VR_MODULE, proto::VR_RUNNING)
+                );
+                assert_eq!(car.expect(VR_INIT).await.body, proto::media_init(16_000, 1));
+                car.expect(VR_DATA).await;
+            } else {
+                car.expect(MODULE_STATUS).await;
+                car.expect(NAVI_TTS_INIT).await;
+                car.expect(NAVI_TTS_DATA).await;
+            }
+            mic_block(&mut car, &[1, 2]).await;
+            assert_eq!(*mic.heard.lock().unwrap(), [3, 4]);
+            audio.try_send(Assistant(ReplyEnded)).unwrap();
+            if mode == AssistantMode::VrHalfDuplex {
+                assert_eq!(
+                    car.expect(MODULE_STATUS).await.body,
+                    proto::module_status(proto::VR_MODULE, proto::MODULE_IDLE)
+                );
+                car.expect(VR_STOP).await;
+            } else {
+                car.expect(NAVI_TTS_END).await;
+                car.expect(MODULE_STATUS).await;
+            }
+            car.expect_silence(Duration::from_millis(20)).await;
+            assert_eq!(*host.releases.lock().unwrap(), releases);
+            assert!(!host.turns.lock().unwrap().contains(&None));
+            audio.try_send(Assistant(End)).unwrap();
+            car.expect_silence(Duration::from_millis(20)).await;
+            assert_eq!(host.turns.lock().unwrap().last(), Some(&None));
+            assert_eq!(*host.releases.lock().unwrap(), releases);
         })
         .await
         .unwrap();
+    }
 }
 
 #[tokio::test(start_paused = true)]
 async fn a_full_pcm_queue_returns_stop_for_ordered_retry() {
-    Host::default()
+    Host::with_assistant_mode(AssistantMode::VrHalfDuplex)
         .connect(65536, |mut car, audio, _| async move {
             car.introduce("20062100").await;
             audio
@@ -268,8 +304,8 @@ async fn a_full_pcm_queue_returns_stop_for_ordered_retry() {
                 assert_eq!(data.timestamp_ms, Some(i));
                 assert_eq!(data.body, [i as u8, 0]);
             }
-            car.expect(VR_STOP).await;
             car.expect(MODULE_STATUS).await;
+            car.expect(VR_STOP).await;
         })
         .await
         .unwrap();

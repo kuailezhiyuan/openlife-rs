@@ -226,6 +226,11 @@ async fn clones_share_eight_ordered_slots_for_turns_module_changes_and_audio() {
             }
             car.expect(NAVI_TTS_INIT).await;
             other.send(Navigation(RouteEnded(ROUTE))).await.unwrap();
+            let end = NextTurn::decode_time(&car.expect(NEXT_TURN).await.body).unwrap();
+            assert_eq!((end.action, end.next_turn), (3, 24));
+            assert!(end.road_name.is_empty());
+            assert_eq!((end.total_distance, end.remaining_distance), (0, 0));
+            assert_eq!(end.detail, TurnDetail::TimeSeconds(0));
             module(&mut car, proto::NAVI_IDLE).await;
         })
         .await;
@@ -364,6 +369,13 @@ async fn sustained_input_yields_one_command_per_eight_frames() {
 struct TimedTurn(Option<std::time::Instant>);
 
 impl SessionBehavior for TimedTurn {
+    fn audio_profile(&self) -> crate::AudioProfile {
+        crate::AudioProfile {
+            assistant: crate::AssistantMode::VrHalfDuplex,
+            ..Default::default()
+        }
+    }
+
     fn subscriptions(&self) -> Subscriptions {
         Subscriptions {
             navigation: true,

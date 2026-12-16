@@ -72,8 +72,11 @@ The decoder does not infer contacts or synthesize gestures.
 
 Override `Delegate::state_changed(SessionState)` to observe synchronous changes
 to `video_active`, `microphone_active`, and `prompt_active`, and
-`Delegate::voice_released()` to be notified once the final VR idle write in an
-audio batch completes locally.
+`Delegate::voice_released()` to be notified after local VR release writes
+complete (including `VR_STOP` after `VR=0` for half-duplex Ch5 playback). A
+single assistant turn can fire `voice_released()` more than once when capture
+and playback release separately; use `Delegate::assistant_changed(None)` for
+turn completion.
 
 Override `SessionBehavior::subscriptions` to opt into navigation (module 0) or
 media metadata (module 2) at connection start—before `HU_STATISTIC_INFO` arrives.
@@ -86,7 +89,9 @@ keeps its original unsolicited behavior. Audio streams are independent.
 Use `HostCommand::Navigation` (`HostNavigation`) for route changes, turns,
 `TurnPending(RouteId)` (keep the displayed card while suspending refresh/replay),
 and `TurnHidden(RouteId)`. The session sends turns only while the HU has an
-active turn-by-turn subscription.
+active turn-by-turn subscription. On route end or source change, the standard
+and Honda profiles hide a displayed, subscribed turn (action 3, turn 24)
+before sending `NAVI=0`. Ch4 can finish playing independently.
 Select `TurnDetail::TimeSeconds` or `TurnDetail::Icon` for field 6. On
 receive, `NextTurn::decode_time` and `NextTurn::decode_icon` select only
 the requested wire type, including when both occur in one message.
@@ -98,9 +103,11 @@ Gear reporting remains unresolved.
 ## Session control
 
 Each connection gets a fresh `SessionBehavior` from `Delegate::behavior`.
-The default `StandardBehavior` starts navigation prompts immediately and
-limits keyframe requests to one attempt every two seconds while the screen
-stream is open. Custom behaviors can:
+The default `StandardBehavior` starts navigation prompts immediately, limits
+keyframe requests to one attempt every two seconds while the screen stream is
+open, and maps Ch1 `VR=1` to `Command::Siri` with 1500 ms VR echo suppression
+and 500 ms cross-channel voice-key debounce (preserved across channel
+identification). Custom behaviors can:
 
 - Configure video sizing and recovery (`fixed_video_size`,
   `video_pause_keepalive`, `recover_video_on_foreground`,
@@ -127,22 +134,31 @@ module list has been sent.
 Every assistant turn begins with an explicit
 `HostCommand::Assistant(AssistantCommand::Start { microphone })`, which freezes
 the `AudioProfile` returned by `SessionBehavior::audio_profile()` (default
-`VrHalfDuplex` on the built-in profiles) for the duration of that turn.
+`TtsHalfDuplex` on both the generic and built-in profiles) for the duration of
+that turn. Starting with `microphone: false` does not claim VR ahead of time.
 
 - `Microphone(bool)` sets capture demand within the active turn.
-  In `VrHalfDuplex` and `TtsHalfDuplex`, a reply closes capture and
-  resuming capture stops playback. `VrFullDuplex` controls both directions
-  independently at the protocol level, without guaranteeing real-device full
-  duplex (the head unit may still mute playback while recording).
-- `Reply` selects 16 kHz mono PCM16LE. In `VrHalfDuplex`, it closes an
-  active microphone immediately. Only the first valid PCM packet opens Ch5
-  and sets `reply_active` after the write completes. Empty replies send
-  neither `VR_INIT` nor `VR_STOP`. In `TtsHalfDuplex`, `ReplyAt { rate }`
-  selects another sample rate for a segment. Send `Data { timestamp_ms, data }`
-  with timestamps relative to the reply. The first TTS packet opens Ch4.
-  During a segment, 700 ms of silence after the last confirmed write closes
-  the player. More data reopens it at the same rate unless the host first
-  sends a new `ReplyAt` or `Reply` (16 kHz).
+  In `TtsHalfDuplex` and `VrHalfDuplex`, requesting capture sends
+  `MIC_START → VR=1`, closing capture sends `MIC_END → VR=0` and fires
+  `voice_released`, a reply closes capture, and resuming capture stops playback.
+  `VrFullDuplex` controls both directions independently at the protocol level,
+  without guaranteeing real-device full duplex (the head unit may still mute
+  playback while recording).
+- In `TtsHalfDuplex` (default), `Reply` selects 16 kHz mono PCM16LE and
+  `ReplyAt { rate }` selects another sample rate for a segment. Send
+  `Data { timestamp_ms, data }` with timestamps relative to the reply. The first
+  PCM packet ensures `NAVI=1` before opening Ch4 (sharing `NAVI` with an active
+  route without releasing route ownership). During a segment, 700 ms of silence
+  after the last confirmed write closes the player. More data reopens it at the
+  same rate unless the host first sends a new `ReplyAt` or `Reply` (16 kHz).
+- In `VrHalfDuplex` (selectable via `with_audio_config`), `Reply` selects
+  16 kHz mono PCM16LE and immediately closes and releases an active microphone
+  (`MIC_END → VR=0`). Only the first valid PCM packet opens Ch5
+  (`VR=1 → VR_INIT → VR_DATA`, with no extra `MIC_END` on a direct reply) and
+  sets `reply_active` after the write completes. Empty replies send neither
+  `VR_INIT` nor `VR_STOP`. On normal reply end or when switching back to
+  listening, playback releases with `VR=0 → VR_STOP` before firing
+  `voice_released` (call preemption still stops playback before releasing VR).
 - Use `ReplyEnded` between segments and `Finish` after the final segment.
   OpenLife keeps an open Ch4 player for 1500 ms. Without an open player,
   teardown starts immediately. Use `End` to cancel immediately.
@@ -152,8 +168,10 @@ the `AudioProfile` returned by `SessionBehavior::audio_profile()` (default
   Submit new navigation audio only after `Finish` enters the session FIFO.
 - `Delegate::assistant_changed` reports the turn's frozen mode and locally
   confirmed capture and playback state. `None` follows the final teardown
-  write. After call takeover, wait for `call_changed(None)` before reopening
-  normal streams. Clear state on `session(false)`.
+  write. `Delegate::voice_released` may fire multiple times within a single turn
+  as capture and playback release separately. After call takeover, wait for
+  `call_changed(None)` before reopening normal streams. Clear state on
+  `session(false)`.
 
 For standalone capture outside an assistant turn or call, send
 `HostCommand::Microphone(bool)`. It works alongside navigation prompts (`Navi`)

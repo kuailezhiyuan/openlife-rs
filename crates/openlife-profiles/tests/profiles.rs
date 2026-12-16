@@ -66,11 +66,8 @@ fn channel_updates_preserve_standard_actions_and_throttling() {
         assert_eq!(
             behavior.audio_profile(),
             AudioProfile {
-                assistant: AssistantMode::VrHalfDuplex,
+                assistant: AssistantMode::TtsHalfDuplex,
                 call: CallMode::DownlinkOnly,
-                close_mic_before_direct_reply: honda,
-                restart_vr_before_listen: honda,
-                idle_before_vr_stop: honda,
             }
         );
         assert_eq!(behavior.tts_requires_navi(), honda);

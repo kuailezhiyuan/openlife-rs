@@ -176,7 +176,7 @@ impl<W: Sender> Session<'_, W> {
             {
                 self.audio.release(running, playing);
                 self.close_navi();
-                let mut turn = Turn::new(self.behavior.audio_profile());
+                let mut turn = Turn::new(self.behavior.audio_profile().assistant);
                 self.audio
                     .queue
                     .push_back(AssistantChanged(Some(turn.state(false))));
@@ -227,7 +227,7 @@ impl<W: Sender> Session<'_, W> {
                 }
                 // Calls interrupt playback immediately, before releasing VR.
                 if let AudioState::Assistant(turn) = &mut audio.state {
-                    turn.stop_vr(&mut audio.queue);
+                    turn.interrupt_vr(&mut audio.queue);
                 }
                 audio.release(self.vr_module == proto::VR_RUNNING, playing);
                 if self.media_format.take().is_some() || self.media_streaming {

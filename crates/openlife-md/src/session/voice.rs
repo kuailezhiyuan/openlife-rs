@@ -7,7 +7,8 @@ pub enum AssistantCommand {
     Start { microphone: bool },
     /// Change capture demand during an explicit turn.
     Microphone(bool),
-    /// Begin a reply, including a direct answer without a prior Listen.
+    /// In half-duplex modes, release capture and wait for the first PCM
+    /// before opening playback. A reply can start without prior capture.
     Reply,
     /// Begin a TTS reply at a specific sample rate in Hz.
     ReplyAt { rate: u32 },

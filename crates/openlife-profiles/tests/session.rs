@@ -120,13 +120,16 @@ async fn navigation_subscribed_before_statistics_survives_repeated_channel_repor
 }
 
 #[tokio::test(start_paused = true)]
-async fn route_end_sends_stop_only_on_honda_20772104() {
+async fn route_exit_reports_idle_on_honda_and_generic_units() {
     use HostNavigation::*;
-    for (channel, exit) in [("20772104", 2), ("20772105", 0)] {
+    for channel in ["20772104", "20772105"] {
         replay(channel, |mut hu, session, _| async move {
             let route = RouteId(1);
             for end in [RouteEnded(route), SourceChanged] {
-                for (event, state) in [(RouteStarted(route), 1), (end, exit)] {
+                for (event, state) in [
+                    (RouteStarted(route), proto::NAVI_RUNNING),
+                    (end, proto::NAVI_IDLE),
+                ] {
                     session.try_send(HostCommand::Navigation(event)).unwrap();
                     assert_eq!(
                         expect(&mut hu, MODULE_STATUS).await,
@@ -141,7 +144,7 @@ async fn route_end_sends_stop_only_on_honda_20772104() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn honda_hides_and_stops_navigation_before_the_last_prompt_packet() {
+async fn honda_hides_and_releases_navigation_before_the_last_prompt_packet() {
     use openlife_md::{HostNavigation::*, Navi, TurnDetail};
     replay("20772104", |mut hu, session, host| async move {
         let route = RouteId(1);
@@ -191,7 +194,7 @@ async fn honda_hides_and_stops_navigation_before_the_last_prompt_packet() {
         assert_eq!(end.action, 3);
         assert_eq!(
             expect(&mut hu, MODULE_STATUS).await,
-            proto::module_status(proto::NAVI_MODULE, 2)
+            proto::module_status(proto::NAVI_MODULE, proto::NAVI_IDLE)
         );
         sink.navi(Navi::Pcm {
             timestamp_ms: 20,
@@ -200,7 +203,7 @@ async fn honda_hides_and_stops_navigation_before_the_last_prompt_packet() {
         sink.navi(Navi::Ended);
         assert_eq!(expect(&mut hu, NAVI_TTS_DATA).await, [3, 4]);
         expect(&mut hu, NAVI_TTS_END).await;
-        // Finishing Ch4 must not enqueue IDLE after the route's STOP.
+        // Finishing Ch4 must not enqueue another IDLE.
         nav(RouteStarted(RouteId(2)));
         assert_eq!(
             expect(&mut hu, MODULE_STATUS).await,

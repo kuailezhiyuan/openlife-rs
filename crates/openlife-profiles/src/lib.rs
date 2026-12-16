@@ -25,16 +25,12 @@ pub struct Profile {
     pub media_max_age: Option<Duration>,
     pub duplicate_down_window: Option<Duration>,
     pub hud: Option<Hud>,
-    /// Map VR start to the voice key, suppressing echoes and duplicate presses.
-    pub vr_start_as_voice_key: bool,
     pub audio: AudioProfile,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Hud {
     pub update_interval: Duration,
-    /// Zero disables periodic HUD updates when the card is unchanged.
-    pub keepalive_interval: Duration,
 }
 
 impl Profile {
@@ -44,13 +40,9 @@ impl Profile {
             media_max_age: None,
             duplicate_down_window: None,
             hud: None,
-            vr_start_as_voice_key: false,
             audio: AudioProfile {
-                assistant: AssistantMode::VrHalfDuplex,
+                assistant: AssistantMode::TtsHalfDuplex,
                 call: CallMode::DownlinkOnly,
-                close_mic_before_direct_reply: false,
-                restart_vr_before_listen: false,
-                idle_before_vr_stop: false,
             },
             video: VideoProfile {
                 fixed_size: None,

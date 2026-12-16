@@ -287,11 +287,11 @@ async fn the_assistant_discards_stale_prompts_and_new_prompts_precede_music() {
         }
         session.send(Assistant(End)).await.unwrap();
         car.expect(MODULE_STATUS).await;
-        car.expect(VR_INIT).await;
+        car.expect(NAVI_TTS_INIT).await;
         for t in [0, 20, 40] {
-            assert_eq!(car.expect(VR_DATA).await.timestamp_ms, Some(t));
+            assert_eq!(car.expect(NAVI_TTS_DATA).await.timestamp_ms, Some(t));
         }
-        car.expect(VR_STOP).await;
+        car.expect(NAVI_TTS_END).await;
         car.expect(MODULE_STATUS).await;
         car.ask(&[0]).await;
         for timestamp_ms in [0, 20, 40] {
@@ -399,9 +399,9 @@ async fn assistant_reply_queued_during_a_large_idr_precedes_more_video_and_music
         car.pipe.read_exact(&mut body).await.unwrap();
         assert_eq!(frame::decode(frame::VIDEO, &body).unwrap().body, idr);
         car.expect(MODULE_STATUS).await;
-        car.expect(VR_INIT).await;
-        assert_eq!(car.expect(VR_DATA).await.body, [7, 8]);
-        car.expect(VR_STOP).await;
+        car.expect(NAVI_TTS_INIT).await;
+        assert_eq!(car.expect(NAVI_TTS_DATA).await.body, [7, 8]);
+        car.expect(NAVI_TTS_END).await;
         car.expect(MODULE_STATUS).await;
         assert_eq!(car.expect(MEDIA_DATA).await.body, [4, 5]);
         assert_eq!(car.expect(VIDEO_DATA).await.body, [2]);

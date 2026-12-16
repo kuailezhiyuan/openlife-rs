@@ -37,7 +37,7 @@ async fn hu_info_alone_is_silent_and_a_greeting_without_host_needs_no_confirmati
 async fn init_from_connected_waits_for_md_info_and_capture_follows_playback_in_fifo_order() {
     let host = Host {
         pre_submit: true,
-        ..Host::default()
+        ..Host::with_assistant_mode(AssistantMode::VrHalfDuplex)
     };
     let (tx, mut gates) = mpsc::channel(1);
     let host = &host;
@@ -68,7 +68,13 @@ async fn init_from_connected_waits_for_md_info_and_capture_follows_playback_in_f
                     .reply_active
             );
             gates.recv().await.unwrap().send(Ok(())).unwrap();
+            assert_eq!(
+                car.expect(MODULE_STATUS).await.body,
+                proto::module_status(proto::VR_MODULE, proto::MODULE_IDLE)
+            );
+            gates.recv().await.unwrap().send(Ok(())).unwrap();
             car.expect(VR_STOP).await;
+            assert_eq!(*host.releases.lock().unwrap(), 0);
             assert!(
                 host.turns
                     .lock()
@@ -80,6 +86,12 @@ async fn init_from_connected_waits_for_md_info_and_capture_follows_playback_in_f
             );
             gates.recv().await.unwrap().send(Ok(())).unwrap();
             car.expect(MIC_RECOG_START).await;
+            assert_eq!(*host.releases.lock().unwrap(), 1);
+            gates.recv().await.unwrap().send(Ok(())).unwrap();
+            assert_eq!(
+                car.expect(MODULE_STATUS).await.body,
+                proto::module_status(proto::VR_MODULE, proto::VR_RUNNING)
+            );
             gates.recv().await.unwrap().send(Ok(())).unwrap();
             mic_block(&mut car, &[3, 4]).await;
             assert_eq!(mic.next_block().await, [3, 4]);
@@ -209,7 +221,7 @@ async fn failure_of_md_info_or_either_module_frame_retires_the_queue() {
 
 #[tokio::test(start_paused = true)]
 async fn pending_vr_writes_keep_input_heartbeat_and_disconnect_live() {
-    let host = Host::default();
+    let host = Host::with_assistant_mode(AssistantMode::VrHalfDuplex);
     let (tx, mut gates) = mpsc::channel(1);
     host.connect_with(
         65536,
@@ -235,6 +247,8 @@ async fn pending_vr_writes_keep_input_heartbeat_and_disconnect_live() {
 
             init.send(Ok(())).unwrap();
             car.expect(VR_DATA).await;
+            gates.recv().await.unwrap().send(Ok(())).unwrap();
+            car.expect(MODULE_STATUS).await;
             gates.recv().await.unwrap().send(Ok(())).unwrap();
             car.expect(VR_STOP).await;
             let stop = gates.recv().await.unwrap();
@@ -304,11 +318,7 @@ async fn pending_greeting_keeps_eof_live_and_never_releases_queued_audio() {
 
 #[tokio::test(start_paused = true)]
 async fn assistant_batch_waits_for_each_write_before_switching_channels_or_reopening() {
-    let host = Host::with_profile(AudioProfile {
-        close_mic_before_direct_reply: true,
-        restart_vr_before_listen: true,
-        ..Default::default()
-    });
+    let host = Host::with_assistant_mode(AssistantMode::VrHalfDuplex);
     let (tx, mut gates) = mpsc::channel(1);
     host.connect_with(
         65536,
@@ -328,17 +338,16 @@ async fn assistant_batch_waits_for_each_write_before_switching_channels_or_reope
             confirm_info(&mut car, info).await;
             for service in [
                 MODULE_STATUS,
-                MIC_RECORD_END,
                 VR_INIT,
                 VR_DATA,
+                MODULE_STATUS,
                 VR_STOP,
-                MODULE_STATUS,
-                MODULE_STATUS,
                 MIC_RECOG_START,
+                MODULE_STATUS,
                 MIC_RECORD_END,
                 MODULE_STATUS,
-                MODULE_STATUS,
                 MIC_RECOG_START,
+                MODULE_STATUS,
             ] {
                 car.expect(service).await;
                 let gate = gates.recv().await.unwrap();
@@ -752,10 +761,7 @@ async fn queued_finish_separates_old_and_new_navigation_during_module_write() {
 
 #[tokio::test(start_paused = true)]
 async fn idle_first_release_waits_for_stop_confirmation_before_next_turn() {
-    let host = &Host::with_profile(AudioProfile {
-        idle_before_vr_stop: true,
-        ..Default::default()
-    });
+    let host = &Host::with_assistant_mode(AssistantMode::VrHalfDuplex);
     let (tx, mut gates) = mpsc::channel(1);
     host.connect_with(
         65536,
@@ -767,7 +773,7 @@ async fn idle_first_release_waits_for_stop_confirmation_before_next_turn() {
                 Start { microphone: false },
                 Reply,
                 pcm(),
-                End,
+                Finish,
                 Start { microphone: true },
             ] {
                 session.try_send(Assistant(command)).unwrap();
@@ -780,7 +786,7 @@ async fn idle_first_release_waits_for_stop_confirmation_before_next_turn() {
                 car.expect(MODULE_STATUS).await.body,
                 proto::module_status(4, 0)
             );
-            for id in [VR_STOP, MODULE_STATUS] {
+            for id in [VR_STOP, MIC_RECOG_START] {
                 let write = gates.recv().await.unwrap();
                 car.expect_silence(Duration::from_millis(10)).await;
                 assert_eq!(*host.releases.lock().unwrap(), 0);
@@ -791,7 +797,7 @@ async fn idle_first_release_waits_for_stop_confirmation_before_next_turn() {
             assert_eq!(*host.releases.lock().unwrap(), 1);
             assert!(host.turns.lock().unwrap().contains(&None));
             gates.recv().await.unwrap().send(Ok(())).unwrap();
-            car.expect(MIC_RECOG_START).await;
+            car.expect(MODULE_STATUS).await;
             gates.recv().await.unwrap().send(Ok(())).unwrap();
         },
     )

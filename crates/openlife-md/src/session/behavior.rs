@@ -3,7 +3,9 @@
 use super::handshake::{HandshakeEvent, HandshakeStep};
 use super::video::{Keyframes, VideoRecovery};
 use super::voice::AssistantCommand;
-use crate::{link::Subscriptions, NextTurn, Track, TurnDetail};
+use crate::{
+    link::Subscriptions, proto, Command, InputEvent, ModuleControl, NextTurn, Track, TurnDetail,
+};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
@@ -192,11 +194,53 @@ pub trait SessionBehavior: Send {
 pub struct StandardBehavior {
     keyframes: Keyframes,
     tbt_active: bool,
+    turn_visible: bool,
+    last_vr_report: Option<Instant>,
+    last_voice_key: Option<Instant>,
 }
 
 impl StandardBehavior {
+    fn accept_voice_key(&mut self, now: Instant) -> bool {
+        // HeadSwap@8297ac0 AaBridge.VOICE_KEY_DEBOUNCE_MS covers both Ch1 and Ch6.
+        if self
+            .last_voice_key
+            .is_some_and(|at| now < at + Duration::from_millis(500))
+        {
+            return false;
+        }
+        self.last_voice_key = Some(now);
+        true
+    }
+
     pub fn tbt_active(&self) -> bool {
         self.tbt_active
+    }
+
+    /// Record a card sent under an active TBT subscription.
+    pub fn send_turn(&mut self, turn: NextTurn) -> SessionAction {
+        self.turn_visible = matches!(turn.action, 1 | 2);
+        SessionAction::SendNextTurn(turn)
+    }
+
+    fn hide_turn(&mut self, road_name: &str) -> SessionAction {
+        self.send_turn(NextTurn {
+            action: 3,
+            next_turn: 24,
+            road_name: road_name.into(),
+            total_distance: 0,
+            remaining_distance: 0,
+            detail: TurnDetail::TimeSeconds(0),
+        })
+    }
+
+    /// Withdraw a displayed card before releasing NAVI. Ch4 ends independently.
+    pub fn end_navigation(&mut self, road_name: &str) -> Vec<SessionAction> {
+        let mut actions = Vec::new();
+        if self.turn_visible {
+            actions.push(self.hide_turn(road_name));
+        }
+        actions.push(SessionAction::SetNaviModule(NavigationStatus::Idle));
+        actions
     }
 
     pub fn set_video_recovery(&mut self, recovery: Option<VideoRecovery>) {
@@ -205,6 +249,29 @@ impl StandardBehavior {
 }
 
 impl SessionBehavior for StandardBehavior {
+    fn vr_running_reported(&mut self, now: Instant) {
+        self.last_vr_report = Some(now);
+    }
+
+    fn module_command(&self, control: ModuleControl) -> Option<Command> {
+        (control.module == proto::VR_MODULE && control.state == proto::VR_RUNNING)
+            .then_some(Command::Siri)
+    }
+
+    fn accept_module_command(&mut self, now: Instant, command: Command) -> bool {
+        if command != Command::Siri {
+            return true;
+        }
+        // HeadSwap CarLifeSession.VR_ECHO_MS suppresses reflected VR=1 before key debounce.
+        self.last_vr_report
+            .is_none_or(|at| now >= at + Duration::from_millis(1500))
+            && self.accept_voice_key(now)
+    }
+
+    fn accept_input(&mut self, now: Instant, event: &InputEvent) -> bool {
+        event.voice_key() != Some(true) || self.accept_voice_key(now)
+    }
+
     fn next_deadline(&self) -> Option<Instant> {
         self.keyframes.next_deadline()
     }
@@ -214,23 +281,17 @@ impl SessionBehavior for StandardBehavior {
         use SessionAction::*;
         match event {
             SessionEvent::TtsStarting => return vec![EmitTtsInit],
-            SessionEvent::TbtSubscription(active) => self.tbt_active = active,
+            SessionEvent::TbtSubscription(active) => {
+                self.tbt_active = active;
+                if !active {
+                    self.turn_visible = false;
+                }
+            }
             SessionEvent::Host(command) => match command {
                 RouteStarted(_) => return vec![SetNaviModule(NavigationStatus::Running)],
-                RouteEnded(_) | SourceChanged => {
-                    return vec![SetNaviModule(NavigationStatus::Idle)]
-                }
-                TurnChanged(_, turn) if self.tbt_active => return vec![SendNextTurn(turn)],
-                TurnHidden(_) if self.tbt_active => {
-                    return vec![SendNextTurn(NextTurn {
-                        action: 3,
-                        next_turn: 0x18,
-                        road_name: String::new(),
-                        total_distance: 0,
-                        remaining_distance: 0,
-                        detail: TurnDetail::TimeSeconds(0),
-                    })]
-                }
+                RouteEnded(_) | SourceChanged => return self.end_navigation(""),
+                TurnChanged(_, turn) if self.tbt_active => return vec![self.send_turn(turn)],
+                TurnHidden(_) if self.tbt_active => return vec![self.hide_turn("")],
                 _ => {}
             },
             _ => return self.keyframes.on_event(now, event),
