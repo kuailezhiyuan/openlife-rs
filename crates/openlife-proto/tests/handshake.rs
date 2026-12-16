@@ -1,7 +1,7 @@
 use openlife_proto::auth::{answer_md5_v2, parse_challenge, Challenge};
-use openlife_proto::proto::{
-    checked_protocol_version, decode_authen_request, decode_protocol_version, device_info, put_int,
-    put_str, DeviceInfo, MobileIdentity,
+use openlife_proto::{
+    proto::{checked_protocol_version, decode_authen_request, DeviceInfo, MobileIdentity},
+    wire::{self, Message as _},
 };
 
 fn identity() -> MobileIdentity {
@@ -31,7 +31,7 @@ fn mobile_identity_adds_fields_without_changing_the_legacy_message() {
           \xc2\x01\x058.9.0\xc8\x01\x01"
     );
     assert_eq!(
-        device_info(&mobile.device),
+        wire::DeviceInfo::from(&mobile.device).encode_to_vec(),
         b"\x0a\x07Android\x22\x09OpenXPlay\x72\x06XingGe\
           \x9a\x01\x038.0\xa8\x01\x1a\xba\x01\x1100:11:22:33:44:55"
     );
@@ -44,8 +44,10 @@ fn v2_hashes_the_second_segment_as_utf8_with_the_textual_sdk() {
         ("2.0;abc;ignored", "8e6f8699f77a26d37a4376a0abbf7b8b"),
         ("2.0;日期\0😀", "a48b3d43df136d2f172606f07f358284"),
     ] {
-        let mut wire = Vec::new();
-        put_str(&mut wire, 1, value);
+        let wire = wire::AuthenRequest {
+            random_value: value.into(),
+        }
+        .encode_to_vec();
         let text = decode_authen_request(&wire).unwrap();
         let Challenge::Md5V2 { nonce } = parse_challenge(text).unwrap() else {
             panic!("expected v2 for {value:?}");
@@ -111,9 +113,11 @@ fn versions_may_arrive_in_either_order_with_unknown_fields() {
         checked_protocol_version(&[16, 3, 26, 1, 0, 8, 2]),
         Some((2, 3))
     );
-    let mut body = Vec::new();
-    put_int(&mut body, 1, i32::MAX);
-    put_int(&mut body, 2, i32::MAX);
+    let body = wire::ProtocolVersion {
+        major: i32::MAX,
+        minor: i32::MAX,
+    }
+    .encode_to_vec();
     assert_eq!(checked_protocol_version(&body), Some((i32::MAX, i32::MAX)));
 }
 
@@ -136,10 +140,7 @@ fn checked_versions_reject_incomplete_ambiguous_or_out_of_range_fields() {
         assert_eq!(checked_protocol_version(body), None, "{body:?}");
     }
     for (major, minor) in [(-1, 0), (1, -1)] {
-        let mut body = Vec::new();
-        put_int(&mut body, 1, major);
-        put_int(&mut body, 2, minor);
+        let body = wire::ProtocolVersion { major, minor }.encode_to_vec();
         assert_eq!(checked_protocol_version(&body), None);
     }
-    assert_eq!(decode_protocol_version(&[8, 1]), (1, 0));
 }

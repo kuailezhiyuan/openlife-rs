@@ -1,11 +1,9 @@
 //! CarLife control input. See 674809/carlife f9522db3, CommonParams.java,
 //! TouchListenerManager.java and CarlifeTouch{Action,SinglePoint}Proto.proto.
 mod packed;
-use crate::{
-    proto::{put_int, Reader, TouchAction},
-    service::*,
-};
+use crate::{proto::TouchAction, service::*, wire};
 pub use packed::{PackedTouch, Pointer};
+use prost::Message;
 
 pub const KEY_HOME: i32 = 0x0000_0001;
 pub const KEY_PHONE_CALL: i32 = 0x0000_0002;
@@ -49,17 +47,12 @@ pub struct Point {
 }
 
 impl Point {
-    fn optional(fields: &Reader<'_>, at: u32) -> Option<Option<Self>> {
-        match (fields.int(at), fields.int(at + 1)) {
+    fn optional(x: Option<i32>, y: Option<i32>) -> Option<Option<Self>> {
+        match (x, y) {
             (None, None) => Some(None),
             (Some(x), Some(y)) => Some(Some(Self { x, y })),
             _ => None,
         }
-    }
-
-    fn write(self, body: &mut Vec<u8>, at: u32) {
-        put_int(body, at, self.x);
-        put_int(body, at + 1, self.y);
     }
 }
 
@@ -80,22 +73,22 @@ pub enum InputEvent {
 
 impl InputEvent {
     pub fn decode(service: u32, body: &[u8]) -> Option<Self> {
-        if service == TOUCH_MULTI {
-            return PackedTouch::decode(body).map(Self::Packed);
-        }
-        let fields = Reader::parse(body)?;
         let action = match service {
+            TOUCH_MULTI => return PackedTouch::decode(body).map(Self::Packed),
             TOUCH_ACTION => {
+                let touch = wire::TouchAction::decode(body).ok()?;
                 return Some(Self::Action {
                     touch: TouchAction {
-                        action: fields.int(1)?,
-                        x: fields.int(2)?,
-                        y: fields.int(3)?,
+                        action: touch.action?,
+                        x: touch.x?,
+                        y: touch.y?,
                     },
-                    second: Point::optional(&fields, 4)?,
-                })
+                    second: Point::optional(touch.second_x, touch.second_y)?,
+                });
             }
-            TOUCH_HARD_KEY => return Some(Self::Key(fields.int(1)?)),
+            TOUCH_HARD_KEY => {
+                return Some(Self::Key(wire::HardKey::decode(body).ok()?.keycode?));
+            }
             TOUCH_ACTION_BEGIN => PointAction::Begin,
             TOUCH_ACTION_DOWN => PointAction::Down,
             TOUCH_ACTION_UP => PointAction::Up,
@@ -108,13 +101,14 @@ impl InputEvent {
             TOUCH_LONG_PRESS => PointAction::LongPress,
             _ => return None,
         };
+        let point = wire::TouchSinglePoint::decode(body).ok()?;
         Some(Self::Point {
             action,
             first: Point {
-                x: fields.int(1)?,
-                y: fields.int(2)?,
+                x: point.x?,
+                y: point.y?,
             },
-            second: Point::optional(&fields, 3)?,
+            second: Point::optional(point.second_x, point.second_y)?,
         })
     }
 
@@ -139,26 +133,25 @@ impl InputEvent {
     }
 
     pub fn encode(&self) -> Vec<u8> {
-        let mut body = Vec::new();
         match *self {
-            Self::Packed(ref p) => return p.encode(),
-            Self::Action { touch, second } => {
-                put_int(&mut body, 1, touch.action);
-                put_int(&mut body, 2, touch.x);
-                put_int(&mut body, 3, touch.y);
-                if let Some(point) = second {
-                    point.write(&mut body, 4);
-                }
+            Self::Packed(ref p) => p.encode(),
+            Self::Action { touch, second } => wire::TouchAction {
+                action: Some(touch.action),
+                x: Some(touch.x),
+                y: Some(touch.y),
+                second_x: second.map(|p| p.x),
+                second_y: second.map(|p| p.y),
             }
-            Self::Point { first, second, .. } => {
-                first.write(&mut body, 1);
-                if let Some(point) = second {
-                    point.write(&mut body, 3);
-                }
+            .encode_to_vec(),
+            Self::Point { first, second, .. } => wire::TouchSinglePoint {
+                x: Some(first.x),
+                y: Some(first.y),
+                second_x: second.map(|p| p.x),
+                second_y: second.map(|p| p.y),
             }
-            Self::Key(key) => put_int(&mut body, 1, key),
+            .encode_to_vec(),
+            Self::Key(key) => wire::HardKey { keycode: Some(key) }.encode_to_vec(),
         }
-        body
     }
 
     pub fn voice_key(&self) -> Option<bool> {

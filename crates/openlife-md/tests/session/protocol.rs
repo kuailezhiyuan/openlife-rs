@@ -133,6 +133,16 @@ async fn navigation_and_metadata_have_independent_start_stop() {
     let settings = Machine::default();
     let (result, ()) = tokio::join!(run(device, &settings, None, &ports), peer);
     result.unwrap();
+    assert_eq!(
+        watched
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(Event::tbt_subscription)
+            .collect::<Vec<_>>(),
+        [true, false, true]
+    );
     let services: Vec<_> = watched
         .events
         .lock()
@@ -212,4 +222,37 @@ async fn primary_contact_survives_explicit_second_coordinates() {
             ..
         })
     ));
+}
+
+#[tokio::test(start_paused = true)]
+async fn gear_observations_and_hu_errors_do_not_send_commands() {
+    let (device, pipe) = tokio::io::duplex(65536);
+    let observer = Watched::default();
+    let report = Arc::new(Report::new());
+    let ports = ports(quiet(), &observer, home(), report.clone(), no_location());
+    let machine = Machine::default();
+    let hu = async {
+        let mut car = Car { pipe };
+        car.introduce("20772104").await;
+        car.send(0x10029, &[8, 0]).await;
+        car.send(0x18029, &[8, 128]).await;
+        let gear = frame::encode(7, 0x18029, 42, &[8, 99]);
+        frame::write_chunk(&mut car.pipe, 7, &gear).await.unwrap();
+        car.send(0x18055, b"\x0a\x03E42").await;
+        car.ask(&[0]).await;
+        let state = report.json(serde_json::Value::Null);
+        assert_eq!(state["error_bytes"], 5);
+        assert_eq!(state["error_code"], "E42");
+        car.send(0x18055, &[10, 2, 65]).await;
+        car.ask(&[0]).await;
+        let state = report.json(serde_json::Value::Null);
+        assert_eq!(state["error_bytes"], 3);
+        assert!(state["error_code"].is_null());
+    };
+    let (result, ()) = tokio::join!(run(device, &machine, None, &ports), hu);
+    result.unwrap();
+    assert_eq!(
+        *observer.gears.lock().unwrap(),
+        [(0, 1, None), (99, 7, Some(42))]
+    );
 }

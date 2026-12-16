@@ -1,0 +1,26 @@
+// Adapted from 674809/carlife f9522db3, Copyright 2018 The Baidu Authors, Apache-2.0.
+// OpenLife groups messages by domain and tracks field presence on input.
+syntax = "proto2";
+package carlife;
+
+// Common fields of NEXT_TURN. The two field 6 variants are encoded inline,
+// never as embedded messages. Some senders include both in the same frame.
+message NextTurn {
+  optional int32 action = 1;
+  optional int32 next_turn = 2;
+  optional string road_name = 3;
+  optional int32 total_distance = 4;
+  optional int32 remaining_distance = 5;
+}
+
+message TurnTime { required int32 seconds = 6; }
+message TurnIcon { required bytes data = 6; }
+
+message AssistantGuide {
+  required int32 action = 1;
+  required int32 assistant_type = 2;
+  required int32 traffic_sign_type = 3;
+  required int32 total_distance = 4;
+  required int32 remaining_distance = 5;
+  required int32 camera_speed = 6;
+}

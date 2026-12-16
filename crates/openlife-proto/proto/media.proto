@@ -1,0 +1,41 @@
+// Adapted from 674809/carlife f9522db3, Copyright 2018 The Baidu Authors, Apache-2.0.
+// OpenLife groups messages by domain and tracks field presence on input.
+syntax = "proto2";
+package carlife;
+
+message VideoEncoderInfo {
+  required int32 width = 1;
+  required int32 height = 2;
+  required int32 frame_rate = 3;
+}
+
+message VideoFrameRate { optional int32 frame_rate = 1; }
+
+// Music, TTS and VR share the same PCM format.
+message AudioInit {
+  required int32 sample_rate = 1;
+  required int32 channels = 2;
+  required int32 bits_per_sample = 3;
+}
+
+message MediaProgressBar {
+  required int32 elapsed_ms = 1;
+  optional string lyric = 2;
+}
+
+message MediaInfo {
+  required string source = 1;
+  required string song = 2;
+  required string artist = 3;
+  required string album = 4;
+  required bytes album_art = 5;
+  required int32 duration = 6;
+  required int32 playlist_num = 7;
+  required string song_id = 8;
+  required int32 mode = 9;
+}
+
+message MediaInfoList {
+  required int32 count = 1;
+  repeated MediaInfo entries = 2;
+}

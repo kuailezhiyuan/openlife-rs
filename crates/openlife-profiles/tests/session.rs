@@ -5,8 +5,10 @@ use openlife_md::{
     machine::{Machine, ScreenOverride},
     proto,
     service::*,
-    session, Command, HostCommand, HostNavigation, NextTurn, Ports, RouteId, SessionBehavior,
-    SessionHandle, Subscriptions,
+    session,
+    wire::{self, Message as _},
+    Command, HostCommand, HostNavigation, NextTurn, Ports, RouteId, SessionBehavior, SessionHandle,
+    Subscriptions,
 };
 use openlife_profiles::ProfileBehavior;
 use std::{
@@ -98,8 +100,7 @@ async fn navigation_subscribed_before_statistics_survives_repeated_channel_repor
         );
         send(&mut hu, HU_DATA_SUBSCRIBE_START, &navigation).await;
         send(&mut hu, HU_INFO, &[]).await;
-        let mut stats = Vec::new();
-        proto::put_str(&mut stats, 4, "20772104");
+        let stats = statistics("20772104");
         for _ in 0..2 {
             send(&mut hu, HU_STATISTIC_INFO, &stats).await;
             assert_eq!(expect(&mut hu, MD_AUTHEN_RESULT).await, [8, 1]);
@@ -309,10 +310,16 @@ async fn replay<F: Future<Output = ()>>(
     .await;
 }
 
+fn statistics(channel: &str) -> Vec<u8> {
+    wire::StatisticsInfo {
+        channel: channel.into(),
+        ..Default::default()
+    }
+    .encode_to_vec()
+}
+
 async fn identify(hu: &mut DuplexStream, channel: &str) {
-    let mut stats = Vec::new();
-    proto::put_str(&mut stats, 4, channel);
-    send(hu, HU_STATISTIC_INFO, &stats).await;
+    send(hu, HU_STATISTIC_INFO, &statistics(channel)).await;
     for service in [MD_AUTHEN_RESULT, FEATURE_CONFIG_REQUEST, CAR_DATA_SUBSCRIBE] {
         expect(hu, service).await;
     }
@@ -422,12 +429,7 @@ async fn replay_civic_down_down_up_before_and_after_identification() {
         }
         for identified in [false, true] {
             if identified {
-                let mut stats = Vec::new();
-                proto::put_str(&mut stats, 4, "20772104");
-                send(&mut hu, HU_STATISTIC_INFO, &stats).await;
-                for service in [MD_AUTHEN_RESULT, FEATURE_CONFIG_REQUEST, CAR_DATA_SUBSCRIBE] {
-                    expect(&mut hu, service).await;
-                }
+                identify(&mut hu, "20772104").await;
             }
             // Both DOWNs in the field capture arrived at the same millisecond.
             for action in [0, 0, 1] {

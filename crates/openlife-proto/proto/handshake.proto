@@ -1,0 +1,74 @@
+// Adapted from 674809/carlife f9522db3, Copyright 2018 The Baidu Authors, Apache-2.0.
+// OpenLife groups messages by domain and tracks field presence on input.
+syntax = "proto2";
+package carlife;
+
+message ProtocolVersion {
+  required int32 major = 1;
+  required int32 minor = 2;
+}
+
+message VersionMatch {
+  required int32 status = 1;
+  optional int32 protocol_version = 2;
+}
+
+message DeviceInfo {
+  optional string os = 1;
+  optional string board = 2;
+  optional string bootloader = 3;
+  optional string brand = 4;
+  optional string cpu_abi = 5;
+  optional string cpu_abi2 = 6;
+  optional string device = 7;
+  optional string display = 8;
+  optional string fingerprint = 9;
+  optional string hardware = 10;
+  optional string host = 11;
+  optional string cid = 12;
+  optional string manufacturer = 13;
+  optional string model = 14;
+  optional string product = 15;
+  optional string serial = 16;
+  optional string codename = 17;
+  optional string incremental = 18;
+  optional string release = 19;
+  optional string sdk = 20;
+  optional int32 sdk_int = 21;
+  optional string token = 22;
+  optional string bt_address = 23;
+  // Field 24 is the HU Bluetooth name on input and MD CarLife version on output.
+  optional string version_or_bt_name = 24;
+  optional int32 carlife_type = 25;
+}
+
+message StatisticsInfo {
+  required string cuid = 1;
+  required string version_name = 2;
+  required int32 version_code = 3;
+  required string channel = 4;
+  required int32 connect_count = 5;
+  required int32 connect_success_count = 6;
+  required int32 connect_time = 7;
+  optional string crash_log = 8;
+}
+
+message AuthenRequest { required string random_value = 1; }
+message AuthenResponse { optional string encrypt_value = 1; }
+message AuthenResult { optional bool authenticated = 1; }
+
+message FeatureConfig {
+  optional string key = 1;
+  optional int32 value = 2;
+}
+
+message FeatureConfigList {
+  required int32 count = 1;
+  repeated FeatureConfig entries = 2;
+  optional bool hu_bt_audio_support = 3;
+  optional string hu_bt_name = 4;
+  optional string hu_bt_mac = 5;
+}
+
+message ConnectException { required int32 exception_type = 1; }
+message ErrorCode { optional string error_code = 1; }

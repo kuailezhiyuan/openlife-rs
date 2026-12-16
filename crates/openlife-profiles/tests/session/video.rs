@@ -32,15 +32,6 @@ async fn introduce(hu: &mut DuplexStream, major: u8, channel: &str) {
     expect(hu, MODULE_STATUS).await;
 }
 
-async fn identify(hu: &mut DuplexStream, channel: &str) {
-    let mut stats = Vec::new();
-    proto::put_str(&mut stats, 4, channel);
-    send(hu, HU_STATISTIC_INFO, &stats).await;
-    for service in [MD_AUTHEN_RESULT, FEATURE_CONFIG_REQUEST, CAR_DATA_SUBSCRIBE] {
-        expect(hu, service).await;
-    }
-}
-
 async fn start(hu: &mut DuplexStream, channel: &str) {
     introduce(hu, 2, channel).await;
     send(hu, HU_VIDEO_ENCODER_INIT, &[]).await;

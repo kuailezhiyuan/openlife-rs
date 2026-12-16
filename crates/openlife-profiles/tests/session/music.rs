@@ -2,11 +2,15 @@ use super::*;
 use openlife_md::{Media, Navi, NowPlaying, Position, Track};
 
 async fn mode(hu: &mut DuplexStream, value: i32) {
-    let mut entry = Vec::new();
-    proto::put_str(&mut entry, 1, "AUDIO_TRANSMISSION_MODE");
-    proto::put_int(&mut entry, 2, value);
-    let mut body = vec![8, 1];
-    proto::put_bytes(&mut body, 2, &entry);
+    let body = wire::FeatureConfigList {
+        count: 1,
+        entries: vec![wire::FeatureConfig {
+            key: Some("AUDIO_TRANSMISSION_MODE".into()),
+            value: Some(value),
+        }],
+        ..Default::default()
+    }
+    .encode_to_vec();
     send(hu, HU_FEATURE_CONFIG_RESPONSE, &body).await;
 }
 
