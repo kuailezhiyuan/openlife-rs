@@ -20,14 +20,17 @@ flowchart TD
     Proto["openlife-proto（帧编解码、MD5/RSA 认证、协议消息与 Transport 抽象）"]
     Usb["openlife-usb（Linux FunctionFS / /dev/usb_accessory）"]
     Tcp["openlife-tcp（7 通道 TCP Listener / Connector）"]
+    Trace["openlife-trace（可选传输追踪与诊断，MD/HU 共用）"]
 
     Host --> Profiles
     Host --> Md
+    Host -.->|"按需可选"| Trace
     Profiles --> Md
     Md --> Proto
     Md -.->|"Linux 默认 feature: functionfs"| Usb
     Usb --> Proto
     Tcp --> Proto
+    Trace --> Proto
 ```
 
 | Crate | 职责 | 说明 |
@@ -37,6 +40,7 @@ flowchart TD
 | `openlife-profiles` | 车机兼容策略层 | 三层静态配置继承（`generic → 品牌基线 → 具体渠道号`）与唯一兼容状态机 `ProfileBehavior`；引入时默认关闭 `openlife-md` 的 `functionfs` feature |
 | `openlife-usb` | Linux USB 传输层 | 仅限 Linux，提供自管 Gadget 的 `FunctionFs` 与对接系统 `/dev/usb_accessory` 的 `Accessory` |
 | `openlife-tcp` | 7 通道 TCP 传输层 | 提供 MD 监听端 `Listeners` 与 HU 连接端 `connect` |
+| `openlife-trace` | 可选传输追踪层 | 独立可选 crate，MD/HU 两端共用，提供 `Transport`/`Sender` 诊断包装、计数与原始握手导出 |
 | `openlife-hu` | 车机端（HU）预留 | 预留给车机端（Head Unit）协议引擎 |
 
 ---
@@ -267,6 +271,18 @@ OpenLife 将所有非标准车机兼容逻辑收口在 [`openlife-profiles`](cra
 
 ---
 
+## 传输追踪与诊断（`openlife-trace`）
+
+`openlife-trace` 是独立可选 crate，供 MD 与 HU 两端共用。其他 crate 默认不依赖它，不引入会话层或 UI 依赖，可直接包装任意 `Transport`（或 `Sender`）。
+
+- 用 `Diagnostics::new(Role::Md)` 或 `Diagnostics::new(Role::Hu)` 指定本端。调用 `diagnostics.wrap(transport, mode, observer)` 包装连接，单独包装发送端可用 `wrap_sender`。按传输方式选择 `Mode::Usb` 或 `Mode::Tcp`。
+- `Observer` 回调同步执行，应避免阻塞。`raw_frame` 在提交前（`submitted`）和接收后（`received`）借用完整内帧，包含音视频。
+- 开启 `debug_enabled()` 后，`log` 输出中文摘要，`control` 提供原始控制报文负载。中文日志默认过滤心跳、播放进度和音视频数据包，可用 `include_frequent()` 显示。
+- `status(mode)` 返回收发计数和耗时。`handshake()` 手动导出有容量限制的 Ch1 握手记录，包含未脱敏的设备信息。重连前用 `reset_handshake()` 清空。
+- TCP 普通发送返回 `socket_queued`，表示已入队。USB 和确认写入完成后记录 `written`，表示本地已写完，实际播放情况仍需对端验证。
+
+---
+
 ## 构建与验证
 
 工作区测试全部基于内存流、Socket Pair 与 TCP 回环实现，不需要真实车机、USB 硬件或签名私钥：
@@ -278,6 +294,8 @@ cargo test -p openlife-md --no-default-features --locked
 ```
 
 在 macOS 上开发时，`openlife-usb` 的 Linux 实现和 `openlife-md` 默认 `functionfs` feature 会被条件编译跳过；完整 Linux 行为与交叉构建请以 Linux 环境和 CI 为准。
+
+[`crates/openlife-proto/proto`](crates/openlife-proto/proto) 中按领域分组的 proto2 定义参考自 [674809/carlife](https://github.com/674809/carlife/tree/f9522db31a5244b89a2f3f555b2e0ad882b48674/CarLife-Vehicle-Lib/LibSource/protobuf/proto)（Apache 2.0）并对照 [MeshHun/carlife_pc_tool](https://github.com/MeshHun/carlife_pc_tool/tree/966b0e67bffc4bf105f3d2df2ec68155a87c725c) 整理。构建时由 `prost-build` 配合 `protoc-bin-vendored` 自动生成 `openlife_proto::wire`，在支持的构建机上无需手动安装 `protoc`；外层帧编解码与业务校验仍单独处理。
 
 ---
 

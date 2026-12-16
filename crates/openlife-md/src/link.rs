@@ -63,6 +63,24 @@ pub enum Event {
     },
 }
 
+impl Event {
+    /// A start or stop request for turn-by-turn navigation. Queries do not change it.
+    pub fn tbt_subscription(&self) -> Option<bool> {
+        let Self::Subscription { service, entries } = self else {
+            return None;
+        };
+        let active = match *service {
+            crate::service::HU_DATA_SUBSCRIBE_START => true,
+            crate::service::HU_DATA_SUBSCRIBE_STOP => false,
+            _ => return None,
+        };
+        entries
+            .iter()
+            .any(|e| e.module == crate::subscription::TURN_BY_TURN)
+            .then_some(active)
+    }
+}
+
 /// Session-level facts a host may use to arbitrate its other media paths.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SessionState {
@@ -106,6 +124,9 @@ pub trait Delegate: Send + Sync {
 
     /// Synchronous observation, including raw input filtered by the behavior.
     fn event(&self, _event: Event) {}
+
+    /// Raw gear code on CMD or VEHICLE, with the original frame timestamp if present.
+    fn gear(&self, _gear: i32, _channel: u32, _timestamp_ms: Option<u32>) {}
 
     /// Called synchronously on change from an initially idle state. Return promptly.
     /// Clear session state on `session(false)` without waiting for a final snapshot.

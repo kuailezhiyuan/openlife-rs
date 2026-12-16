@@ -265,6 +265,27 @@ session.send(HostCommand::Call(CallCommand::Pcm { timestamp_ms, data })).await?;
 session.send(HostCommand::Call(CallCommand::End)).await?;
 ```
 
+## Transport tracing (`openlife-trace`)
+
+`openlife-trace` is an optional standalone crate shared by both MD and HU
+endpoints. No other crate depends on it by default. It wraps any `Transport`
+(or `Sender`) without session or UI dependencies.
+
+- Construct `Diagnostics::new(Role::Md)` or `Diagnostics::new(Role::Hu)` and
+  call `diagnostics.wrap(transport, mode, observer)` or `wrap_sender`. Choose
+  `Mode::Usb` for a serial USB writer and `Mode::Tcp` for queued TCP writes.
+- Implement `Observer` with synchronous, non-blocking callbacks.
+  `Observer::raw_frame` borrows complete inner frames (including media) at
+  `submitted` before send or `received` right after receipt. When
+  `debug_enabled()` is true, `Observer::log` receives Chinese summary lines
+  and `Observer::control` receives the original control payloads. The log hides
+  heartbeats, progress updates and stream data unless `include_frequent()` is true.
+- `Diagnostics::status(mode)` returns frame/byte counters and write timings.
+  `Diagnostics::handshake()` exports a bounded raw Ch1 control transcript
+  without redaction. Use `reset_handshake()` before the next connection.
+- Ordinary TCP sends report `socket_queued`. USB and confirmed writes report
+  `written` on local completion. Playback on the peer requires separate verification.
+
 ## Workspace
 
 - `openlife-proto` defines framing, authentication, shared types and the
@@ -274,7 +295,18 @@ session.send(HostCommand::Call(CallCommand::End)).await?;
   unified `ProfileBehavior` state machine.
 - `openlife-usb` provides Linux FunctionFS and accessory transports.
 - `openlife-tcp` provides the listener and connector for either peer.
+- `openlife-trace` provides optional transport tracing and diagnostics for both
+  MD and HU endpoints (no default dependency).
 - `openlife-hu` is reserved for the head-unit protocol engine.
+
+Domain-grouped proto2 definitions in [`crates/openlife-proto/proto`](crates/openlife-proto/proto)
+are adapted from the Apache-2.0 schemas in
+[674809/carlife](https://github.com/674809/carlife/tree/f9522db31a5244b89a2f3f555b2e0ad882b48674/CarLife-Vehicle-Lib/LibSource/protobuf/proto)
+and cross-checked against
+[MeshHun/carlife_pc_tool](https://github.com/MeshHun/carlife_pc_tool/tree/966b0e67bffc4bf105f3d2df2ec68155a87c725c).
+`openlife-proto` compiles them at build time into `openlife_proto::wire` with
+`prost-build` and `protoc-bin-vendored`, so supported build hosts do not need a
+system `protoc`. Outer framing and business validation remain handled separately.
 
 ## Verify on Linux
 

@@ -20,9 +20,13 @@ pub use names::ServiceType;
 pub use navigation::{NextTurn, TurnDetail};
 pub use now_playing::{NowPlaying, Position, Track};
 pub use press::{Command, TouchContact};
-pub use proto::{
-    CarGps, CarSpeed, DeviceInfo, Field, Fields, HuInfo, ModuleControl, StatisticInfo, TouchAction,
-    VehicleInfo, VideoEncoderInfo, MAX_ARTWORK,
-};
+pub use proto::{CarGps, DeviceInfo, ModuleControl, TouchAction, VideoEncoderInfo, MAX_ARTWORK};
 pub use subscription::Subscription;
 pub use vehicle::VehicleData;
+
+/// Protobuf messages generated from the CarLife schemas. Session code uses the
+/// validated domain types for messages with extra presence or range constraints.
+pub mod wire {
+    pub use prost::Message;
+    include!(concat!(env!("OUT_DIR"), "/carlife.rs"));
+}

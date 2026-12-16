@@ -1,7 +1,8 @@
 //! Mobile data subscription lists (HU request, MD reply, HU start and stop).
 //! CarlifeSubscribeMobileCarLifeInfo{,List}Proto.proto, 674809/carlife f9522db3.
 //! Module IDs are distinct from the module control and vehicle data namespaces.
-use crate::proto::{put_bytes, put_int, Reader};
+use crate::wire;
+use prost::Message;
 
 pub const TURN_BY_TURN: i32 = 0;
 pub const ASSISTANT_GUIDE: i32 = 1;
@@ -15,35 +16,38 @@ pub struct Subscription {
 }
 
 pub fn encode(entries: &[Subscription]) -> Vec<u8> {
-    let mut body = Vec::new();
-    put_int(&mut body, 1, entries.len() as i32);
-    for item in entries {
-        let mut entry = Vec::new();
-        put_int(&mut entry, 1, item.module);
-        if let Some(value) = item.supported {
-            put_int(&mut entry, 2, i32::from(value));
-        }
-        if let Some(value) = item.frequency {
-            put_int(&mut entry, 3, value);
-        }
-        put_bytes(&mut body, 2, &entry);
-    }
-    body
+    encode_entries(entries.iter().copied())
 }
 
-/// Parse the entire request before changing any subscription state. Unknown
-/// modules are retained so the response can reject them in request order.
-pub fn decode(body: &[u8]) -> Option<Vec<Subscription>> {
-    let list = Reader::parse(body)?;
-    let count = usize::try_from(list.int(1)?).ok()?;
-    let mut entries = Vec::new();
-    for nested in list.entries(2) {
-        let item = Reader::parse(nested)?;
-        entries.push(Subscription {
-            module: item.int(1)?,
-            supported: item.uint(2).map(|v| v != 0),
-            frequency: item.int(3),
-        });
+pub(crate) fn encode_entries(entries: impl ExactSizeIterator<Item = Subscription>) -> Vec<u8> {
+    wire::SubscriptionList {
+        count: Some(entries.len() as i32),
+        entries: entries
+            .map(|item| wire::Subscription {
+                module: Some(item.module),
+                supported: item.supported,
+                frequency: item.frequency,
+            })
+            .collect(),
     }
-    (entries.len() == count).then_some(entries)
+    .encode_to_vec()
+}
+
+/// Validate the whole list before changing subscription state. Unknown modules
+/// remain in request order so the response can reject them.
+pub fn decode(body: &[u8]) -> Option<Vec<Subscription>> {
+    let list = wire::SubscriptionList::decode(body).ok()?;
+    if usize::try_from(list.count?).ok()? != list.entries.len() {
+        return None;
+    }
+    list.entries
+        .into_iter()
+        .map(|item| {
+            Some(Subscription {
+                module: item.module?,
+                supported: item.supported,
+                frequency: item.frequency,
+            })
+        })
+        .collect()
 }

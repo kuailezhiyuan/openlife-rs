@@ -5,10 +5,11 @@
 //! and `CTranRecvPackageProcess.h` (Copyright 2018 The Baidu Authors,
 //! Apache License 2.0).
 
-use crate::proto::{put_double, put_int, put_uint, Reader};
 use crate::service::{
     HU_CAR_ACCELERATION, HU_CAR_GPS, HU_CAR_GYROSCOPE, HU_CAR_OIL, HU_CAR_VELOCITY,
 };
+use crate::wire;
+use prost::Message;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum VehicleData {
@@ -75,7 +76,7 @@ pub struct Acceleration {
 pub struct Oil {
     pub level: i32,
     pub range: i32,
-    /// Field 3 is spelled `lowFuleWarning` in the schema.
+    /// Field 3 is spelled `lowFuleWarning` in the upstream schema.
     pub low_fuel_warning: Option<bool>,
 }
 
@@ -92,133 +93,142 @@ impl VehicleData {
 
     /// Returns `None` for an unknown service, malformed body or missing required field.
     pub fn decode(service: u32, body: &[u8]) -> Option<Self> {
-        let fields = Reader::parse(body)?;
         Some(match service {
-            HU_CAR_VELOCITY => Self::Speed(Speed {
-                speed: fields.int(1)?,
-                timestamp_ms: fields.uint(2),
-            }),
-            HU_CAR_GPS => Self::Gps(Gps::decode(&fields)?),
-            HU_CAR_GYROSCOPE => Self::Gyroscope(Gyroscope {
-                gyro_type: fields.int(1)?,
-                x: fields.double(2)?,
-                y: fields.double(3)?,
-                z: fields.double(4)?,
-                timestamp_ms: fields.uint(5),
-            }),
-            HU_CAR_ACCELERATION => Self::Acceleration(Acceleration {
-                x: fields.double(1)?,
-                y: fields.double(2)?,
-                z: fields.double(3)?,
-                timestamp_ms: fields.uint(4),
-            }),
-            HU_CAR_OIL => Self::Oil(Oil {
-                level: fields.int(1)?,
-                range: fields.int(2)?,
-                low_fuel_warning: fields.uint(3).map(|v| v != 0),
-            }),
+            HU_CAR_VELOCITY => Self::Speed(Speed::from_wire(wire::Speed::decode(body).ok()?)?),
+            HU_CAR_GPS => Self::Gps(Gps::from_wire(wire::Gps::decode(body).ok()?)?),
+            HU_CAR_GYROSCOPE => {
+                let gyro = wire::Gyroscope::decode(body).ok()?;
+                Self::Gyroscope(Gyroscope {
+                    gyro_type: gyro.gyro_type?,
+                    x: gyro.x?,
+                    y: gyro.y?,
+                    z: gyro.z?,
+                    timestamp_ms: gyro.timestamp_ms,
+                })
+            }
+            HU_CAR_ACCELERATION => {
+                let accel = wire::Acceleration::decode(body).ok()?;
+                Self::Acceleration(Acceleration {
+                    x: accel.x?,
+                    y: accel.y?,
+                    z: accel.z?,
+                    timestamp_ms: accel.timestamp_ms,
+                })
+            }
+            HU_CAR_OIL => {
+                let oil = wire::Oil::decode(body).ok()?;
+                Self::Oil(Oil {
+                    level: oil.level?,
+                    range: oil.range?,
+                    low_fuel_warning: oil.low_fuel_warning,
+                })
+            }
             _ => return None,
         })
     }
 
     pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::new();
         match self {
-            Self::Speed(s) => {
-                put_int(&mut out, 1, s.speed);
-                if let Some(ts) = s.timestamp_ms {
-                    put_uint(&mut out, 2, ts);
-                }
+            Self::Speed(speed) => wire::Speed {
+                speed: Some(speed.speed),
+                timestamp_ms: speed.timestamp_ms,
             }
-            Self::Gps(gps) => gps.encode(&mut out),
-            Self::Gyroscope(g) => {
-                put_int(&mut out, 1, g.gyro_type);
-                put_double(&mut out, 2, g.x);
-                put_double(&mut out, 3, g.y);
-                put_double(&mut out, 4, g.z);
-                if let Some(ts) = g.timestamp_ms {
-                    put_uint(&mut out, 5, ts);
-                }
+            .encode_to_vec(),
+            Self::Gps(gps) => gps.encode(),
+            Self::Gyroscope(gyro) => wire::Gyroscope {
+                gyro_type: Some(gyro.gyro_type),
+                x: Some(gyro.x),
+                y: Some(gyro.y),
+                z: Some(gyro.z),
+                timestamp_ms: gyro.timestamp_ms,
             }
-            Self::Acceleration(a) => {
-                put_double(&mut out, 1, a.x);
-                put_double(&mut out, 2, a.y);
-                put_double(&mut out, 3, a.z);
-                if let Some(ts) = a.timestamp_ms {
-                    put_uint(&mut out, 4, ts);
-                }
+            .encode_to_vec(),
+            Self::Acceleration(accel) => wire::Acceleration {
+                x: Some(accel.x),
+                y: Some(accel.y),
+                z: Some(accel.z),
+                timestamp_ms: accel.timestamp_ms,
             }
-            Self::Oil(oil) => {
-                put_int(&mut out, 1, oil.level);
-                put_int(&mut out, 2, oil.range);
-                if let Some(warning) = oil.low_fuel_warning {
-                    put_uint(&mut out, 3, warning.into());
-                }
+            .encode_to_vec(),
+            Self::Oil(oil) => wire::Oil {
+                level: Some(oil.level),
+                range: Some(oil.range),
+                low_fuel_warning: oil.low_fuel_warning,
             }
+            .encode_to_vec(),
         }
-        out
+    }
+}
+
+impl Speed {
+    pub fn from_wire(speed: wire::Speed) -> Option<Self> {
+        Some(Self {
+            speed: speed.speed?,
+            timestamp_ms: speed.timestamp_ms,
+        })
     }
 }
 
 impl Gps {
-    fn decode(fields: &Reader<'_>) -> Option<Self> {
-        let uint32 = |n| u32::try_from(fields.uint(n)?).ok();
+    /// A typed event requires a complete fix, unlike the partial location report.
+    pub fn from_wire(gps: wire::Gps) -> Option<Self> {
         Some(Self {
-            antenna_state: uint32(1)?,
-            signal_quality: uint32(2)?,
-            latitude: fields.int(3)?,
-            longitude: fields.int(4)?,
-            height: fields.int(5)?,
-            speed: uint32(6)?,
-            heading: uint32(7)?,
-            year: uint32(8)?,
-            month: uint32(9)?,
-            day: uint32(10)?,
-            hour: uint32(11)?,
-            minute: uint32(12)?,
-            second: uint32(13)?,
-            fix: uint32(14)?,
-            hdop: uint32(15)?,
-            pdop: uint32(16)?,
-            vdop: uint32(17)?,
-            sats_used: uint32(18)?,
-            sats_visible: uint32(19)?,
-            hor_pos_error: uint32(20)?,
-            vert_pos_error: uint32(21)?,
-            north_speed: fields.int(22)?,
-            east_speed: fields.int(23)?,
-            vert_speed: fields.int(24)?,
-            timestamp_ms: fields.uint(25),
+            antenna_state: gps.antenna_state?.try_into().ok()?,
+            signal_quality: gps.signal_quality?.try_into().ok()?,
+            latitude: gps.latitude?,
+            longitude: gps.longitude?,
+            height: gps.height?,
+            speed: gps.speed?.try_into().ok()?,
+            heading: gps.heading?.try_into().ok()?,
+            year: gps.year?.try_into().ok()?,
+            month: gps.month?.try_into().ok()?,
+            day: gps.day?.try_into().ok()?,
+            hour: gps.hour?.try_into().ok()?,
+            minute: gps.minute?.try_into().ok()?,
+            second: gps.second?.try_into().ok()?,
+            fix: gps.fix?.try_into().ok()?,
+            hdop: gps.hdop?.try_into().ok()?,
+            pdop: gps.pdop?.try_into().ok()?,
+            vdop: gps.vdop?.try_into().ok()?,
+            sats_used: gps.sats_used?.try_into().ok()?,
+            sats_visible: gps.sats_visible?.try_into().ok()?,
+            hor_pos_error: gps.hor_pos_error?.try_into().ok()?,
+            vert_pos_error: gps.vert_pos_error?.try_into().ok()?,
+            north_speed: gps.north_speed?,
+            east_speed: gps.east_speed?,
+            vert_speed: gps.vert_speed?,
+            timestamp_ms: gps.timestamp_ms,
         })
     }
 
-    fn encode(&self, out: &mut Vec<u8>) {
-        put_uint(out, 1, self.antenna_state.into());
-        put_uint(out, 2, self.signal_quality.into());
-        put_int(out, 3, self.latitude);
-        put_int(out, 4, self.longitude);
-        put_int(out, 5, self.height);
-        put_uint(out, 6, self.speed.into());
-        put_uint(out, 7, self.heading.into());
-        put_uint(out, 8, self.year.into());
-        put_uint(out, 9, self.month.into());
-        put_uint(out, 10, self.day.into());
-        put_uint(out, 11, self.hour.into());
-        put_uint(out, 12, self.minute.into());
-        put_uint(out, 13, self.second.into());
-        put_uint(out, 14, self.fix.into());
-        put_uint(out, 15, self.hdop.into());
-        put_uint(out, 16, self.pdop.into());
-        put_uint(out, 17, self.vdop.into());
-        put_uint(out, 18, self.sats_used.into());
-        put_uint(out, 19, self.sats_visible.into());
-        put_uint(out, 20, self.hor_pos_error.into());
-        put_uint(out, 21, self.vert_pos_error.into());
-        put_int(out, 22, self.north_speed);
-        put_int(out, 23, self.east_speed);
-        put_int(out, 24, self.vert_speed);
-        if let Some(ts) = self.timestamp_ms {
-            put_uint(out, 25, ts);
+    fn encode(&self) -> Vec<u8> {
+        wire::Gps {
+            antenna_state: Some(self.antenna_state.into()),
+            signal_quality: Some(self.signal_quality.into()),
+            latitude: Some(self.latitude),
+            longitude: Some(self.longitude),
+            height: Some(self.height),
+            speed: Some(self.speed.into()),
+            heading: Some(self.heading.into()),
+            year: Some(self.year.into()),
+            month: Some(self.month.into()),
+            day: Some(self.day.into()),
+            hour: Some(self.hour.into()),
+            minute: Some(self.minute.into()),
+            second: Some(self.second.into()),
+            fix: Some(self.fix.into()),
+            hdop: Some(self.hdop.into()),
+            pdop: Some(self.pdop.into()),
+            vdop: Some(self.vdop.into()),
+            sats_used: Some(self.sats_used.into()),
+            sats_visible: Some(self.sats_visible.into()),
+            hor_pos_error: Some(self.hor_pos_error.into()),
+            vert_pos_error: Some(self.vert_pos_error.into()),
+            north_speed: Some(self.north_speed),
+            east_speed: Some(self.east_speed),
+            vert_speed: Some(self.vert_speed),
+            timestamp_ms: self.timestamp_ms,
         }
+        .encode_to_vec()
     }
 }

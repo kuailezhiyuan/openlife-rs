@@ -1,0 +1,13 @@
+[package]
+name = "openlife-trace"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+openlife-proto.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros","rt","sync"] }

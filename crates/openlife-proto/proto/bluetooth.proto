@@ -1,0 +1,58 @@
+// Adapted from 674809/carlife f9522db3, Copyright 2018 The Baidu Authors, Apache-2.0.
+// OpenLife groups messages by domain and tracks field presence on input.
+syntax = "proto2";
+package carlife;
+
+message BtHfpRequest {
+  required int32 command = 1;
+  optional string phone_number = 2;
+  optional int32 dtmf_code = 3;
+}
+
+message BtHfpResponse {
+  required int32 status = 1;
+  required int32 command = 2;
+  optional int32 dtmf_code = 3;
+}
+
+message BtHfpIndication {
+  required int32 state = 1;
+  optional string phone_number = 2;
+  optional string phone_name = 3;
+  optional string address = 4;
+}
+
+message BtHfpConnection {
+  required int32 state = 1;
+  optional string address = 2;
+  optional string name = 3;
+}
+
+message BtHfpStatusRequest { required int32 type = 1; }
+message BtHfpStatusResponse {
+  required int32 status = 1;
+  required int32 type = 2;
+}
+
+message BtStartPairReq {
+  required int32 os_type = 1;
+  optional string address = 2;
+}
+
+message BtStartIdentifyReq { required string address = 1; }
+
+message BtIdentifyResultInd {
+  required int32 status = 1;
+  required string address = 2;
+}
+
+// Vehicle Lib layout. Tags 3 and 4 carry pairing material.
+message BtPairInfo {
+  required string address = 1;
+  optional string pass_key = 2;
+  optional string hash = 3;
+  optional string randomizer = 4;
+  required string uuid = 5;
+  required string name = 6;
+  required int32 status = 7;
+}

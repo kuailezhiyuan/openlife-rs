@@ -89,7 +89,7 @@ pub fn max_body(channel: u32) -> u32 {
 /// sent by the car without it, a leftover in the library rather than a second
 /// convention. They are listed by name so the exception stays visible.
 pub fn from_car(service_type: u32) -> bool {
-    const SENT_BY_CAR_DESPITE_THE_BIT: [u32; 2] = [0x0001_0029, 0x0001_0032];
+    const SENT_BY_CAR_DESPITE_THE_BIT: [u32; 2] = [crate::service::HU_GEAR_INFO, 0x0001_0032];
     SENT_BY_CAR_DESPITE_THE_BIT.contains(&service_type) || service_type & 0x8000 != 0
 }
 
@@ -153,7 +153,7 @@ fn inner_size(channel: u32, bytes: &[u8]) -> io::Result<usize> {
     }
     let service = u32::from_be_bytes(bytes[size - 4..size].try_into().unwrap());
     // PC HU car_data_sender (966b0e67) uses command service numbers on port 9440.
-    let sensor = channel == VEHICLE && matches!(service, 0x1800f..=0x18013 | 0x18029 | 0x10029);
+    let sensor = channel == VEHICLE && crate::service::is_vehicle_data(service);
     if service >> 16 != channel && !sensor {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -178,11 +178,19 @@ fn body_length(size: usize, bytes: &[u8]) -> u32 {
     }
 }
 
+/// A view of one inner frame without copying media payloads.
+#[derive(Debug, Clone, Copy)]
+pub struct MessageRef<'a> {
+    pub service_type: u32,
+    pub timestamp_ms: Option<u32>,
+    pub body: &'a [u8],
+}
+
 /// Splits a message back into its header and body.
 ///
 /// `None` means the header describes a body that is not all there, or a body
 /// larger than the channel allows — either way the chunk is not usable.
-pub fn decode(channel: u32, message: &[u8]) -> Option<Message> {
+pub fn decode_ref(channel: u32, message: &[u8]) -> Option<MessageRef<'_>> {
     let head_len = head_len(channel);
     if message.len() < head_len {
         return None;
@@ -199,10 +207,20 @@ pub fn decode(channel: u32, message: &[u8]) -> Option<Message> {
         message[head_len - 2],
         message[head_len - 1],
     ]);
-    Some(Message {
+    Some(MessageRef {
         service_type,
         timestamp_ms,
-        body: message[head_len..head_len + body_len].to_vec(),
+        body: &message[head_len..head_len + body_len],
+    })
+}
+
+/// Owned form of [decode_ref].
+pub fn decode(channel: u32, message: &[u8]) -> Option<Message> {
+    let m = decode_ref(channel, message)?;
+    Some(Message {
+        service_type: m.service_type,
+        timestamp_ms: m.timestamp_ms,
+        body: m.body.to_vec(),
     })
 }
 

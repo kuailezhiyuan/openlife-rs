@@ -151,6 +151,8 @@ pub struct Carlife {
     pub media: Option<(u32, u16)>,
     /// How many bytes the head unit's last error message was.
     pub error_bytes: Option<usize>,
+    /// Text of the same error report, absent if its body was malformed.
+    pub error_code: Option<String>,
     /// The last position the head unit reported, in the units of
     /// `MSG_CMD_CAR_GPS`.
     pub gps: Option<CarGps>,
@@ -321,6 +323,7 @@ impl Carlife {
             // stream, which the other half of the bridge reports.
             "video": Value::Null,
             "error_bytes": self.error_bytes,
+            "error_code": self.error_code,
             "gps": self.gps.as_ref().map(|gps| json!({
                 "antenna_state": gps.antenna_state,
                 "latitude": gps.latitude,

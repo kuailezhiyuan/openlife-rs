@@ -2,12 +2,6 @@ use super::*;
 use crate::machine::{ScreenOverride, Size};
 use tokio::time::advance;
 
-fn challenge(value: &str) -> Vec<u8> {
-    let mut body = Vec::new();
-    proto::put_str(&mut body, 1, value);
-    body
-}
-
 #[derive(Default)]
 pub(super) struct Mobile {
     sessions: Mutex<Vec<bool>>,
@@ -43,6 +37,27 @@ impl Delegate for Mobile {
     fn channel_entry(&self, _: Option<&str>) -> ChannelEntry {
         ChannelEntry::default()
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn truncated_video_requests_never_receive_a_cached_or_default_reply() {
+    let mobile = Mobile::default();
+    let report = Arc::new(Report::new());
+    let ports = ports(quiet(), &mobile, home(), report, no_location());
+    let machine = Machine::default();
+    let (device, pipe) = tokio::io::duplex(65536);
+    let peer = async {
+        let mut car = Car { pipe };
+        car.handshake(preset()).await;
+        car.send(HU_VIDEO_ENCODER_INIT, &[8, 1, 128]).await;
+        car.send(HU_VIDEO_ENCODER_FRAME_RATE_CHANGE, &[8, 24, 128])
+            .await;
+        car.send(HU_GO_TO_FOREGROUND, &[]).await;
+        car.expect(GO_TO_FOREGROUND_RESPONSE).await;
+        assert_eq!(car.change_rate(0).await, preset().frame_rate);
+    };
+    let (result, ()) = tokio::join!(run(device, &machine, None, &ports), peer);
+    result.unwrap();
 }
 
 #[tokio::test(start_paused = true)]
