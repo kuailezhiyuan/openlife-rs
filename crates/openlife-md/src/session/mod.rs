@@ -12,7 +12,7 @@
 //! The car's authentication challenge is answered, and the car is judged in turn,
 //! by `auth`; what that needs and what happens without it is documented there.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -26,6 +26,8 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 
+pub(crate) mod assistant;
+mod audio;
 pub(crate) mod behavior;
 pub(crate) mod call;
 mod gps;
@@ -40,8 +42,8 @@ pub(crate) mod video;
 pub(crate) mod voice;
 mod writes;
 
+use audio::Audio;
 use behavior::{HostCommand, SessionBehavior};
-use call::Calls;
 #[cfg(test)]
 use music::position_at;
 use music::Playhead;
@@ -75,16 +77,10 @@ const PROBE_QUIET: Duration = Duration::from_secs(2);
 /// takes it in one transfer; one that is not never does.
 const PROBE_WAIT: Duration = Duration::from_secs(1);
 
-/// How long silence on the navigation channel may last before the car is told
-/// the prompt is over.
-///
-/// The phone does not always tear a prompt's stream down when it stops speaking,
-/// and a head unit that took the channel up keeps the music down until it hears
-/// `MSG_NAVI_TTS_END` — so silence is the only evidence there is that the end is
-/// not coming. Long enough not to cut a sentence in two at the pause between two
-/// of them, short enough that the music comes back before anyone wonders why it
-/// stopped.
-const TTS_IDLE: Duration = Duration::from_millis(700);
+/// HeadSwap-style delayed stop for navigation and completed assistant segments.
+const TTS_HOLD: Duration = Duration::from_millis(1500);
+/// Only an unfinished assistant segment uses the shorter PCM gap timeout.
+const ASSISTANT_TTS_IDLE: Duration = Duration::from_millis(700);
 
 /// The frame rates the video channel agrees to.
 ///
@@ -125,13 +121,45 @@ pub async fn run_transport(
     serve(transport, settings, auth, ports, None).await
 }
 
-// Dropping a session future (for example on shutdown) must release the
-// receivers too, so a reconnect can use the same Ports.
+// Order the independent navigation feed against FIFO admission, even while
+// a previous module write prevents the session from polling host commands.
+#[derive(Debug, Default)]
+struct NaviLane {
+    rx: Option<mpsc::Receiver<Navi>>,
+    pending_starts: usize,
+    // Only the first Finish following a Start cuts off older navigation.
+    discard_on_finish: bool,
+}
+
+impl NaviLane {
+    async fn recv(shared: &Mutex<Self>) -> Option<Navi> {
+        std::future::poll_fn(|cx| {
+            let mut lane = shared.lock().unwrap();
+            if lane.pending_starts == 0 {
+                if let Some(rx) = &mut lane.rx {
+                    return rx.poll_recv(cx);
+                }
+            }
+            std::task::Poll::Pending
+        })
+        .await
+    }
+
+    fn discard(&mut self) {
+        if let Some(rx) = &mut self.rx {
+            for _ in 0..rx.len() {
+                rx.try_recv().expect("navigation receiver is locked");
+            }
+        }
+    }
+}
+
+// Dropping the session returns its receivers even if handles survive.
 struct Feeds<'a> {
     outlet: &'a crate::outlet::Outlet,
     video: Option<Arc<Video>>,
     media: Option<mpsc::Receiver<(Instant, Media)>>,
-    navi: Option<mpsc::Receiver<Navi>>,
+    navi: Arc<Mutex<NaviLane>>,
     playing: Option<mpsc::Receiver<NowPlaying>>,
 }
 
@@ -140,7 +168,7 @@ impl Drop for Feeds<'_> {
         if let Some(rx) = self.media.take() {
             self.outlet.return_media(rx);
         }
-        if let Some(rx) = self.navi.take() {
+        if let Some(rx) = self.navi.lock().unwrap().rx.take() {
             self.outlet.return_navi(rx);
         }
         if let Some(rx) = self.playing.take() {
@@ -188,14 +216,15 @@ pub(crate) fn clamped(x: i32, y: i32, (width, height): (u32, u32)) -> (u16, u16)
     (x.clamp(0, width - 1) as u16, y.clamp(0, height - 1) as u16)
 }
 
-// While a behavior defers INIT, keep just the first PCM frame here and
-// leave subsequent frames in the bounded Ch4 feed.
+// The first PCM remains in the transaction queue until NAVI is ready.
 enum Prompt {
     Closed,
-    Buffered { timestamp_ms: u32, data: Vec<u8> },
-    Playing { deadline: Instant },
-    // Call silence has no prompt deadline. The host explicitly ends the call.
-    CallPending,
+    Waiting,
+    Writing,
+    Playing {
+        deadline: Instant,
+        tail_rate: Option<u32>,
+    },
     Call,
 }
 
@@ -209,7 +238,7 @@ struct Session<'a, W: Sender> {
     behavior: Box<dyn SessionBehavior>,
     host_rx: mpsc::Receiver<HostCommand>,
     writes: Writes,
-    calls: Calls,
+    audio: Audio,
     streaming: watch::Receiver<bool>,
     feeds: Option<Feeds<'a>>,
     subscriptions: subscriptions::State,
@@ -313,7 +342,7 @@ impl<W: Sender> Session<'_, W> {
         let state = SessionState {
             video_active: matches!(self.encoder, Encoder::Playing(_)),
             microphone_active: self.recording.is_some(),
-            prompt_active: !matches!(self.prompt, Prompt::Closed) || self.writes.tts_end.is_some(),
+            prompt_active: !matches!(self.prompt, Prompt::Closed),
         };
         if state != self.notified_state {
             self.notified_state = state;

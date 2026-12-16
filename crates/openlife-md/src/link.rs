@@ -113,12 +113,18 @@ pub trait Delegate: Send + Sync {
 
     /// The selected format is available when Start is accepted, before the
     /// first playback write. None releases the host after the final local write.
+    /// On non-muted takeover, call_changed(Some(mode)) precedes assistant_changed(None).
+    /// The latter follows assistant teardown and precedes the call player INIT.
     /// Clear on session(false) too, as a disconnect can interrupt any write.
     fn call_changed(&self, _mode: Option<crate::CallMode>) {}
 
-    /// Called once after a final VR_IDLE in an audio batch is written locally.
-    /// A standalone idle report counts even without a preceding VR_RUNNING.
-    /// Intermediate reports and handshake snapshots do not trigger this callback.
+    /// Explicit turn selection and confirmed local state. None follows the
+    /// last release write. On disconnect clear state in session(false).
+    fn assistant_changed(&self, _state: Option<crate::AssistantState>) {}
+
+    /// Called after local VR release writes complete, including VR_STOP after
+    /// VR_IDLE for half-duplex Ch5 playback. A single assistant turn can
+    /// release capture and playback separately. See assistant_changed for turn end.
     fn voice_released(&self) {}
 
     /// `true` once the car has been given our device information, `false` when
@@ -182,9 +188,10 @@ pub struct Ports<'a> {
 /// phone asked for — a coding, a rate, a packet size — is not this side's to
 /// know; it was told at the stream's SETUP.
 ///
-/// By default the microphone follows outlet voice playback. In controlled
-/// mode [crate::AudioCommand::MicStart] and [crate::AudioCommand::MicEnd]
-/// independently delimit microphone delivery.
+/// Use [crate::HostCommand::Microphone] for standalone capture. During a
+/// turn or call use [crate::AssistantCommand::Microphone] or
+/// [crate::CallCommand::Microphone]. Delivery starts after the local
+/// capture request completes and stops when the recorder is released.
 pub trait Voice: Send + Sync {
     /// One block of the car's microphone, 16 kHz mono signed 16-bit
     /// little-endian, exactly as the VR channel carried it.

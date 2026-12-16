@@ -2,8 +2,11 @@
 //! actions in order on the same writer that received the event.
 use super::handshake::{HandshakeEvent, HandshakeStep};
 use super::video::{Keyframes, VideoRecovery};
-use super::voice::{AssistantCommand, AudioCommand, VrStatus};
-use crate::{link::Subscriptions, NextTurn, Track, TurnDetail};
+use super::voice::AssistantCommand;
+use crate::{
+    link::Subscriptions, proto, Command, InputEvent, ModuleControl, NextTurn, Track, TurnDetail,
+};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
@@ -117,7 +120,7 @@ pub trait SessionBehavior: Send {
         true
     }
 
-    /// A standalone VR_RUNNING report was submitted on the command channel.
+    /// The local write of a standalone VR_RUNNING report completed.
     fn vr_running_reported(&mut self, _now: Instant) {}
 
     /// HU feature lists may arrive before the channel ID and may be repeated.
@@ -133,18 +136,13 @@ pub trait SessionBehavior: Send {
         None
     }
 
-    /// Audio route for the next call.
-    fn call_mode(&self) -> crate::CallMode {
-        crate::CallMode::default()
+    /// Read once at the beginning of an assistant turn or a call.
+    fn audio_profile(&self) -> crate::AudioProfile {
+        crate::AudioProfile::default()
     }
 
     /// Snapshot any call-specific behavior on admission and clear it after release.
     fn call_changed(&mut self, _mode: Option<crate::CallMode>) {}
-
-    /// Expand one assistant intent into ordered, individually confirmed writes.
-    fn assistant(&mut self, _command: AssistantCommand) -> Vec<AudioCommand> {
-        Vec::new()
-    }
 
     /// Override the first INIT size independently of the frame rate.
     fn fixed_video_size(&self) -> Option<crate::machine::Size> {
@@ -196,20 +194,53 @@ pub trait SessionBehavior: Send {
 pub struct StandardBehavior {
     keyframes: Keyframes,
     tbt_active: bool,
-    speech: AssistantPhase,
-}
-
-#[derive(Default, PartialEq, Eq)]
-enum AssistantPhase {
-    #[default]
-    Waiting,
-    Listening,
-    Replying,
+    turn_visible: bool,
+    last_vr_report: Option<Instant>,
+    last_voice_key: Option<Instant>,
 }
 
 impl StandardBehavior {
+    fn accept_voice_key(&mut self, now: Instant) -> bool {
+        // HeadSwap@8297ac0 AaBridge.VOICE_KEY_DEBOUNCE_MS covers both Ch1 and Ch6.
+        if self
+            .last_voice_key
+            .is_some_and(|at| now < at + Duration::from_millis(500))
+        {
+            return false;
+        }
+        self.last_voice_key = Some(now);
+        true
+    }
+
     pub fn tbt_active(&self) -> bool {
         self.tbt_active
+    }
+
+    /// Record a card sent under an active TBT subscription.
+    pub fn send_turn(&mut self, turn: NextTurn) -> SessionAction {
+        self.turn_visible = matches!(turn.action, 1 | 2);
+        SessionAction::SendNextTurn(turn)
+    }
+
+    fn hide_turn(&mut self, road_name: &str) -> SessionAction {
+        self.send_turn(NextTurn {
+            action: 3,
+            next_turn: 24,
+            road_name: road_name.into(),
+            total_distance: 0,
+            remaining_distance: 0,
+            detail: TurnDetail::TimeSeconds(0),
+        })
+    }
+
+    /// Withdraw a displayed card before releasing NAVI. Ch4 ends independently.
+    pub fn end_navigation(&mut self, road_name: &str) -> Vec<SessionAction> {
+        let mut actions = Vec::new();
+        if self.turn_visible {
+            actions.push(self.hide_turn(road_name));
+        }
+        actions.push(SessionAction::SetNaviModule(NavigationStatus::Idle));
+        actions
     }
 
     pub fn set_video_recovery(&mut self, recovery: Option<VideoRecovery>) {
@@ -218,48 +249,27 @@ impl StandardBehavior {
 }
 
 impl SessionBehavior for StandardBehavior {
-    fn assistant(&mut self, command: AssistantCommand) -> Vec<AudioCommand> {
-        use AssistantCommand::*;
-        use AudioCommand::*;
-        use VrStatus::*;
+    fn vr_running_reported(&mut self, now: Instant) {
+        self.last_vr_report = Some(now);
+    }
 
-        match command {
-            Listen if self.speech != AssistantPhase::Listening => {
-                let writes = if self.speech == AssistantPhase::Replying {
-                    vec![VrStop, MicStart]
-                } else {
-                    vec![ReportVrModule(Running), MicStart]
-                };
-                self.speech = AssistantPhase::Listening;
-                writes
-            }
-            Reply if self.speech != AssistantPhase::Replying => {
-                let mut writes = if self.speech == AssistantPhase::Listening {
-                    vec![MicEnd]
-                } else {
-                    vec![ReportVrModule(Running)]
-                };
-                writes.push(VrInit {
-                    rate: 16_000,
-                    channels: 1,
-                });
-                self.speech = AssistantPhase::Replying;
-                writes
-            }
-            Data { timestamp_ms, data } if self.speech == AssistantPhase::Replying => {
-                vec![VrData { timestamp_ms, data }]
-            }
-            End => {
-                let writes = match self.speech {
-                    AssistantPhase::Listening => vec![MicEnd, ReportVrModule(Idle)],
-                    AssistantPhase::Replying => vec![VrStop, ReportVrModule(Idle)],
-                    AssistantPhase::Waiting => Vec::new(),
-                };
-                self.speech = AssistantPhase::Waiting;
-                writes
-            }
-            _ => Vec::new(),
+    fn module_command(&self, control: ModuleControl) -> Option<Command> {
+        (control.module == proto::VR_MODULE && control.state == proto::VR_RUNNING)
+            .then_some(Command::Siri)
+    }
+
+    fn accept_module_command(&mut self, now: Instant, command: Command) -> bool {
+        if command != Command::Siri {
+            return true;
         }
+        // HeadSwap CarLifeSession.VR_ECHO_MS suppresses reflected VR=1 before key debounce.
+        self.last_vr_report
+            .is_none_or(|at| now >= at + Duration::from_millis(1500))
+            && self.accept_voice_key(now)
+    }
+
+    fn accept_input(&mut self, now: Instant, event: &InputEvent) -> bool {
+        event.voice_key() != Some(true) || self.accept_voice_key(now)
     }
 
     fn next_deadline(&self) -> Option<Instant> {
@@ -271,23 +281,17 @@ impl SessionBehavior for StandardBehavior {
         use SessionAction::*;
         match event {
             SessionEvent::TtsStarting => return vec![EmitTtsInit],
-            SessionEvent::TbtSubscription(active) => self.tbt_active = active,
+            SessionEvent::TbtSubscription(active) => {
+                self.tbt_active = active;
+                if !active {
+                    self.turn_visible = false;
+                }
+            }
             SessionEvent::Host(command) => match command {
                 RouteStarted(_) => return vec![SetNaviModule(NavigationStatus::Running)],
-                RouteEnded(_) | SourceChanged => {
-                    return vec![SetNaviModule(NavigationStatus::Idle)]
-                }
-                TurnChanged(_, turn) if self.tbt_active => return vec![SendNextTurn(turn)],
-                TurnHidden(_) if self.tbt_active => {
-                    return vec![SendNextTurn(NextTurn {
-                        action: 3,
-                        next_turn: 0x18,
-                        road_name: String::new(),
-                        total_distance: 0,
-                        remaining_distance: 0,
-                        detail: TurnDetail::TimeSeconds(0),
-                    })]
-                }
+                RouteEnded(_) | SourceChanged => return self.end_navigation(""),
+                TurnChanged(_, turn) if self.tbt_active => return vec![self.send_turn(turn)],
+                TurnHidden(_) if self.tbt_active => return vec![self.hide_turn("")],
                 _ => {}
             },
             _ => return self.keyframes.on_event(now, event),
@@ -302,7 +306,9 @@ pub enum HostCommand {
     /// A non-muted call owns audio until End has been written. Use one producer
     /// for the call and resume ordinary feeds after Delegate::call_changed(None).
     Call(crate::CallCommand),
-    /// The standard behavior takes over the voice feed until AssistantCommand::End.
+    /// Standalone capture, independent of ordinary navigation prompts.
+    Microphone(bool),
+    /// An explicit turn owns speech playback and capture until End or call takeover.
     Assistant(AssistantCommand),
 }
 
@@ -310,31 +316,66 @@ pub enum HostCommand {
 /// Commands wait for MD_INFO. Navigation, call and assistant commands also hold
 /// the FIFO until the initial module list has been sent.
 #[derive(Debug, Clone)]
-pub struct SessionHandle(mpsc::Sender<HostCommand>);
+pub struct SessionHandle {
+    tx: mpsc::Sender<HostCommand>,
+    navi: Arc<Mutex<super::NaviLane>>,
+}
 
 impl SessionHandle {
-    pub(super) fn channel() -> (Self, mpsc::Receiver<HostCommand>) {
+    pub(super) fn channel(
+        navi: Arc<Mutex<super::NaviLane>>,
+    ) -> (Self, mpsc::Receiver<HostCommand>) {
         let (tx, rx) = mpsc::channel(8);
-        (Self(tx), rx)
+        (Self { tx, navi }, rx)
+    }
+
+    // A Start waiting behind a module write must precede navigation on the
+    // other feed. Finish is the producer-side boundary for the next prompt.
+    fn enqueue(&self, permit: mpsc::Permit<'_, HostCommand>, command: HostCommand) {
+        use AssistantCommand::*;
+        if let HostCommand::Assistant(cmd @ (Start { .. } | Finish | End)) = &command {
+            let mut lane = self.navi.lock().unwrap();
+            if matches!(cmd, Start { .. }) {
+                lane.pending_starts += 1;
+                lane.discard_on_finish = true;
+            } else if std::mem::take(&mut lane.discard_on_finish) && *cmd == Finish {
+                lane.discard();
+            }
+            permit.send(command);
+            return;
+        }
+        permit.send(command);
     }
 
     pub async fn send(
         &self,
         command: HostCommand,
     ) -> Result<(), mpsc::error::SendError<HostCommand>> {
-        self.0.send(command).await
+        let Ok(permit) = self.tx.reserve().await else {
+            return Err(mpsc::error::SendError(command));
+        };
+        self.enqueue(permit, command);
+        Ok(())
     }
 
     pub fn try_send(
         &self,
         command: HostCommand,
     ) -> Result<(), mpsc::error::TrySendError<HostCommand>> {
-        self.0.try_send(command)
+        use mpsc::error::TrySendError::*;
+        match self.tx.try_reserve() {
+            Ok(permit) => {
+                self.enqueue(permit, command);
+                Ok(())
+            }
+            Err(Full(())) => Err(Full(command)),
+            Err(Closed(())) => Err(Closed(command)),
+        }
     }
 
     /// All outlet feeds owned by this session have been returned, including
     /// on cancellation or EOF before the handshake. A new connection may start.
     pub async fn closed(&self) {
-        self.0.closed().await;
+        self.tx.closed().await;
     }
 }

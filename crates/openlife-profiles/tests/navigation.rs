@@ -62,16 +62,17 @@ fn end_turn() -> openlife_md::SessionAction {
 }
 
 #[test]
-fn route_end_cancels_keepalive_and_cannot_replay_after_resubscription() {
+fn route_end_cancels_pending_distance_and_cannot_replay_after_resubscription() {
     let now = Instant::now();
     for end in [Host(RouteEnded(ROUTE)), Host(SourceChanged)] {
         let mut b = ready(now);
         b.on_event(now, change(400));
         let idle = now + Duration::from_secs(10);
         b.on_event(idle, change(200));
+        assert!(b.on_event(idle, change(190)).is_empty());
         let due = b.next_deadline().unwrap();
         assert_eq!(b.on_event(idle, TtsStarting), [EmitTtsInit]);
-        assert_eq!(b.on_event(idle, end), [end_turn(), SetNaviModule(Stopped)]);
+        assert_eq!(b.on_event(idle, end), [end_turn(), SetNaviModule(Idle)]);
         assert_eq!(b.next_deadline(), None);
         assert!(b.on_event(idle, Host(SourceChanged)).is_empty());
         assert!(b.on_event(due, TICK).is_empty());
@@ -89,7 +90,7 @@ fn hidden_or_unsubscribed_turn_does_not_get_another_end() {
         b.on_event(now, event);
         assert_eq!(
             b.on_event(now, Host(RouteEnded(ROUTE))),
-            [SetNaviModule(Stopped)]
+            [SetNaviModule(Idle)]
         );
     }
 }
@@ -193,14 +194,11 @@ fn stop_suppresses_refresh_and_start_replays_only_the_latest_valid_card() {
         [SendNextTurn(turn(1, 300, "人民路"))]
     );
     assert!(b.on_event(later, TbtSubscription(true)).is_empty());
-    assert_eq!(
-        b.on_event(later + Duration::from_secs(2), TICK),
-        [SendNextTurn(turn(2, 300, "人民路"))]
-    );
+    assert!(b.on_event(later + Duration::from_secs(2), TICK).is_empty());
 }
 
 #[test]
-fn pending_turn_cancels_distance_and_keepalive_without_hiding_or_replaying() {
+fn pending_turn_cancels_distance_without_hiding_or_replaying() {
     let now = Instant::now();
     let later = now + Duration::from_secs(20);
     for stop in [false, true] {
@@ -218,7 +216,7 @@ fn pending_turn_cancels_distance_and_keepalive_without_hiding_or_replaying() {
             b.on_event(later, change(300)),
             [SendNextTurn(turn(if stop { 1 } else { 2 }, 300, "人民路"))]
         );
-        assert_eq!(b.next_deadline(), Some(later + Duration::from_secs(2)));
+        assert_eq!(b.next_deadline(), None);
     }
 }
 
@@ -236,7 +234,7 @@ fn pending_card_still_needs_end_and_a_hidden_card_can_show_without_another_nudge
     b.on_event(now, Host(TurnPending(ROUTE)));
     assert_eq!(
         b.on_event(now, Host(SourceChanged)),
-        [end_turn(), SetNaviModule(Stopped)]
+        [end_turn(), SetNaviModule(Idle)]
     );
     assert_eq!(b.next_deadline(), None);
 }
@@ -284,7 +282,7 @@ fn late_honda_identification_stops_the_route_even_during_a_prompt() {
             .is_empty());
         assert_eq!(
             b.on_event(now, Host(RouteEnded(ROUTE))),
-            [SetNaviModule(Stopped)]
+            [SetNaviModule(Idle)]
         );
         if prompt {
             assert!(b.on_event(now, TtsEnded).is_empty());
@@ -302,10 +300,7 @@ fn late_honda_identification_adopts_a_prompt_without_restarting_it() {
     assert!(b.on_event(now, identify).is_empty());
     assert!(b.on_event(now, Host(RouteStarted(ROUTE))).is_empty());
     assert!(b.on_event(now, TtsEnded).is_empty());
-    assert_eq!(
-        b.on_event(now, Host(SourceChanged)),
-        [SetNaviModule(Stopped)]
-    );
+    assert_eq!(b.on_event(now, Host(SourceChanged)), [SetNaviModule(Idle)]);
 }
 
 #[test]
@@ -356,7 +351,7 @@ fn only_route_end_stops_shared_navi_regardless_of_prompt_order() {
             if !route_ends_first {
                 assert!(b.on_event(now, TtsEnded).is_empty());
             }
-            assert_eq!(b.on_event(now, end), [SetNaviModule(Stopped)]);
+            assert_eq!(b.on_event(now, end), [SetNaviModule(Idle)]);
             if route_ends_first {
                 assert!(b.on_event(now, TtsEnded).is_empty());
             }
@@ -384,7 +379,7 @@ fn a_valid_subscription_needs_no_second_start_and_ignores_echoes() {
     ] {
         assert!(b.on_event(now, event).is_empty());
     }
-    assert_eq!(b.next_deadline(), Some(now + Duration::from_secs(2)));
+    assert_eq!(b.next_deadline(), None);
 }
 
 #[test]
@@ -418,7 +413,7 @@ fn a_new_route_reacquires_focus_before_the_previous_prompt_finishes() {
     assert_eq!(b.on_event(now, TtsStarting), [EmitTtsInit]);
     assert_eq!(
         b.on_event(now, Host(RouteEnded(ROUTE))),
-        [end_turn(), SetNaviModule(Stopped)]
+        [end_turn(), SetNaviModule(Idle)]
     );
 
     let next = RouteId(2);
@@ -431,10 +426,7 @@ fn a_new_route_reacquires_focus_before_the_previous_prompt_finishes() {
         [SetNaviModule(Running), SendNextTurn(turn(1, 120, "新街"))]
     );
     assert!(b.on_event(now, TtsEnded).is_empty());
-    assert_eq!(
-        b.on_event(now + Duration::from_secs(2), TICK),
-        [SendNextTurn(turn(2, 120, "新街"))]
-    );
+    assert!(b.on_event(now + Duration::from_secs(2), TICK).is_empty());
 }
 
 #[test]
@@ -470,7 +462,7 @@ fn road_direction_distance_jump_and_long_silence_only_update_the_card() {
             b.on_event(at, change(distance)),
             [SendNextTurn(turn(2, distance, "人民路"))]
         );
-        assert_eq!(b.next_deadline(), Some(at + Duration::from_secs(2)));
+        assert_eq!(b.next_deadline(), None);
     }
     let later = now + Duration::from_secs(60);
     assert_eq!(
@@ -480,25 +472,26 @@ fn road_direction_distance_jump_and_long_silence_only_update_the_card() {
 }
 
 #[test]
-fn keepalive_repeats_every_two_seconds_without_input_or_catch_up_bursts() {
+fn honda_only_sends_changes_and_cancels_reverted_distance_updates() {
     let now = Instant::now();
     let mut b = ready(now);
     let at = |s| now + Duration::from_secs(s);
     b.on_event(now, change(30));
-    let update = [SendNextTurn(turn(2, 30, "人民路"))];
+    assert_eq!(b.next_deadline(), None);
     assert!(b.on_event(now, change(29)).is_empty());
-    assert!(b.on_event(at(1), change(30)).is_empty());
-    assert_eq!(b.next_deadline(), Some(at(2)));
-    assert!(b
-        .on_event(at(2) - Duration::from_millis(1), TICK)
-        .is_empty());
-    for second in [2, 4, 6, 8, 10, 30] {
-        assert_eq!(b.on_event(at(second), TICK), update);
-        assert_eq!(b.next_deadline(), Some(at(second + 2)));
+    assert_eq!(b.next_deadline(), Some(at(1)));
+    assert!(b.on_event(now, change(30)).is_empty());
+    assert_eq!(b.next_deadline(), None);
+    for second in [1, 2, 10, 30] {
         assert!(b.on_event(at(second), TICK).is_empty());
+        assert!(b.on_event(at(second), change(30)).is_empty());
+        assert_eq!(b.next_deadline(), None);
     }
-    assert_eq!(b.on_event(at(32), change(30)), update);
-    assert!(b.on_event(at(32), TICK).is_empty());
+    assert_eq!(
+        b.on_event(at(31), change(28)),
+        [SendNextTurn(turn(2, 28, "人民路"))]
+    );
+    assert_eq!(b.next_deadline(), None);
 }
 
 #[test]
@@ -519,5 +512,82 @@ fn other_profiles_keep_host_actions_and_have_no_navigation_timer() {
         );
         assert!(b.on_event(now, Host(TurnPending(ROUTE))).is_empty());
         assert_eq!(b.next_deadline(), None);
+    }
+}
+
+#[test]
+fn generic_route_exit_hides_only_a_still_visible_turn() {
+    let now = Instant::now();
+    for end in [Host(RouteEnded(ROUTE)), Host(SourceChanged)] {
+        for prior in [
+            Host(TurnPending(ROUTE)),
+            Host(TurnHidden(ROUTE)),
+            TbtSubscription(false),
+        ] {
+            let mut b = ProfileBehavior::new(Subscriptions {
+                navigation: true,
+                media: false,
+            });
+            b.on_event(now, TbtSubscription(true));
+            b.on_event(now, Host(RouteStarted(ROUTE)));
+            let card = turn(1, 100, "Main");
+            assert_eq!(
+                b.on_event(now, Host(TurnChanged(ROUTE, card.clone()))),
+                [SendNextTurn(card)]
+            );
+            let visible = matches!(prior, Host(TurnPending(_)));
+            b.on_event(now, prior);
+            b.on_event(now, TbtSubscription(true));
+            let mut expected = Vec::new();
+            if visible {
+                expected.push(SendNextTurn(NextTurn {
+                    action: 3,
+                    next_turn: 24,
+                    road_name: String::new(),
+                    total_distance: 0,
+                    remaining_distance: 0,
+                    detail: TurnDetail::TimeSeconds(0),
+                }));
+            }
+            expected.push(SetNaviModule(Idle));
+            assert_eq!(b.on_event(now, end.clone()), expected);
+        }
+    }
+}
+
+#[test]
+fn late_identification_does_not_restore_navi_after_route_exit() {
+    let now = Instant::now();
+    for end in [Host(RouteEnded(ROUTE)), Host(SourceChanged)] {
+        let mut b = ProfileBehavior::new(Subscriptions::default());
+        b.on_event(now, Host(RouteStarted(ROUTE)));
+        assert_eq!(b.on_event(now, TtsStarting), [EmitTtsInit]);
+        assert_eq!(b.on_event(now, end), [SetNaviModule(Idle)]);
+        assert!(b
+            .on_event(now, ChannelId(Some("20772104".into())))
+            .is_empty());
+        assert!(b.on_event(now, TtsEnded).is_empty());
+    }
+}
+
+#[test]
+fn late_identification_hides_a_card_received_without_route_start() {
+    let now = Instant::now();
+    for end in [Host(RouteEnded(ROUTE)), Host(SourceChanged)] {
+        let mut b = ProfileBehavior::new(Subscriptions {
+            navigation: true,
+            media: false,
+        });
+        b.on_event(now, TbtSubscription(true));
+        let card = turn(1, 100, "Main");
+        assert_eq!(
+            b.on_event(now, Host(TurnChanged(ROUTE, card.clone()))),
+            [SendNextTurn(card)]
+        );
+        assert!(b
+            .on_event(now, ChannelId(Some("20772104".into())))
+            .is_empty());
+        assert_eq!(b.on_event(now, end), [end_turn(), SetNaviModule(Idle)]);
+        assert!(b.on_event(now, Host(SourceChanged)).is_empty());
     }
 }

@@ -15,8 +15,8 @@
 1. **三层继承只发生在静态配置上，运行时每条连接始终只有一个决策者**：
    > 一个连接 → 一个 MD 事件循环（`openlife-md`）→ 一个 `SessionBehavior`（`ProfileBehavior` 组合 `StandardBehavior`）→ 一个有序写入执行器（`Writes`）。
 2. **静态配置（数据）与运行时状态机严格分离**：
-   - `Profile`、`VideoProfile`、`Hud` 是纯 `Copy`、`const fn` 可构造的静态数据结构，只描述“这台车需要什么策略”，不包含定时器、锁、通道或运行态。
-   - 所有连接期状态（按压防抖记录、HUD 缓存与保活时间、Siri 语音轮次、蓝牙音源锁存）全部集中由每连接独占的 `ProfileBehavior` 管理。
+   - `Profile`、`VideoProfile`、`AudioProfile`、`Hud` 是纯 `Copy`、`const fn` 可构造的静态数据结构，只描述“这台车需要什么策略”，不包含定时器、锁、通道或运行态。
+   - 所有连接期状态（按压防抖记录、HUD 缓存与更新节流、通话导航锁存、蓝牙音源锁存，以及组合在 `StandardBehavior` 内的语音键/VR 回声防抖）全部集中由每连接独占的 `ProfileBehavior` 管理。
 3. **纯函数组合覆盖，拒绝 Trait 继承树、宏与一车一状态机**：
    - Rust 的 supertrait 只能约束接口，不能自动合并字段默认值；若用 trait 继承表达 `默认 → 品牌 → 车型`，极易演变成每台车写一套 `SessionBehavior` 实现，导致行为碎片化。
    - 使用普通 `struct` + `const fn` 逐层覆写字段，使“某个渠道号相对基线改了哪些参数”在代码中一目了然，也便于直接编写单元测试断言每层的增量差异。
@@ -44,7 +44,7 @@ flowchart TD
 
 | 层级 | 定义位置 | 职责与覆盖规则 | 当前状态 |
 | --- | --- | --- | --- |
-| **L1 默认基线** | [`Profile::generic()`](../crates/openlife-profiles/src/lib.rs#L38) | 对应标准 `StandardBehavior`：所有 `Option` 为 `None`、布尔开关为 `false`，零额外定时器、零额外报文 | 稳定基线，不因单款车机问题修改默认值 |
+| **L1 默认基线** | [`Profile::generic()`](../crates/openlife-profiles/src/lib.rs#L37) | 对应标准 `StandardBehavior`：所有 `Option` 为 `None`、布尔开关为 `false`，零额外定时器、零额外报文 | 稳定基线，不因单款车机问题修改默认值 |
 | **L2 品牌基线** | [`honda::base()`](../crates/openlife-profiles/src/honda.rs#L10) | 基于 `Profile::generic()`，只覆写**同品牌多款车机共同验证**的共性参数 | 当前刻意保持等于 `Profile::generic()`，避免把单车特例提前泛化到整个本田品牌 |
 | **L3 具体渠道号** | [`honda::hu_20772104()`](../crates/openlife-profiles/src/honda.rs#L14) | 基于 `<brand>::base()`，仅修改该渠道号实车确认需要的字段；若某字段需撤回品牌基线设置，也可在此显式覆盖回 `None` / `false` | 已内置东风本田十一代思域 `20772104`（Honda CONNECT 3.0） |
 
@@ -52,7 +52,7 @@ flowchart TD
 
 CarLife 车机在握手阶段会发送 `HU_INFO` 与 `HU_STATISTIC_INFO`。由于实车抓包证实部分车机（例如本田 `20772104`）的 `HU_INFO` 中 `manufacturer` 与 `model` 均为空字符串，`openlife-profiles` 统一使用 `HU_STATISTIC_INFO` 的字段 4 `channel` 进行识别：
 
-[`openlife_profiles::resolve(channel: Option<&str>) -> Profile`](../crates/openlife-profiles/src/lib.rs#L57) 遵循以下匹配优先级：
+[`openlife_profiles::resolve(channel: Option<&str>) -> Profile`](../crates/openlife-profiles/src/lib.rs#L59) 遵循以下匹配优先级：
 
 1. **精确渠道号匹配（最高优先）**：例如 `Some("20772104") => honda::hu_20772104()`。
 2. **品牌前缀 / 规则匹配（按需引入）**：当确认某品牌前缀规则安全时，放在精确匹配之后；这是因为同品牌中可能存在例外渠道号（如参考上游 HeadSwap 记录的本田 CR-V 6 `21580005` 就不在 `2077`/`2083` 前缀内），且同一前缀下不同车型（如 `20772104` 与 `20772122`）可能需要各自的参数覆盖。
@@ -87,16 +87,16 @@ CarLife 车机在握手阶段会发送 `HU_INFO` 与 `HU_STATISTIC_INFO`。由�
 | 视频画布尺寸 | 首次 `HU_VIDEO_ENCODER_INIT` 前有效 | 首次 `INIT` 后 `init_format` 锁定；之后再收到新 `ChannelId` 或重复 `INIT` 不改画布 |
 | 视频队列预算与关键帧恢复 | 支持动态更新 | 收到 `ChannelId` 触发 `standard.set_video_recovery(...)` 与 `Session::configure_video_queue()`；尚未完成的 `EncoderReset` 需求会保留 |
 | 活动路线、Ch4 播报与 TBT 订阅 | 支持平滑衔接 | 迟报 `ChannelId` 时保留 `hud.route`、`hud.tts_holds_navi` 与 `tbt_active`；若切换回不支持 `hud` 的 Profile 且仅 TTS 持有导航，自动补发 `NAVI=0` |
-| 语音助手轮次（`Speech`） | 每轮开始时锁定 | 进行中的一轮对话（`Listen`/`Reply` 到 `End`）绝不在中途切换标准/半双工命令序列，新 Profile 从下一轮生效 |
-| 重复 `ChannelId` 变更 | 仅配置变化时重置局部状态 | 仅当 `resolve(channel) != self.profile` 时清空 `held`、`last_voice_key` 与 `hud` 转向缓存 |
+| 助手轮次与通话音频（`AudioProfile`） | 每轮 / 每通开始时冻结 | `openlife-md` 在 `AssistantCommand::Start` 或非静音 `CallCommand::Start` 时读取一次 `SessionBehavior::audio_profile()`（含 `ProfileBehavior::with_audio_config` 闭包覆盖）并冻结到本轮/本通结束；新的 `ChannelId` 或配置变化仅从下一轮/下一通生效 |
+| 重复 `ChannelId` 变更 | 仅配置变化时重置局部状态 | 仅当 `resolve(channel) != self.profile` 时清空 `held` 与 `hud` 转向缓存；`StandardBehavior` 内的语音键去抖与 VR 回声时间窗跨车型识别保持 |
 
 ---
 
 ## 3. `Profile` 全字段参考与本田 `20772104` 配置拆解
 
-### 3.1 `Profile`、`VideoProfile` 与 `Hud` 字段总表
+### 3.1 `Profile`、`VideoProfile`、`AudioProfile` 与 `Hud` 字段总表
 
-代码定义见 [crates/openlife-profiles/src/lib.rs](../crates/openlife-profiles/src/lib.rs#L10-L55) 与 [crates/openlife-profiles/src/honda.rs](../crates/openlife-profiles/src/honda.rs#L14-L62)。
+代码定义见 [crates/openlife-profiles/src/lib.rs](../crates/openlife-profiles/src/lib.rs#L10-L64) 与 [crates/openlife-profiles/src/honda.rs](../crates/openlife-profiles/src/honda.rs#L14-L57)。
 
 | 字段 | 类型 | `Profile::generic()` | `honda::hu_20772104()` | 对应的 `SessionBehavior` 接口 | 运行时效果与本田 `20772104` 依据 |
 | --- | --- | --- | --- | --- | --- |
@@ -109,18 +109,20 @@ CarLife 车机在握手阶段会发送 `HU_INFO` 与 `HU_STATISTIC_INFO`。由�
 | `video.recovery` | `Option<VideoRecovery>` | `None` | `Some(refresh 2s, retry 1.5s)` | `StandardBehavior::set_video_recovery()` | 本地写入合格 IDR 后 2 秒在队列空闲时请求刷新（繁忙每 100 ms 复查）；丢失等待期间每 1.5 秒重试 |
 | `media_max_age` | `Option<Duration>` | `None` | `Some(300ms)` | `media_max_age()` | 过期丢弃超过 300 ms 的排队音乐 PCM（`Format` 与 `Ended` 永不过期），并开启 PCM 本地写确认 |
 | `duplicate_down_window` | `Option<Duration>` | `None` | `Some(150ms)` | `accept_input()` | 未抬起时过滤 150 ms 内同坐标单指重复 `DOWN`（过滤后 `Delegate::event` 仍可观察原始事件） |
-| `hud` | `Option<Hud>` | `None` | `Some(1s, 2s)` | `tts_requires_navi()`, `on_event()`, `next_deadline()` | 启用 HUD 协调：首次 `SHOW` 前补一次 `NAVI=1`；同向同路名且距离未反增 ≥40 m 时按 `update_interval` (1s) 合并；无更新时按 `keepalive_interval` (2s) 周期 `UPDATE` 保活；`TurnPending` 保留屏幕显示但暂停刷新；路线结束立即 `action=3 → NAVI=2`，Ch4 播完不再补 `0`；路名按 24 显示格 / 14 码点 / 31 字节裁剪补空格，空路名补中文 |
-| `siri_half_duplex` | `bool` | `false` | `true` | `assistant()`, `module_command()`, `accept_module_command()`, `accept_input()`, `vr_running_reported()` | 启用 Ch5 半双工 Siri（`Listen` 报 `VR=1 → MIC_START`，`Reply` 报 `MIC_END → VR_INIT`，`End` 报收尾与 `VR=0`）；将 Ch1 `VR=1` 映射为 `Command::Siri`；1500 ms VR 回声抑制 + 500 ms 语音键跨通道防抖；Ch5 普通双向通话不受影响 |
+| `hud` | `Option<Hud>` | `None` | `Some(1s)` | `tts_requires_navi()`, `on_event()`, `next_deadline()` | 启用 HUD 协调：首次 `SHOW` 前补一次 `NAVI=1`；同向同路名且距离未反增 ≥40 m 时按 `update_interval` (1s) 合并；静默或重复上报相同内容时不发 `UPDATE`；`TurnPending` 保留屏幕显示但暂停刷新；路线结束或换源时立即释放 NAVI，Ch4 继续播完；路名按 24 显示格 / 14 码点 / 31 字节裁剪补空格，空路名补中文 |
+| `audio.assistant` | `AssistantMode` | `TtsHalfDuplex` | 继承默认 | `audio_profile()` | 通用与 `20772104` 均默认 `TtsHalfDuplex`（继承 HeadSwap，不提前占用，收音 `MIC_START → VR=1`、关麦 `MIC_END → VR=0`，首包 PCM 需 `NAVI=1` 后走 Ch4 并与路线共享）；显式助手轮次在 `AssistantCommand::Start { microphone }` 时冻结模式；宿主可通过 `ProfileBehavior::with_audio_config` 手动切换 `VrHalfDuplex` 或 `VrFullDuplex`，仅对后续新轮次生效（无新增本田限制，不承诺真机全双工） |
+| `audio.call` | `CallMode` | `DownlinkOnly` | 继承默认 | `audio_profile()` | 非静音 `CallCommand::Start { microphone, muted: false }` 冻结该模式；宿主同样可通过 `ProfileBehavior::with_audio_config` 覆盖，`muted: true` 固定走 `CallMode::Muted` |
 | `bluetooth_music`（运行态） | `bool` | 初始 `false` | 可由 `.with_bluetooth_music()` 或 `AUDIO_TRANSMISSION_MODE=1` 置 `true` | `feature_configs()`, `carlife_music()` | 与 `20772104` 组合时关闭 CarLife 音乐通道：初始/控制 `MUSIC` 均回 `0` 且不发 `Play`/`Pause`，Ch3 静音；Ch6 播放硬键与歌曲元数据订阅不受影响 |
 
-### 3.2 当前实现中仍绑定本田的四处细节（扩展前必读）
+> 注：Ch1 `VR=1` 映射 `Command::Siri` 唤醒、1500 ms VR 回声过滤与跨通道 500 ms 语音键去抖已下沉到 `openlife-md` 的通用 `StandardBehavior`（跨车型识别保持），不再作为 `Profile` 特例字段；`AudioProfile` 也仅保留 `assistant` 与 `call` 两个模式字段。
 
-为了保持首版简洁，[`crates/openlife-profiles/src/behavior.rs`](../crates/openlife-profiles/src/behavior.rs) 中还有 4 处尚未提升为 `Profile` 配置字段的本田实现：
+### 3.2 当前实现中仍绑定本田的三处细节（扩展前必读）
 
-1. **路名格式化与结束包**：当 `Profile.hud.is_some()` 时，`HudState::send_turn` 直接调用 [`honda::cluster_road`](../crates/openlife-profiles/src/honda.rs#L67)，且路线结束时固定发 `action = 3, next_turn = 24, road_name = "目的地"` 并发送 `NavigationStatus::Stopped`。
-2. **蓝牙音乐保护门控**：[`ProfileBehavior::carlife_music`](../crates/openlife-profiles/src/behavior.rs#L202-L204) 目前直接判断 `self.profile.channel == Some(honda::CHANNEL_20772104) && self.bluetooth_music`。
-3. **语音防抖与回声时间窗**：`500 ms` 语音键去重与 `1500 ms` VR 回声窗口在 `ProfileBehavior` 中为常量。
-4. **HUD 距离跳变阈值**：`HudState::update_turn` 中的 `40 m` 距离反增豁免阈值目前为常量。
+为了保持首版简洁，[`crates/openlife-profiles/src/behavior.rs`](../crates/openlife-profiles/src/behavior.rs) 中还有 3 处尚未提升为 `Profile` 配置字段的本田实现：
+
+1. **路名格式化与结束包**：当 `Profile.hud.is_some()` 时，`HudState::send_turn` 直接调用 [`honda::cluster_road`](../crates/openlife-profiles/src/honda.rs#L62)。通用和本田在路线结束或换源时，若箭头已显示且仍订阅，先发 `action=3, next_turn=24`，再立即发 `NAVI=0`。结束包路名通用为空，本田用“目的地”。Ch4 播完不重复发 `NAVI=0`。
+2. **蓝牙音乐保护门控**：[`ProfileBehavior::carlife_music`](../crates/openlife-profiles/src/behavior.rs#L208-L210) 目前直接判断 `self.profile.channel == Some(honda::CHANNEL_20772104) && self.bluetooth_music`。
+3. **HUD 距离跳变阈值**：`HudState::update_turn` 中的 `40 m` 距离反增豁免阈值目前为常量。
 
 > **架构约定**：如果后续新增第二个品牌或新车型恰好需要其中某项能力但具体阈值/格式不同，**不要**在 `behavior.rs` 里继续追加 `if channel == ...` 分支，而应先把对应配置抽成 `Profile` / `Hud` 上的明确字段（例如 `protect_bluetooth_music: bool` 或 `RoadFormat` 枚举），保持状态机逻辑唯一。
 
@@ -194,7 +196,7 @@ pub fn resolve(channel: Option<&str>) -> Profile {
 
 1. 新建 `crates/openlife-profiles/src/<brand>.rs`，提供 `pub const fn base() -> Profile` 与至少一个已实车验证的 `pub const fn hu_<channel>() -> Profile`（若无品牌共性，则 `base()` 先直接返回 `Profile::generic()`）。
 2. 在 [`crates/openlife-profiles/src/lib.rs`](../crates/openlife-profiles/src/lib.rs) 添加 `pub mod <brand>;`，并在 `resolve()` 中注册渠道匹配分支。
-3. **先检查第 3.2 节列出的 4 处现有耦合点**：如果新品牌需要启用 `hud`（但路名格式或结束动作与本田不同）或需要蓝牙音乐保护，请先按下面的**场景 D** 把对应规则抽成 `Profile` 字段，再在新品牌中启用。
+3. **先检查第 3.2 节列出的 3 处现有耦合点**：如果新品牌需要启用 `hud`（但路名格式或结束动作与本田不同）或需要蓝牙音乐保护，请先按下面的**场景 D** 把对应规则抽成 `Profile` 字段，再在新品牌中启用。
 4. 新增该品牌及渠道号的测试覆盖（参考 `tests/profiles.rs` 与 `tests/session.rs`）。
 
 ### 场景 D：现有 `Profile` 字段无法表达，需要新增一种兼容能力

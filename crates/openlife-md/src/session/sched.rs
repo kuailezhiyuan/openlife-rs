@@ -13,11 +13,10 @@ use openlife_proto::transport::{Receiver, Sender, Transport};
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 
+use super::audio::Audio;
 use super::behavior::{HostCommand, KeyframeReason, SessionEvent, SessionHandle};
-use super::call::Calls;
 use super::panel::TouchParser;
 use super::subscriptions;
-use super::voice as audio;
 use super::writes::{Pending, Writes};
 use super::{Encoder, Feeds, Prompt, Session, FALLBACK, HEARTBEAT, PROBE_QUIET, PROGRESS_PERIOD};
 use crate::link::{Ports, SessionState};
@@ -54,7 +53,10 @@ pub(crate) async fn serve(
     let feeds = Feeds {
         outlet,
         media: video.as_ref().and_then(|_| outlet.take_media()),
-        navi: video.as_ref().and_then(|_| outlet.take_navi()),
+        navi: Arc::new(std::sync::Mutex::new(super::NaviLane {
+            rx: video.as_ref().and_then(|_| outlet.take_navi()),
+            ..Default::default()
+        })),
         playing: video.as_ref().and_then(|_| outlet.take_playing()),
         video,
     };
@@ -68,12 +70,12 @@ pub(crate) async fn serve(
     tokio::pin!(incoming);
 
     let behavior = ports.delegate.behavior();
-    let (handle, host_rx) = SessionHandle::channel();
+    let (handle, host_rx) = SessionHandle::channel(feeds.navi.clone());
     let mut session = Session {
         feeds: Some(feeds),
         host_rx,
         writes: Writes::default(),
-        calls: Calls::default(),
+        audio: Audio::default(),
         streaming: outlet.streaming(),
         subscriptions: subscriptions::State::new(behavior.subscriptions()),
         behavior,
@@ -152,15 +154,8 @@ pub(crate) async fn serve(
     let mut sched = LoopSchedule::new();
 
     loop {
-        // Continue a call handoff only after the dependent local writes finish.
-        // Incoming HU traffic and unrelated lanes still run during TCP stalls.
-        if session.calls.pending() {
-            session.advance_call().await?;
-        }
-        let prompt_idle = match session.prompt {
-            Prompt::Playing { deadline } => Some(deadline),
-            _ => None,
-        };
+        session.advance_audio().await?;
+        let prompt_idle = session.prompt_deadline();
         let modules_due = session.modules_due.as_ref().map(|(at, _)| *at);
         let plugin_deadline = session.behavior.next_deadline().map(Instant::from_std);
         sync_timer(modules_sleep.as_mut(), &mut modules_armed, modules_due);
@@ -183,17 +178,10 @@ pub(crate) async fn serve(
             steps = Pending::finish(&mut session.writes.greeting) => {
                 session.run_handshake(steps?).await?;
             }
-            written = Pending::finish(&mut session.writes.audio) => {
-                session.audio_written(written?).await?;
-            }
+            written = Pending::finish(&mut session.writes.audio) => written?,
             written = Pending::finish(&mut session.writes.module) => {
                 written?;
                 session.flush_actions().await?;
-            }
-            written = Pending::finish(&mut session.writes.tts_end) => {
-                written?;
-                session.notify_state_changed();
-                session.dispatch(SessionEvent::TtsEnded).await?;
             }
             _ = &mut modules_sleep, if modules_armed.is_some() => {
                 modules_armed = None;
@@ -201,9 +189,15 @@ pub(crate) async fn serve(
                 session.initial_modules().await?;
                 session.dispatch(SessionEvent::Ready).await?;
             }
+            // An expired segment must close before a simultaneous ReplyAt
+            // can select the next sample rate.
+            _ = &mut prompt_sleep, if prompt_armed.is_some() => {
+                prompt_armed = None;
+                session.prompt_timeout();
+            }
             input = next_pair(
                 recv_incoming(incoming.as_mut(), guards.allow_incoming),
-                recv_host(&mut sched.waiting_host, &mut session.host_rx, guards.allow_host),
+                recv_feed(guards.allow_host.then_some(&mut session.host_rx)),
                 sched.prefer_incoming,
             ) => match input {
                 Either::Left(Some(Ok(chunk))) => {
@@ -214,39 +208,8 @@ pub(crate) async fn serve(
                 Either::Left(None) => return Ok(()),
                 Either::Right(command) => {
                     sched.on_host(guards.due);
-                    match command {
-                        // A snapshot repeating VR_RUNNING can restart capture during a reply.
-                        Some(command @ (HostCommand::Navigation(_) | HostCommand::Assistant(_) | HostCommand::Call(_))) if modules_due.is_some() => {
-                            sched.waiting_host = Some(command);
-                        }
-                        Some(HostCommand::Call(command)) => {
-                            session.call_command(command, &mut sched.assistant_active).await?;
-                        }
-                        Some(HostCommand::Assistant(_)) if guards.in_call => {
-                            tracing::debug!("carlife.voice_dropped reason=call_active");
-                        }
-                        Some(HostCommand::Assistant(intent)) => {
-                            let ending = matches!(intent, audio::AssistantCommand::End);
-                            let writes = session.behavior.assistant(intent);
-                            if writes.iter().all(audio::AudioCommand::validate) {
-                                if ending || !writes.is_empty() {
-                                    sched.assistant_active = !ending;
-                                }
-                                if !writes.is_empty() {
-                                    session.start_audio(writes).await?;
-                                }
-                            }
-                        }
-                        Some(HostCommand::Navigation(nav)) => {
-                            session.dispatch(SessionEvent::Host(nav)).await?;
-                        }
-                        None => {
-                            sched.host_open = false;
-                            session
-                                .call_command(crate::CallCommand::End, &mut sched.assistant_active)
-                                .await?;
-                        }
-                    }
+                    sched.host_open = command.is_some();
+                    session.host_command(command).await?;
                 }
             },
             _ = &mut plugin_sleep, if plugin_armed.is_some() && !guards.defer_tick => {
@@ -323,25 +286,8 @@ pub(crate) async fn serve(
                 probed = true;
                 session.probe().await?;
             }
-            _ = &mut prompt_sleep, if prompt_armed.is_some() => {
-                prompt_armed = None;
-                if let Prompt::Playing { deadline } = session.prompt {
-                    if deadline <= Instant::now() {
-                        session.close_navi().await?;
-                    } else {
-                        prompt_armed = Some(deadline);
-                        prompt_sleep.as_mut().reset(deadline);
-                    }
-                }
-            }
             // P2L gives speech priority over bulk traffic.
-            navi = recv_feed(feeds.navi.as_mut().filter(|_| guards.allow_navi)) => match navi {
-                Some(item) => session.send_navi(item).await?,
-                None => {
-                    feeds.navi = None;
-                    session.close_navi().await?;
-                }
-            },
+            Some(item) = super::NaviLane::recv(&feeds.navi), if guards.allow_navi => session.send_navi(item),
             // Box MdMain.writeLoop: alternate music and video, polling
             // control and speech again before each new selection.
             next = next_pair(
@@ -358,8 +304,7 @@ pub(crate) async fn serve(
                         sched.prefer_music = false;
                         let confirm = match item {
                             Media::Ended => {
-                                sched.waiting_host.is_some()
-                                    || !session.host_rx.is_closed()
+                                !session.host_rx.is_closed()
                                     || !session.host_rx.is_empty()
                             }
                             _ => max_age.is_some(),
@@ -390,15 +335,12 @@ struct LoopSchedule {
     incoming_run: usize,
     incoming_due: usize,
     host_due: usize,
-    waiting_host: Option<HostCommand>,
     host_open: bool,
-    assistant_active: bool,
     prefer_incoming: bool,
     prefer_music: bool,
 }
 
 struct StepGuards {
-    in_call: bool,
     due: bool,
     blocked_host: bool,
     defer_tick: bool,
@@ -416,16 +358,14 @@ impl LoopSchedule {
             incoming_run: 0,
             incoming_due: 0,
             host_due: 0,
-            waiting_host: None,
             host_open: true,
-            assistant_active: false,
             prefer_incoming: true,
             prefer_music: true,
         }
     }
 
     fn should_defer_tick(&self, host_rx: &mpsc::Receiver<HostCommand>, blocked_host: bool) -> bool {
-        blocked_host && (self.waiting_host.is_some() || !host_rx.is_empty())
+        blocked_host && !host_rx.is_empty()
     }
 
     fn step<W: Sender>(
@@ -434,21 +374,11 @@ impl LoopSchedule {
         plugin_deadline: Option<Instant>,
         modules_due: Option<Instant>,
     ) -> StepGuards {
-        let in_call = session.calls.owns_audio();
-        // A delayed INIT may need a Tick to unblock the call FIFO itself.
-        let waiting_prompt = in_call
-            && matches!(
-                session.prompt,
-                Prompt::CallPending | Prompt::Buffered { .. }
-            );
         let poll_host = self.host_open
             && session.up
-            && (self.waiting_host.is_none() || modules_due.is_none())
-            && !session.calls.pending()
-            && !waiting_prompt
-            && !(in_call && session.writes.tts_end.is_some())
+            && modules_due.is_none()
+            && session.audio_ready()
             && session.writes.greeting.is_none()
-            && session.writes.audio.is_none()
             && session.writes.module.is_none();
         // Count only inputs processed while the timer is due. Traffic before
         // the deadline must not use up the budget for a queued STOP or cancel.
@@ -459,10 +389,13 @@ impl LoopSchedule {
         }
         // A queued host cancellation is still ahead of Tick while the
         // preceding FIFO write is pending. Its completion wakes this loop.
-        let blocked_host =
-            !poll_host && !waiting_prompt && session.up && self.host_due < INPUT_QUOTA;
+        let blocked_host = !poll_host
+            && !matches!(session.prompt, Prompt::Waiting)
+            && session.up
+            && modules_due.is_none()
+            && self.host_due < INPUT_QUOTA;
         let defer_tick = self.should_defer_tick(&session.host_rx, blocked_host);
-        let host_waiting = self.waiting_host.is_some() || !session.host_rx.is_empty();
+        let host_waiting = !session.host_rx.is_empty();
         // Continuous HU input must yield to outgoing feeds. A queued host
         // command or due Tick has its own STOP budget above and stays first.
         let yield_input = self.incoming_run == INPUT_QUOTA
@@ -472,7 +405,6 @@ impl LoopSchedule {
             self.incoming_run = 0;
         }
         StepGuards {
-            in_call,
             due,
             blocked_host,
             defer_tick,
@@ -480,10 +412,9 @@ impl LoopSchedule {
             allow_incoming: !yield_input && (defer_tick || self.incoming_due < INPUT_QUOTA),
             allow_host: poll_host && self.host_due < INPUT_QUOTA,
             allow_video: session.writes.idr.is_none(),
-            allow_music: !in_call && session.writes.media.is_none(),
-            allow_navi: !in_call
-                && session.writes.tts_end.is_none()
-                && !matches!(session.prompt, Prompt::Buffered { .. }),
+            allow_music: !session.audio.in_call() && session.writes.media.is_none(),
+            allow_navi: (session.audio.permits_navi() || session.audio.finishing())
+                && session.audio_ready(),
         }
     }
 
@@ -549,20 +480,6 @@ async fn recv_incoming<S: Stream>(
         incoming.next().await
     } else {
         std::future::pending().await
-    }
-}
-
-async fn recv_host(
-    waiting: &mut Option<HostCommand>,
-    rx: &mut mpsc::Receiver<HostCommand>,
-    allowed: bool,
-) -> Option<HostCommand> {
-    if !allowed {
-        return std::future::pending().await;
-    }
-    match waiting.take() {
-        Some(command) => Some(command),
-        None => rx.recv().await,
     }
 }
 

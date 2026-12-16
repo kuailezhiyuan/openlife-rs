@@ -125,7 +125,10 @@ async fn ready_waits_for_the_whole_initial_report_and_releases_queued_commands_i
     host.connect(frame::OUTER_HEAD, |mut car, session| async move {
         session.try_send(Navigation(RouteStarted(ROUTE))).unwrap();
         session
-            .try_send(Call(CallCommand::Start { microphone: false }))
+            .try_send(Call(CallCommand::Start {
+                muted: false,
+                microphone: false,
+            }))
             .unwrap();
         car.greet(2).await;
         tokio::time::advance(Duration::from_millis(500)).await;
@@ -199,14 +202,18 @@ async fn clones_share_eight_ordered_slots_for_turns_module_changes_and_audio() {
             for distance in (1..=7).rev() {
                 other.try_send(change(distance)).unwrap();
             }
-            let Err(TrySendError::Full(stop)) =
-                session.try_send(Call(CallCommand::Start { microphone: false }))
-            else {
+            let Err(TrySendError::Full(stop)) = session.try_send(Call(CallCommand::Start {
+                muted: false,
+                microphone: false,
+            })) else {
                 panic!("call shares the full navigation queue");
             };
             assert!(matches!(
                 stop,
-                Call(CallCommand::Start { microphone: false })
+                Call(CallCommand::Start {
+                    muted: false,
+                    microphone: false
+                })
             ));
             assert!(other.send(change(99)).now_or_never().is_none());
             let retry = session.send(stop);
@@ -219,6 +226,11 @@ async fn clones_share_eight_ordered_slots_for_turns_module_changes_and_audio() {
             }
             car.expect(NAVI_TTS_INIT).await;
             other.send(Navigation(RouteEnded(ROUTE))).await.unwrap();
+            let end = NextTurn::decode_time(&car.expect(NEXT_TURN).await.body).unwrap();
+            assert_eq!((end.action, end.next_turn), (3, 24));
+            assert!(end.road_name.is_empty());
+            assert_eq!((end.total_distance, end.remaining_distance), (0, 0));
+            assert_eq!(end.detail, TurnDetail::TimeSeconds(0));
             module(&mut car, proto::NAVI_IDLE).await;
         })
         .await;
@@ -357,15 +369,18 @@ async fn sustained_input_yields_one_command_per_eight_frames() {
 struct TimedTurn(Option<std::time::Instant>);
 
 impl SessionBehavior for TimedTurn {
+    fn audio_profile(&self) -> crate::AudioProfile {
+        crate::AudioProfile {
+            assistant: crate::AssistantMode::VrHalfDuplex,
+            ..Default::default()
+        }
+    }
+
     fn subscriptions(&self) -> Subscriptions {
         Subscriptions {
             navigation: true,
             media: false,
         }
-    }
-
-    fn assistant(&mut self, _: crate::AssistantCommand) -> Vec<crate::AudioCommand> {
-        vec![crate::AudioCommand::VrStop]
     }
 
     fn on_event(&mut self, now: std::time::Instant, event: SessionEvent) -> Vec<SessionAction> {
@@ -475,18 +490,30 @@ async fn queued_route_end_precedes_tick_while_vr_write_is_pending() {
         let info = gated_info(&mut car, &mut gates).await;
         confirm_info(&mut car, info).await;
         start(&mut car).await;
-        watched
-            .handle()
-            .try_send(HostCommand::Assistant(crate::AssistantCommand::End))
+        let session = watched.handle();
+        session
+            .try_send(HostCommand::Assistant(crate::AssistantCommand::Start {
+                microphone: false,
+            }))
             .unwrap();
-        car.expect(VR_STOP).await;
+        session
+            .try_send(HostCommand::Assistant(crate::AssistantCommand::Reply))
+            .unwrap();
+        session
+            .try_send(HostCommand::Assistant(crate::AssistantCommand::Data {
+                timestamp_ms: 0,
+                data: vec![1, 2],
+            }))
+            .unwrap();
+        car.expect(MODULE_STATUS).await;
+        gates.recv().await.unwrap().send(Ok(())).unwrap();
+        car.expect(VR_INIT).await;
         let pending = gates.recv().await.unwrap();
-        watched
-            .handle()
-            .try_send(Navigation(RouteEnded(ROUTE)))
-            .unwrap();
+        session.try_send(Navigation(RouteEnded(ROUTE))).unwrap();
         car.expect_silence(Duration::from_millis(101)).await;
         pending.send(Ok(())).unwrap();
+        car.expect(VR_DATA).await;
+        gates.recv().await.unwrap().send(Ok(())).unwrap();
         module(&mut car, proto::NAVI_IDLE).await;
         gates.recv().await.unwrap().send(Ok(())).unwrap();
     };
