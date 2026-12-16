@@ -2,13 +2,6 @@ use super::super::transport::{confirm_info, gated_info, Gated};
 use super::*;
 use crate::{AssistantMode::*, AssistantState, CallCommand, HostCommand::Call};
 
-fn pcm() -> AssistantCommand {
-    Data {
-        timestamp_ms: 20,
-        data: vec![2, 3],
-    }
-}
-
 #[tokio::test(start_paused = true)]
 async fn duplex_directions_and_segments_change_independently() {
     let host = &Host::with_assistant_mode(VrFullDuplex);
@@ -300,11 +293,22 @@ async fn malformed_pcm_is_dropped_without_breaking_the_turn() {
                     timestamp_ms: 3,
                     data: vec![0; frame::max_body(channel) as usize + 2],
                 },
-                pcm(),
-                End,
             ] {
                 session.send(Assistant(command)).await.unwrap();
             }
+            car.expect_silence(Duration::from_millis(20)).await;
+            assert!(
+                !host
+                    .turns
+                    .lock()
+                    .unwrap()
+                    .last()
+                    .unwrap()
+                    .unwrap()
+                    .reply_active
+            );
+            session.send(Assistant(pcm())).await.unwrap();
+            session.send(Assistant(End)).await.unwrap();
             if tts {
                 assert_eq!(
                     car.expect(NAVI_TTS_INIT).await.body,

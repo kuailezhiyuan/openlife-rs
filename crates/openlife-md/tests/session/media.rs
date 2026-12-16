@@ -273,8 +273,6 @@ async fn the_assistant_discards_stale_prompts_and_new_prompts_precede_music() {
             .await
             .unwrap();
         session.send(Assistant(Reply)).await.unwrap();
-        car.expect(MODULE_STATUS).await;
-        car.expect(VR_INIT).await;
         panel.sink.navi(Navi::Pcm {
             timestamp_ms: 0,
             data: vec![9, 9],
@@ -289,6 +287,8 @@ async fn the_assistant_discards_stale_prompts_and_new_prompts_precede_music() {
                 .unwrap();
         }
         session.send(Assistant(End)).await.unwrap();
+        car.expect(MODULE_STATUS).await;
+        car.expect(VR_INIT).await;
         for t in [0, 20, 40] {
             assert_eq!(car.expect(VR_DATA).await.timestamp_ms, Some(t));
         }

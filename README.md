@@ -134,7 +134,10 @@ the `AudioProfile` returned by `SessionBehavior::audio_profile()` (default
   resuming capture stops playback. `VrFullDuplex` controls both directions
   independently at the protocol level, without guaranteeing real-device full
   duplex (the head unit may still mute playback while recording).
-- `Reply` selects 16 kHz mono PCM16LE. In `TtsHalfDuplex`, `ReplyAt { rate }`
+- `Reply` selects 16 kHz mono PCM16LE. In `VrHalfDuplex`, it closes an
+  active microphone immediately. Only the first valid PCM packet opens Ch5
+  and sets `reply_active` after the write completes. Empty replies send
+  neither `VR_INIT` nor `VR_STOP`. In `TtsHalfDuplex`, `ReplyAt { rate }`
   selects another sample rate for a segment. Send `Data { timestamp_ms, data }`
   with timestamps relative to the reply. The first TTS packet opens Ch4.
   During a segment, 700 ms of silence after the last confirmed write closes

@@ -33,12 +33,20 @@ pub struct AssistantState {
     pub reply_active: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Playback {
+    Idle,
+    AwaitingVrPcm,
+    Vr,
+    // A TTS segment survives the player's idle timeout.
+    Tts(u32),
+}
+
 pub(super) struct Turn {
     profile: AudioProfile,
     listening: bool,
     pub(super) finishing: bool,
-    // A TTS segment survives the player's idle timeout.
-    rate: Option<u32>,
+    playback: Playback,
 }
 
 impl Turn {
@@ -47,13 +55,15 @@ impl Turn {
             profile,
             listening: false,
             finishing: false,
-            rate: None,
+            playback: Playback::Idle,
         }
     }
 
     pub fn tts_rate(&self) -> Option<u32> {
-        self.rate
-            .filter(|_| self.profile.assistant == TtsHalfDuplex)
+        match self.playback {
+            Playback::Tts(rate) => Some(rate),
+            _ => None,
+        }
     }
 
     pub fn state(&self, playing: bool) -> AssistantState {
@@ -63,7 +73,7 @@ impl Turn {
             reply_active: if self.profile.assistant == TtsHalfDuplex {
                 playing
             } else {
-                self.rate.is_some()
+                self.playback == Playback::Vr
             },
         }
     }
@@ -82,7 +92,6 @@ impl Turn {
             _ => None,
         };
         let before = self.state(playing);
-        let running = ReportVrModule(Running);
         let idle = ReportVrModule(Idle);
         // A continuation may race the final timer. While still held, Start
         // reuses this turn. After expiry the session creates a fresh one.
@@ -96,21 +105,19 @@ impl Turn {
         match command {
             Microphone(true) if !self.listening => {
                 self.finishing = false;
-                if mode == VrHalfDuplex && self.rate.take().is_some() {
-                    steps.push_back(VrStop);
-                    if self.profile.restart_vr_before_listen {
-                        steps.extend([idle, running]);
+                if mode == VrHalfDuplex && self.playback != Playback::Idle {
+                    self.stop_vr(steps);
+                    if vr_running && self.profile.restart_vr_before_listen {
+                        steps.extend([idle, ReportVrModule(Running)]);
                     }
-                } else {
-                    if mode == TtsHalfDuplex {
-                        self.rate = None;
-                        if playing {
-                            steps.push_back(TtsEnd);
-                        }
+                } else if mode == TtsHalfDuplex {
+                    self.playback = Playback::Idle;
+                    if playing {
+                        steps.push_back(TtsEnd);
                     }
-                    if !vr_running {
-                        steps.push_back(running);
-                    }
+                }
+                if !vr_running {
+                    steps.push_back(ReportVrModule(Running));
                 }
                 steps.push_back(MicStart);
                 self.listening = true;
@@ -139,7 +146,7 @@ impl Turn {
                     16_000
                 };
                 self.finishing = false;
-                self.rate = Some(rate);
+                self.playback = Playback::Tts(rate);
                 if let Some(previous) = tail_rate {
                     if previous == rate {
                         steps.push_back(HoldTts { tail_rate: None });
@@ -148,23 +155,19 @@ impl Turn {
                     steps.push_back(TtsEnd);
                 }
             }
-            Reply if self.rate.is_none() => {
-                if !vr_running {
-                    steps.push_back(running);
-                }
-                if mode == VrHalfDuplex
-                    && (self.listening || self.profile.close_mic_before_direct_reply)
-                {
+            Reply if mode == VrHalfDuplex && self.playback == Playback::Idle => {
+                if self.listening {
                     steps.push_back(MicEnd);
                     self.listening = false;
                 }
-                self.rate = Some(16_000);
-                steps.push_back(VrInit {
-                    rate: 16_000,
-                    channels: 1,
-                });
+                self.playback = Playback::AwaitingVrPcm;
             }
-            Data { timestamp_ms, data } if self.rate.is_some() || tail_rate.is_some() => {
+            Reply if mode == VrFullDuplex && self.playback == Playback::Idle => {
+                self.start_vr(vr_running, steps);
+            }
+            Data { timestamp_ms, data }
+                if self.playback != Playback::Idle || tail_rate.is_some() =>
+            {
                 let channel = if mode == TtsHalfDuplex {
                     frame::TTS
                 } else {
@@ -180,7 +183,9 @@ impl Turn {
                 }
                 if mode == TtsHalfDuplex {
                     self.finishing = false;
-                    self.rate = self.rate.or(tail_rate);
+                    if let Some(rate) = tail_rate {
+                        self.playback = Playback::Tts(rate);
+                    }
                     if !playing {
                         steps.push_back(TtsInit);
                     }
@@ -188,13 +193,17 @@ impl Turn {
                     if !playing {
                         steps.push_back(AssistantChanged(Some(self.state(true))));
                     }
-                } else {
-                    steps.push_back(VrData { timestamp_ms, data });
+                    return;
                 }
-                return;
+                if self.playback == Playback::AwaitingVrPcm {
+                    self.start_vr(vr_running, steps);
+                }
+                steps.push_back(VrData { timestamp_ms, data });
             }
             ReplyEnded | Finish if mode == TtsHalfDuplex => {
-                if let Some(rate) = self.rate.take().filter(|_| playing) {
+                let rate = self.tts_rate();
+                self.playback = Playback::Idle;
+                if let Some(rate) = rate.filter(|_| playing) {
                     steps.push_back(HoldTts {
                         tail_rate: Some(rate),
                     });
@@ -202,9 +211,9 @@ impl Turn {
                 self.finishing |= command == Finish;
                 return;
             }
-            ReplyEnded if self.rate.take().is_some() => {
-                steps.push_back(VrStop);
-                if mode == VrHalfDuplex {
+            ReplyEnded if self.playback != Playback::Idle => {
+                self.stop_vr(steps);
+                if mode == VrHalfDuplex && vr_running {
                     steps.extend([idle, VoiceReleased]);
                 }
             }
@@ -216,10 +225,32 @@ impl Turn {
         }
     }
 
+    fn start_vr(&mut self, vr_running: bool, steps: &mut VecDeque<AudioStep>) {
+        if !vr_running {
+            steps.push_back(ReportVrModule(Running));
+            if self.profile.assistant == VrHalfDuplex && self.profile.close_mic_before_direct_reply
+            {
+                steps.push_back(MicEnd);
+            }
+        }
+        steps.push_back(VrInit {
+            rate: 16_000,
+            channels: 1,
+        });
+        self.playback = Playback::Vr;
+    }
+
+    fn stop_vr(&mut self, steps: &mut VecDeque<AudioStep>) {
+        if self.playback == Playback::Vr {
+            steps.push_back(VrStop);
+        }
+        self.playback = Playback::Idle;
+    }
+
     pub fn end(self, vr_running: bool, playing: bool, steps: &mut VecDeque<AudioStep>) {
         if playing {
             steps.push_back(TtsEnd);
-        } else if self.rate.is_some() && self.profile.assistant != TtsHalfDuplex {
+        } else if self.playback == Playback::Vr {
             steps.push_back(VrStop);
         }
         if self.listening {

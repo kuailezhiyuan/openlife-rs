@@ -40,6 +40,7 @@ async fn init_from_connected_waits_for_md_info_and_capture_follows_playback_in_f
         ..Host::default()
     };
     let (tx, mut gates) = mpsc::channel(1);
+    let host = &host;
     host.connect_with(
         65536,
         |pipe| Gated(pipe, tx),
@@ -55,7 +56,28 @@ async fn init_from_connected_waits_for_md_info_and_capture_follows_playback_in_f
             session.try_send(Assistant(Microphone(true))).unwrap();
             car.expect_silence(Duration::from_millis(50)).await;
             vr.send(Ok(())).unwrap();
+            car.expect(VR_DATA).await;
+            assert!(
+                !host
+                    .turns
+                    .lock()
+                    .unwrap()
+                    .last()
+                    .unwrap()
+                    .unwrap()
+                    .reply_active
+            );
+            gates.recv().await.unwrap().send(Ok(())).unwrap();
             car.expect(VR_STOP).await;
+            assert!(
+                host.turns
+                    .lock()
+                    .unwrap()
+                    .last()
+                    .unwrap()
+                    .unwrap()
+                    .reply_active
+            );
             gates.recv().await.unwrap().send(Ok(())).unwrap();
             car.expect(MIC_RECOG_START).await;
             gates.recv().await.unwrap().send(Ok(())).unwrap();
@@ -200,6 +222,7 @@ async fn pending_vr_writes_keep_input_heartbeat_and_disconnect_live() {
                 .try_send(Assistant(Start { microphone: false }))
                 .unwrap();
             session.try_send(Assistant(Reply)).unwrap();
+            session.try_send(Assistant(pcm())).unwrap();
             car.expect(MODULE_STATUS).await;
             gates.recv().await.unwrap().send(Ok(())).unwrap();
             car.expect(VR_INIT).await;
@@ -211,6 +234,8 @@ async fn pending_vr_writes_keep_input_heartbeat_and_disconnect_live() {
             car.expect(VIDEO_HEARTBEAT).await;
 
             init.send(Ok(())).unwrap();
+            car.expect(VR_DATA).await;
+            gates.recv().await.unwrap().send(Ok(())).unwrap();
             car.expect(VR_STOP).await;
             let stop = gates.recv().await.unwrap();
             drop(car);
@@ -293,6 +318,7 @@ async fn assistant_batch_waits_for_each_write_before_switching_channels_or_reope
             for command in [
                 Start { microphone: false },
                 Reply,
+                pcm(),
                 Microphone(true),
                 End,
                 Start { microphone: true },
@@ -304,6 +330,7 @@ async fn assistant_batch_waits_for_each_write_before_switching_channels_or_reope
                 MODULE_STATUS,
                 MIC_RECORD_END,
                 VR_INIT,
+                VR_DATA,
                 VR_STOP,
                 MODULE_STATUS,
                 MODULE_STATUS,

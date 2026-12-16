@@ -227,7 +227,7 @@ async fn run_example() -> anyhow::Result<()> {
    - **`Outlet::sink()`**：用于推入高频媒体与状态流——`video`/`submit_video`（默认 8 帧，优先保留关键帧）、`media`（28 帧 + 2 个控制预留槽，防止 `Format`/`Ended` 被满队列 PCM 挤掉）、`navi`（8 帧 + 2 个控制预留槽，支持通过 `Navi::Format` 切换采样率，本地写入确认后空闲 `700 ms` 自动发 `NAVI_TTS_END`）、`playing`（8 帧，封面限制 `MAX_ARTWORK` = 30 KiB）以及 `stream(bool)`（切换视频源时清理待发帧并推进代次）。
 3. **语音与通话控制**由宿主发送意图，OpenLife 负责通道写序。回调仅表示本地写入完成，不承诺真机全双工，车机实际放音行为仍以实测为准。
    - 助手与非静音通话在开始时从 `SessionBehavior::audio_profile()` 读取并冻结本轮/本通配置；`ProfileBehavior` 可通过 `.with_audio_config(|audio| ...)` 闭包覆盖 `AudioProfile`，仅作用于后续新轮次或新通话，不影响进行中的会话。
-   - 用 `HostCommand::Assistant` 发送 `Start { microphone }` 开启一轮，随后用 `Microphone(bool)` 控制收音。用 `Reply`（16 kHz 单声道 PCM16LE）或 `TtsHalfDuplex` 下的 `ReplyAt { rate }` 指定回复格式，再发送 `Data { timestamp_ms, data }`。两种半双工模式在回复前关麦，恢复收音前停止回复。`VrFullDuplex` 允许独立控制录放，车机仍可能在录音时静音。
+   - 用 `HostCommand::Assistant` 发送 `Start { microphone }` 开启一轮，随后用 `Microphone(bool)` 控制收音。用 `Reply`（16 kHz 单声道 PCM16LE）或 `TtsHalfDuplex` 下的 `ReplyAt { rate }` 指定回复格式，再发送 `Data { timestamp_ms, data }`。两种半双工模式在回复前关麦，恢复收音前停止回复。`VrHalfDuplex` 收到 `Reply` 即关闭已开启的麦克风，首包有效 PCM 到达才发 `VR_INIT`，首包写完后才报告 `reply_active=true`。空回复不发 `VR_INIT` 或 `VR_STOP`。`VrFullDuplex` 允许独立控制录放，车机仍可能在录音时静音。
    - Ch4 收到首帧才开启。段内最后一帧本地写入确认后静默 700 ms，播放器自动关闭。后续数据可按原采样率重开，也可先用 `ReplyAt` 换采样率或用 `Reply` 恢复 16 kHz。
    - 中间段结束发 `ReplyEnded`，末段自然结束发 `Finish`。OpenLife 会将已打开的 Ch4 播放器保留 1500 ms，没有播放器则立即收尾。要立即取消可发 `End`。收尾写入完成后通过 `assistant_changed(None)` 通知宿主。
    - `Finish` 入队后即可投递新导航。若要再次收音或回复，发 `Start { microphone }`，再按需发 `Reply` 或 `ReplyAt` 和 `Data`。同采样率的回复可以复用播放器。导航、录音和非静音通话都能打断等待。

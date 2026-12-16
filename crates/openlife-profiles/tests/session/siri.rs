@@ -145,6 +145,59 @@ async fn start(hu: &mut DuplexStream) {
     assert!(expect(hu, MIC_RECOG_START).await.is_empty());
 }
 
+fn sample() -> openlife_md::AssistantCommand {
+    Data {
+        timestamp_ms: 0,
+        data: vec![1, 2],
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn honda_empty_replies_never_open_or_stop_the_player() {
+    replay("20772104", |mut hu, session, host| async move {
+        for cmd in [
+            Start { microphone: false },
+            Reply,
+            End,
+            Start { microphone: true },
+            Reply,
+            ReplyEnded,
+            End,
+        ] {
+            session.try_send(Assistant(cmd)).unwrap();
+        }
+        start(&mut hu).await;
+        expect(&mut hu, MIC_RECORD_END).await;
+        status(&mut hu, 0).await;
+        sync_input(&mut hu).await;
+        assert_eq!(*host.releases.lock().unwrap(), 1);
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn honda_can_listen_again_before_the_first_reply_packet() {
+    replay("20772104", |mut hu, session, _| async move {
+        for cmd in [
+            Start { microphone: true },
+            Reply,
+            Microphone(true),
+            sample(),
+            End,
+        ] {
+            session.try_send(Assistant(cmd)).unwrap();
+        }
+        start(&mut hu).await;
+        expect(&mut hu, MIC_RECORD_END).await;
+        status(&mut hu, 0).await;
+        start(&mut hu).await;
+        expect(&mut hu, MIC_RECORD_END).await;
+        status(&mut hu, 0).await;
+        sync_input(&mut hu).await;
+    })
+    .await;
+}
+
 async fn reply(hu: &mut DuplexStream) {
     assert!(expect(hu, MIC_RECORD_END).await.is_empty());
     assert_eq!(expect(hu, VR_INIT).await, proto::media_init(16_000, 1));
@@ -166,9 +219,7 @@ async fn default_ch5_reply_waits_for_mic_end_and_stop_without_opening_navigation
         mic_block(&mut hu, &[1, 2]).await;
         assert_eq!(*host.mic.lock().unwrap(), [1, 2]);
         session.try_send(Assistant(Reply)).unwrap();
-        reply(&mut hu).await;
-        // The second captured turn saw VR=0 while the reply was still playing.
-        send(&mut hu, HU_MODULE_CONTROL, &[8, 4, 16, 0]).await;
+        expect(&mut hu, MIC_RECORD_END).await;
         mic_block(&mut hu, &[3, 4]).await;
         assert_eq!(*host.mic.lock().unwrap(), [1, 2]);
         for timestamp_ms in [0, 20] {
@@ -179,7 +230,8 @@ async fn default_ch5_reply_waits_for_mic_end_and_stop_without_opening_navigation
                 }))
                 .unwrap();
         }
-        session.try_send(Assistant(End)).unwrap();
+        assert_eq!(expect(&mut hu, VR_INIT).await, proto::media_init(16_000, 1));
+        send(&mut hu, HU_MODULE_CONTROL, &[8, 4, 16, 0]).await;
         for timestamp in [0, 20] {
             let chunk = frame::read_chunk(&mut hu).await.unwrap().unwrap();
             assert_eq!(chunk.channel, 5);
@@ -188,6 +240,7 @@ async fn default_ch5_reply_waits_for_mic_end_and_stop_without_opening_navigation
             assert_eq!(packet.timestamp_ms, Some(timestamp));
             assert_eq!(packet.body, [55; 640]);
         }
+        session.try_send(Assistant(End)).unwrap();
         stop(&mut hu).await;
     })
     .await;
@@ -237,7 +290,9 @@ async fn late_honda_identification_applies_to_the_next_assistant_turn() {
         identify(&mut hu, "20772104").await;
 
         session.try_send(Assistant(Reply)).unwrap();
+        session.try_send(Assistant(sample())).unwrap();
         reply(&mut hu).await;
+        expect(&mut hu, VR_DATA).await;
         session.try_send(Assistant(Microphone(true))).unwrap();
         expect(&mut hu, VR_STOP).await;
         expect(&mut hu, MIC_RECOG_START).await;
@@ -249,8 +304,10 @@ async fn late_honda_identification_applies_to_the_next_assistant_turn() {
             .try_send(Assistant(Start { microphone: false }))
             .unwrap();
         session.try_send(Assistant(Reply)).unwrap();
+        session.try_send(Assistant(sample())).unwrap();
         status(&mut hu, 1).await;
         reply(&mut hu).await;
+        expect(&mut hu, VR_DATA).await;
         session.try_send(Assistant(End)).unwrap();
         stop(&mut hu).await;
     })
@@ -269,17 +326,21 @@ async fn generic_assistant_and_calls_stay_independent() {
                     for intent in [
                         Start { microphone: false },
                         Reply,
+                        sample(),
                         Microphone(true),
                         Reply,
+                        sample(),
                         End,
                     ] {
                         session.try_send(Assistant(intent)).unwrap();
                     }
                     status(&mut hu, 1).await;
                     assert_eq!(expect(&mut hu, VR_INIT).await, proto::media_init(16000, 1));
+                    expect(&mut hu, VR_DATA).await;
                     expect(&mut hu, VR_STOP).await;
                     expect(&mut hu, MIC_RECOG_START).await;
                     reply(&mut hu).await;
+                    expect(&mut hu, VR_DATA).await;
                     stop(&mut hu).await;
                 }
                 session
@@ -311,8 +372,10 @@ async fn after_cancellation_late_reply_pcm_is_discarded_and_calls_remain_duplex(
                 .try_send(Assistant(Start { microphone: false }))
                 .unwrap();
             session.try_send(Assistant(Reply)).unwrap();
+            session.try_send(Assistant(sample())).unwrap();
             status(&mut hu, 1).await;
             reply(&mut hu).await;
+            expect(&mut hu, VR_DATA).await;
             session.try_send(Assistant(End)).unwrap();
             session
                 .try_send(Assistant(Data {
@@ -353,16 +416,19 @@ async fn changing_assistant_mode_mid_reply_only_affects_the_next_turn() {
             .await
             .unwrap();
         session.send(Assistant(Reply)).await.unwrap();
+        session.send(Assistant(sample())).await.unwrap();
         status(&mut hu, 1).await;
         reply(&mut hu).await;
+        expect(&mut hu, VR_DATA).await;
 
         host.audio.lock().unwrap().assistant = Some(openlife_md::AssistantMode::VrFullDuplex);
-        for cmd in [Microphone(true), Reply, ReplyEnded, End] {
+        for cmd in [Microphone(true), Reply, sample(), ReplyEnded, End] {
             session.send(Assistant(cmd)).await.unwrap();
         }
         stop(&mut hu).await;
         start(&mut hu).await;
         reply(&mut hu).await;
+        expect(&mut hu, VR_DATA).await;
         stop(&mut hu).await;
 
         for cmd in [Start { microphone: true }, Reply, End] {

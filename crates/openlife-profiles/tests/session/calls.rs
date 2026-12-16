@@ -95,9 +95,17 @@ async fn media_call_retires_siri_then_waits_for_real_capture_demand() {
                 .send(Assistant(AssistantCommand::Reply))
                 .await
                 .unwrap();
+            session
+                .send(Assistant(AssistantCommand::Data {
+                    timestamp_ms: 0,
+                    data: vec![1, 2],
+                }))
+                .await
+                .unwrap();
             status(&mut hu, proto::VR_MODULE, 1).await;
             expect(&mut hu, MIC_RECORD_END).await;
             expect(&mut hu, VR_INIT).await;
+            expect(&mut hu, VR_DATA).await;
             session
                 .send(Call(Start {
                     muted: false,

@@ -112,8 +112,8 @@ CarLife 车机在握手阶段会发送 `HU_INFO` 与 `HU_STATISTIC_INFO`。由�
 | `hud` | `Option<Hud>` | `None` | `Some(1s, 2s)` | `tts_requires_navi()`, `on_event()`, `next_deadline()` | 启用 HUD 协调：首次 `SHOW` 前补一次 `NAVI=1`；同向同路名且距离未反增 ≥40 m 时按 `update_interval` (1s) 合并；无更新时按 `keepalive_interval` (2s) 周期 `UPDATE` 保活；`TurnPending` 保留屏幕显示但暂停刷新；路线结束立即 `action=3 → NAVI=2`，Ch4 播完不再补 `0`；路名按 24 显示格 / 14 码点 / 31 字节裁剪补空格，空路名补中文 |
 | `audio.assistant` | `AssistantMode` | `VrHalfDuplex` | 继承默认 | `audio_profile()` | 显式助手轮次在 `AssistantCommand::Start { microphone }` 时冻结模式；宿主可通过 `ProfileBehavior::with_audio_config` 覆盖，仅对后续新轮次生效（不承诺真机全双工） |
 | `audio.call` | `CallMode` | `DownlinkOnly` | 继承默认 | `audio_profile()` | 非静音 `CallCommand::Start { microphone, muted: false }` 冻结该模式；宿主同样可通过 `ProfileBehavior::with_audio_config` 覆盖，`muted: true` 固定走 `CallMode::Muted` |
-| `audio.close_mic_before_direct_reply` | `bool` | `false` | `true` | `audio_profile()` | `VrHalfDuplex` 直接回复前先发 `MIC_RECORD_END` 再发 `VR_INIT`，保留本田 Ch5 半双工包序 |
-| `audio.restart_vr_before_listen` | `bool` | `false` | `true` | `audio_profile()` | `VrHalfDuplex` 从回复切回收音时在 `VR_STOP` 后补发 `VR=0 → VR=1` 再发 `MIC_RECOG_START`，保留本田 Ch5 半双工包序 |
+| `audio.close_mic_before_direct_reply` | `bool` | `false` | `true` | `audio_profile()` | `VrHalfDuplex` 未开麦直接回复时，首包有效 PCM 触发 `VR=1 → MIC_RECORD_END → VR_INIT → VR_DATA`。已开麦则在 `Reply` 时关麦，首包到达后直接初始化并播放 |
+| `audio.restart_vr_before_listen` | `bool` | `false` | `true` | `audio_profile()` | `VrHalfDuplex` 从回复切回收音时，已开播放器先发 `VR_STOP`，仍占用 VR 时补发 `VR=0 → VR=1` 再发 `MIC_RECOG_START`，保留本田 Ch5 半双工包序 |
 | `vr_start_as_voice_key` | `bool` | `false` | `true` | `module_command()`, `accept_module_command()`, `accept_input()`, `vr_running_reported()` | 将 Ch1 `VR=1` 映射为 `Command::Siri`，并启用 1500 ms VR 回声抑制与 500 ms 语音键跨通道防抖 |
 | `bluetooth_music`（运行态） | `bool` | 初始 `false` | 可由 `.with_bluetooth_music()` 或 `AUDIO_TRANSMISSION_MODE=1` 置 `true` | `feature_configs()`, `carlife_music()` | 与 `20772104` 组合时关闭 CarLife 音乐通道：初始/控制 `MUSIC` 均回 `0` 且不发 `Play`/`Pause`，Ch3 静音；Ch6 播放硬键与歌曲元数据订阅不受影响 |
 

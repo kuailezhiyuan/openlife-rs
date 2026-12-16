@@ -13,6 +13,13 @@ use std::io::ErrorKind;
 use tokio::io::AsyncReadExt;
 use tokio::sync::mpsc::error::TrySendError;
 
+fn pcm() -> AssistantCommand {
+    Data {
+        timestamp_ms: 20,
+        data: vec![2, 3],
+    }
+}
+
 struct TestBehavior {
     standard: StandardBehavior,
     profile: Arc<Mutex<AudioProfile>>,
@@ -73,6 +80,7 @@ impl Delegate for Host {
                 .try_send(Assistant(Start { microphone: false }))
                 .unwrap();
             session.try_send(Assistant(Reply)).unwrap();
+            session.try_send(Assistant(pcm())).unwrap();
         }
         *self.audio.lock().unwrap() = Some(session);
     }
@@ -211,7 +219,10 @@ async fn mic_end_leaves_the_vr_module_running_during_a_half_duplex_reply() {
             car.expect(MIC_RECOG_START).await;
             audio.try_send(Assistant(Reply)).unwrap();
             car.expect(MIC_RECORD_END).await;
+            car.expect_silence(Duration::from_millis(20)).await;
+            audio.try_send(Assistant(pcm())).unwrap();
             assert_eq!(car.expect(VR_INIT).await.body, proto::media_init(16_000, 1));
+            car.expect(VR_DATA).await;
             mic_block(&mut car, &[1, 2]).await;
             assert!(mic.heard.lock().unwrap().is_empty());
             audio.try_send(Assistant(End)).unwrap();
@@ -235,8 +246,10 @@ async fn a_full_pcm_queue_returns_stop_for_ordered_retry() {
                 .await
                 .unwrap();
             audio.send(Assistant(Reply)).await.unwrap();
+            audio.send(Assistant(pcm())).await.unwrap();
             car.expect(MODULE_STATUS).await;
             car.expect(VR_INIT).await;
+            car.expect(VR_DATA).await;
             for i in 0..8 {
                 audio
                     .try_send(Assistant(Data {

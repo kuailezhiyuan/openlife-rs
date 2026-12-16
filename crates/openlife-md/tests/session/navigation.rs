@@ -487,6 +487,12 @@ async fn queued_route_end_precedes_tick_while_vr_write_is_pending() {
         session
             .try_send(HostCommand::Assistant(crate::AssistantCommand::Reply))
             .unwrap();
+        session
+            .try_send(HostCommand::Assistant(crate::AssistantCommand::Data {
+                timestamp_ms: 0,
+                data: vec![1, 2],
+            }))
+            .unwrap();
         car.expect(MODULE_STATUS).await;
         gates.recv().await.unwrap().send(Ok(())).unwrap();
         car.expect(VR_INIT).await;
@@ -494,6 +500,8 @@ async fn queued_route_end_precedes_tick_while_vr_write_is_pending() {
         session.try_send(Navigation(RouteEnded(ROUTE))).unwrap();
         car.expect_silence(Duration::from_millis(101)).await;
         pending.send(Ok(())).unwrap();
+        car.expect(VR_DATA).await;
+        gates.recv().await.unwrap().send(Ok(())).unwrap();
         module(&mut car, proto::NAVI_IDLE).await;
         gates.recv().await.unwrap().send(Ok(())).unwrap();
     };
