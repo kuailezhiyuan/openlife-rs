@@ -22,6 +22,8 @@ pub const fn hu_20772104() -> Profile {
     // The Siri handoff from capture to Ch5 playback is a local adaptation.
     profile.audio.close_mic_before_direct_reply = true;
     profile.audio.restart_vr_before_listen = true;
+    // CarWith reports idle before VR_AUDIO_STOP on completed replies.
+    profile.audio.idle_before_vr_stop = true;
     profile.vr_start_as_voice_key = true;
     // HeadSwap DupDownFilter.kt AUTO_WINDOW_MS covers same-point DOWN, DOWN, UP (h725/h864).
     profile.duplicate_down_window = Some(Duration::from_millis(150));
@@ -29,7 +31,7 @@ pub const fn hu_20772104() -> Profile {
     // once per second and repeats unchanged guidance after two seconds.
     profile.hud = Some(Hud {
         update_interval: Duration::from_secs(1),
-        keepalive_interval: Duration::from_secs(2),
+        keepalive_interval: Duration::ZERO,
     });
     // Box MdMain.nativeVideoMode and VideoMode.requested provide the 720p preset.
     // Pinning it over this HU's 1024x768 request is local. FPS stays negotiated.

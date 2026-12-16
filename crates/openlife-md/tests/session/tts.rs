@@ -49,7 +49,7 @@ fn delayed_prompt(events: Arc<Mutex<Vec<SessionEvent>>>) -> Watched {
 }
 
 #[tokio::test(start_paused = true)]
-async fn prompt_backlog_preserves_end_and_next_format_without_waiting_for_idle() {
+async fn prompt_backlog_closes_immediately_only_on_format_change() {
     let watched = Watched::default();
     let ports = ports(
         Arc::new(Outlet::new()),
@@ -90,7 +90,10 @@ async fn prompt_backlog_preserves_end_and_next_format_without_waiting_for_idle()
             }
             let last_data = Instant::now();
             car.expect(NAVI_TTS_END).await;
-            assert_eq!(last_data.elapsed(), Duration::ZERO);
+            assert_eq!(
+                last_data.elapsed(),
+                Duration::from_millis(if rate == 16_000 { 0 } else { 1500 })
+            );
         }
     };
     let (result, ()) = tokio::join!(run(device, &settings, None, &ports), peer);
@@ -146,10 +149,7 @@ async fn delayed_init_holds_the_first_pcm_and_explicit_end_or_silence_closes_onc
                 assert_eq!(pcm.body, [n as u8, 0]);
             }
             car.expect(NAVI_TTS_END).await;
-            assert_eq!(
-                start.elapsed(),
-                Duration::from_millis(if explicit { 100 } else { 800 })
-            );
+            assert_eq!(start.elapsed(), Duration::from_millis(1600));
             assert_eq!(
                 car.expect(MODULE_STATUS).await.body,
                 proto::module_status(proto::NAVI_MODULE, proto::NAVI_IDLE)

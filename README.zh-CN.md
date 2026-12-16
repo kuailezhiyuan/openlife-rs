@@ -224,7 +224,7 @@ async fn run_example() -> anyhow::Result<()> {
    - `media = true`：响应模块 `2` 查询，并在首次 `START` 前保持静默、仅在激活期间下发歌曲与进度。
 2. **控制队列与媒体队列**
    - `SessionHandle` 的 FIFO 容量为 8。`HostCommand::Navigation`、`Assistant`、`Microphone` 和 `Call` 在 `MD_INFO` 和初始模块列表发出后按序执行。发送成功仅表示入队。
-   - **`Outlet::sink()`**：用于推入高频媒体与状态流——`video`/`submit_video`（默认 8 帧，优先保留关键帧）、`media`（28 帧 + 2 个控制预留槽，防止 `Format`/`Ended` 被满队列 PCM 挤掉）、`navi`（8 帧 + 2 个控制预留槽，支持通过 `Navi::Format` 切换采样率，本地写入确认后空闲 `700 ms` 自动发 `NAVI_TTS_END`）、`playing`（8 帧，封面限制 `MAX_ARTWORK` = 30 KiB）以及 `stream(bool)`（切换视频源时清理待发帧并推进代次）。
+   - **`Outlet::sink()`**：用于推入高频媒体与状态流——`video`/`submit_video`（默认 8 帧，优先保留关键帧）、`media`（28 帧 + 2 个控制预留槽，防止 `Format`/`Ended` 被满队列 PCM 挤掉）、`navi`（8 帧 + 2 个控制预留槽，支持通过 `Navi::Format` 切换采样率，最后一帧 PCM 本地写入确认或收到 `Navi::Ended` 后保留播放器 `1500 ms`，同格式续播复用播放器，切换格式、助手启动和非静音通话可立即打断）、`playing`（8 帧，封面限制 `MAX_ARTWORK` = 30 KiB）以及 `stream(bool)`（切换视频源时清理待发帧并推进代次）。
 3. **语音与通话控制**由宿主发送意图，OpenLife 负责通道写序。回调仅表示本地写入完成，不承诺真机全双工，车机实际放音行为仍以实测为准。
    - 助手与非静音通话在开始时从 `SessionBehavior::audio_profile()` 读取并冻结本轮/本通配置；`ProfileBehavior` 可通过 `.with_audio_config(|audio| ...)` 闭包覆盖 `AudioProfile`，仅作用于后续新轮次或新通话，不影响进行中的会话。
    - 用 `HostCommand::Assistant` 发送 `Start { microphone }` 开启一轮，随后用 `Microphone(bool)` 控制收音。用 `Reply`（16 kHz 单声道 PCM16LE）或 `TtsHalfDuplex` 下的 `ReplyAt { rate }` 指定回复格式，再发送 `Data { timestamp_ms, data }`。两种半双工模式在回复前关麦，恢复收音前停止回复。`VrHalfDuplex` 收到 `Reply` 即关闭已开启的麦克风，首包有效 PCM 到达才发 `VR_INIT`，首包写完后才报告 `reply_active=true`。空回复不发 `VR_INIT` 或 `VR_STOP`。`VrFullDuplex` 允许独立控制录放，车机仍可能在录音时静音。

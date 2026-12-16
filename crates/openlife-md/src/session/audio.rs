@@ -4,7 +4,7 @@ use super::assistant::{AssistantState, Turn};
 use super::behavior::{HostCommand, SessionEvent};
 use super::call::{Call, CallCommand, CallMode};
 use super::voice::{AssistantCommand, MicOwner, VrStatus};
-use super::{Prompt, Session, TTS_IDLE, TTS_REPLY_HOLD};
+use super::{Prompt, Session, ASSISTANT_TTS_IDLE, TTS_HOLD};
 use crate::{proto, service::*};
 use anyhow::Result;
 use openlife_proto::transport::Sender;
@@ -73,7 +73,7 @@ pub(super) enum AudioStep {
         tail_rate: Option<u32>,
     },
     DiscardNavi,
-    PromptWritten,
+    AssistantPcmWritten,
     PromptEnded,
     WaitNavi,
     Recording(bool),
@@ -225,6 +225,10 @@ impl<W: Sender> Session<'_, W> {
                 if playing && audio.permits_navi() {
                     audio.queue.push_back(TtsEnd);
                 }
+                // Calls interrupt playback immediately, before releasing VR.
+                if let AudioState::Assistant(turn) = &mut audio.state {
+                    turn.stop_vr(&mut audio.queue);
+                }
                 audio.release(self.vr_module == proto::VR_RUNNING, playing);
                 if self.media_format.take().is_some() || self.media_streaming {
                     self.media_streaming = false;
@@ -310,13 +314,13 @@ impl<W: Sender> Session<'_, W> {
                 // Bound a START with no data too, so it cannot pin NAVI.
                 HoldTts { tail_rate } => {
                     self.prompt = Prompt::Playing {
-                        deadline: Instant::now() + TTS_REPLY_HOLD,
+                        deadline: Instant::now() + TTS_HOLD,
                         tail_rate,
                     };
                 }
-                PromptWritten => {
+                AssistantPcmWritten => {
                     self.prompt = Prompt::Playing {
-                        deadline: Instant::now() + TTS_IDLE,
+                        deadline: Instant::now() + ASSISTANT_TTS_IDLE,
                         tail_rate: None,
                     }
                 }
@@ -339,7 +343,11 @@ impl<W: Sender> Session<'_, W> {
                 TtsData { timestamp_ms, data } => {
                     if !self.audio.in_call() {
                         self.prompt = Prompt::Writing;
-                        self.audio.queue.push_front(PromptWritten);
+                        self.audio.queue.push_front(if self.audio.permits_navi() {
+                            HoldTts { tail_rate: None }
+                        } else {
+                            AssistantPcmWritten
+                        });
                     }
                     self.audio_write(NAVI_TTS_DATA, timestamp_ms, &data).await?;
                 }

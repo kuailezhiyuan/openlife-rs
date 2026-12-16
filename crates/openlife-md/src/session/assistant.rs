@@ -23,6 +23,8 @@ pub struct AudioProfile {
     pub call: CallMode,
     pub close_mic_before_direct_reply: bool,
     pub restart_vr_before_listen: bool,
+    /// Report VR idle before stopping a completed half-duplex reply.
+    pub idle_before_vr_stop: bool,
 }
 
 /// Locally confirmed directions. The head unit may still mute its speakers.
@@ -212,10 +214,7 @@ impl Turn {
                 return;
             }
             ReplyEnded if self.playback != Playback::Idle => {
-                self.stop_vr(steps);
-                if mode == VrHalfDuplex && vr_running {
-                    steps.extend([idle, VoiceReleased]);
-                }
+                self.finish_reply(mode == VrHalfDuplex && vr_running, steps);
             }
             _ => return,
         }
@@ -240,24 +239,43 @@ impl Turn {
         self.playback = Playback::Vr;
     }
 
-    fn stop_vr(&mut self, steps: &mut VecDeque<AudioStep>) {
+    fn finish_reply(&mut self, release: bool, steps: &mut VecDeque<AudioStep>) {
+        if !release {
+            self.stop_vr(steps);
+            return;
+        }
+        if self.profile.idle_before_vr_stop {
+            steps.push_back(ReportVrModule(Idle));
+            self.stop_vr(steps);
+        } else {
+            self.stop_vr(steps);
+            steps.push_back(ReportVrModule(Idle));
+        }
+        steps.push_back(VoiceReleased);
+    }
+
+    pub(super) fn stop_vr(&mut self, steps: &mut VecDeque<AudioStep>) {
         if self.playback == Playback::Vr {
             steps.push_back(VrStop);
         }
         self.playback = Playback::Idle;
     }
 
-    pub fn end(self, vr_running: bool, playing: bool, steps: &mut VecDeque<AudioStep>) {
-        if playing {
-            steps.push_back(TtsEnd);
-        } else if self.playback == Playback::Vr {
-            steps.push_back(VrStop);
-        }
-        if self.listening {
-            steps.push_back(MicEnd);
-        }
-        if vr_running {
-            steps.extend([ReportVrModule(Idle), VoiceReleased]);
+    pub fn end(mut self, vr_running: bool, playing: bool, steps: &mut VecDeque<AudioStep>) {
+        if self.profile.assistant == VrHalfDuplex && self.playback == Playback::Vr {
+            self.finish_reply(vr_running, steps);
+        } else {
+            if playing {
+                steps.push_back(TtsEnd);
+            } else if self.playback == Playback::Vr {
+                steps.push_back(VrStop);
+            }
+            if self.listening {
+                steps.push_back(MicEnd);
+            }
+            if vr_running {
+                steps.extend([ReportVrModule(Idle), VoiceReleased]);
+            }
         }
         // After Finish the host may already have handed off the next prompt.
         if !self.finishing {

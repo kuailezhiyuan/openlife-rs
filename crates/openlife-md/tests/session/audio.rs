@@ -324,7 +324,7 @@ async fn failed_start_reports_the_write_error_and_retires_queued_commands() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn independent_voice_keeps_the_700_ms_prompt_timeout() {
+async fn independent_voice_keeps_the_1500_ms_prompt_timeout() {
     let host = Host::default();
     let sink = host.outlet.sink();
     host.connect(65536, |mut car, session, _| async move {
@@ -344,7 +344,7 @@ async fn independent_voice_keeps_the_700_ms_prompt_timeout() {
         car.expect(NAVI_TTS_DATA).await;
         let last = Instant::now();
         car.expect(NAVI_TTS_END).await;
-        assert_eq!(last.elapsed(), Duration::from_millis(700));
+        assert_eq!(last.elapsed(), Duration::from_millis(1500));
         car.expect_silence(Duration::from_millis(700)).await;
     })
     .await
@@ -367,4 +367,41 @@ async fn admission_only_senders_cannot_claim_write_completion() {
         .await
         .unwrap_err();
     assert_eq!(error.kind(), ErrorKind::Unsupported);
+}
+
+#[tokio::test(start_paused = true)]
+async fn navigation_end_extends_the_hold_and_same_format_resumes_without_init() {
+    let host = Host::default();
+    let sink = host.outlet.sink();
+    host.connect(65536, |mut car, _, _| async move {
+        car.introduce("20062100").await;
+        let format = || {
+            sink.navi(Navi::Format {
+                rate: 24_000,
+                channels: 1,
+            })
+        };
+        let packet = |n| {
+            sink.navi(Navi::Pcm {
+                timestamp_ms: 0,
+                data: vec![n, 0],
+            })
+        };
+        format();
+        packet(1);
+        car.expect(NAVI_TTS_INIT).await;
+        car.expect(NAVI_TTS_DATA).await;
+        car.expect_silence(Duration::from_millis(250)).await;
+        sink.navi(Navi::Ended);
+        car.expect_silence(Duration::from_millis(1300)).await;
+        format();
+        car.expect_silence(Duration::from_millis(250)).await;
+        packet(2);
+        assert_eq!(car.expect(NAVI_TTS_DATA).await.body, [2, 0]);
+        let last = Instant::now();
+        car.expect(NAVI_TTS_END).await;
+        assert_eq!(last.elapsed(), Duration::from_millis(1500));
+    })
+    .await
+    .unwrap();
 }

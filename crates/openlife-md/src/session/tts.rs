@@ -14,6 +14,8 @@ impl<W: Sender> Session<'_, W> {
                     self.audio.release(false, true);
                 } else if self.navi_format != Some((rate, channels)) {
                     self.close_navi();
+                } else {
+                    self.hold_navi();
                 }
                 self.navi_format = Some((rate, channels));
             }
@@ -37,7 +39,7 @@ impl<W: Sender> Session<'_, W> {
                 self.audio.queue.push_back(TtsData { timestamp_ms, data });
             }
             Navi::Ended if takeover => {}
-            Navi::Ended => self.close_navi(),
+            Navi::Ended => self.hold_navi(),
         }
     }
 
@@ -53,6 +55,12 @@ impl<W: Sender> Session<'_, W> {
             _ => self.navi_format.unwrap_or((16_000, 1)),
         };
         self.audio.queue.push_front(WriteTtsInit { rate, channels });
+    }
+
+    fn hold_navi(&mut self) {
+        if matches!(self.prompt, Prompt::Playing { .. }) {
+            self.audio.queue.push_back(HoldTts { tail_rate: None });
+        }
     }
 
     pub(super) fn close_navi(&mut self) {

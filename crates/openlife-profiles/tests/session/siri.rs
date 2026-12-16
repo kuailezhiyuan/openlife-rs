@@ -203,6 +203,11 @@ async fn reply(hu: &mut DuplexStream) {
     assert_eq!(expect(hu, VR_INIT).await, proto::media_init(16_000, 1));
 }
 
+async fn honda_finish(hu: &mut DuplexStream) {
+    status(hu, 0).await;
+    assert!(expect(hu, VR_STOP).await.is_empty());
+}
+
 async fn stop(hu: &mut DuplexStream) {
     assert!(expect(hu, VR_STOP).await.is_empty());
     status(hu, 0).await;
@@ -241,7 +246,7 @@ async fn default_ch5_reply_waits_for_mic_end_and_stop_without_opening_navigation
             assert_eq!(packet.body, [55; 640]);
         }
         session.try_send(Assistant(End)).unwrap();
-        stop(&mut hu).await;
+        honda_finish(&mut hu).await;
     })
     .await;
 }
@@ -309,7 +314,7 @@ async fn late_honda_identification_applies_to_the_next_assistant_turn() {
         reply(&mut hu).await;
         expect(&mut hu, VR_DATA).await;
         session.try_send(Assistant(End)).unwrap();
-        stop(&mut hu).await;
+        honda_finish(&mut hu).await;
     })
     .await;
 }
@@ -383,7 +388,7 @@ async fn after_cancellation_late_reply_pcm_is_discarded_and_calls_remain_duplex(
                     data: vec![77; 640],
                 }))
                 .unwrap();
-            stop(&mut hu).await;
+            honda_finish(&mut hu).await;
             session
                 .try_send(Call(CallCommand::Start {
                     muted: false,
@@ -429,7 +434,7 @@ async fn changing_assistant_mode_mid_reply_only_affects_the_next_turn() {
         start(&mut hu).await;
         reply(&mut hu).await;
         expect(&mut hu, VR_DATA).await;
-        stop(&mut hu).await;
+        honda_finish(&mut hu).await;
 
         for cmd in [Start { microphone: true }, Reply, End] {
             session.send(Assistant(cmd)).await.unwrap();

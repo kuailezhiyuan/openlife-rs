@@ -162,7 +162,9 @@ and reports through `Delegate::state_changed` and `Delegate::voice_released`.
 The `Outlet` maintains bounded queues for video (8 frames, preserving keyframes),
 music (`Media`, 28 frames + 2 control slots), navigation prompts (`Navi`,
 8 frames + 2 control slots; supports sample-rate changes via `Navi::Format` and
-closes Ch4 after 700 ms of idle following local write confirmation), and
+holds Ch4 for 1500 ms after the last confirmed PCM write or `Navi::Ended`.
+Same-format prompts reuse the player. Format changes, assistant starts and
+non-muted calls can end the hold immediately), and
 now-playing metadata (`NowPlaying`, 8 items). The session serves control,
 ordered audio steps, and navigation prompts before alternating between music
 and video. After `closed().await`, the outlet feeds are available for

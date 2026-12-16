@@ -578,7 +578,9 @@ async fn navigation_and_standalone_capture_can_preempt_a_finishing_turn() {
         assert_eq!(host.turns.lock().unwrap().last(), Some(&None));
         sink.navi(Navi::Ended);
         car.expect(NAVI_TTS_END).await;
+        assert_eq!(now.elapsed(), Duration::from_millis(1500));
 
+        let now = Instant::now();
         finish_tts_reply(&mut car, &session).await;
         session.send(HostCommand::Microphone(true)).await.unwrap();
         car.expect(NAVI_TTS_END).await;

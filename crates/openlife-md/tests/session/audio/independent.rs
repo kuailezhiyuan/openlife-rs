@@ -467,7 +467,7 @@ async fn navigation_and_standalone_capture_share_writes_without_interrupting_eac
             let confirmed = Instant::now();
             last.send(Ok(())).unwrap();
             car.expect(NAVI_TTS_END).await;
-            assert_eq!(confirmed.elapsed(), Duration::from_millis(700));
+            assert_eq!(confirmed.elapsed(), Duration::from_millis(1500));
             gates.recv().await.unwrap().send(Ok(())).unwrap();
             assert_eq!(*host.releases.lock().unwrap(), 1);
         },
@@ -559,6 +559,7 @@ async fn state_tracks_confirmed_capture_and_prompt_end_without_releasing_voice_e
             gates.recv().await.unwrap().send(Ok(())).unwrap();
             car.expect(NAVI_TTS_DATA).await;
             gates.recv().await.unwrap().send(Ok(())).unwrap();
+            car.expect(VIDEO_HEARTBEAT).await;
             car.expect(NAVI_TTS_END).await;
             let prompt = gates.recv().await.unwrap();
             let speaking = SessionState {
@@ -743,6 +744,55 @@ async fn queued_finish_separates_old_and_new_navigation_during_module_write() {
                 gates.recv().await.unwrap().send(Ok(())).unwrap();
             }
             car.expect_silence(Duration::from_millis(20)).await;
+        },
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn idle_first_release_waits_for_stop_confirmation_before_next_turn() {
+    let host = &Host::with_profile(AudioProfile {
+        idle_before_vr_stop: true,
+        ..Default::default()
+    });
+    let (tx, mut gates) = mpsc::channel(1);
+    host.connect_with(
+        65536,
+        |pipe| Gated(pipe, tx),
+        |mut car, session, _| async move {
+            let info = gated_info(&mut car, &mut gates).await;
+            confirm_info(&mut car, info).await;
+            for command in [
+                Start { microphone: false },
+                Reply,
+                pcm(),
+                End,
+                Start { microphone: true },
+            ] {
+                session.try_send(Assistant(command)).unwrap();
+            }
+            for id in [MODULE_STATUS, VR_INIT, VR_DATA] {
+                car.expect(id).await;
+                gates.recv().await.unwrap().send(Ok(())).unwrap();
+            }
+            assert_eq!(
+                car.expect(MODULE_STATUS).await.body,
+                proto::module_status(4, 0)
+            );
+            for id in [VR_STOP, MODULE_STATUS] {
+                let write = gates.recv().await.unwrap();
+                car.expect_silence(Duration::from_millis(10)).await;
+                assert_eq!(*host.releases.lock().unwrap(), 0);
+                assert!(!host.turns.lock().unwrap().contains(&None));
+                write.send(Ok(())).unwrap();
+                car.expect(id).await;
+            }
+            assert_eq!(*host.releases.lock().unwrap(), 1);
+            assert!(host.turns.lock().unwrap().contains(&None));
+            gates.recv().await.unwrap().send(Ok(())).unwrap();
+            car.expect(MIC_RECOG_START).await;
+            gates.recv().await.unwrap().send(Ok(())).unwrap();
         },
     )
     .await

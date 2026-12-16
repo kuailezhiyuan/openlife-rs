@@ -248,7 +248,6 @@ async fn control_and_speech_precede_alternating_music_and_video_on_each_connecti
             car.expect(MODULE_STATUS).await;
             car.expect(NAVI_TTS_INIT).await;
             car.expect(NAVI_TTS_DATA).await;
-            car.expect(NAVI_TTS_END).await;
             for n in 0..5 {
                 assert_eq!(car.expect(MEDIA_DATA).await.body, [n, 0]);
                 if n < 3 {

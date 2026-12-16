@@ -33,6 +33,7 @@ pub struct Profile {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Hud {
     pub update_interval: Duration,
+    /// Zero disables periodic HUD updates when the card is unchanged.
     pub keepalive_interval: Duration,
 }
 
@@ -49,6 +50,7 @@ impl Profile {
                 call: CallMode::DownlinkOnly,
                 close_mic_before_direct_reply: false,
                 restart_vr_before_listen: false,
+                idle_before_vr_stop: false,
             },
             video: VideoProfile {
                 fixed_size: None,

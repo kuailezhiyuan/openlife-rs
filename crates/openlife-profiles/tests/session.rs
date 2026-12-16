@@ -175,13 +175,9 @@ async fn honda_hides_and_stops_navigation_before_the_last_prompt_packet() {
             assert_eq!(card.action, action);
             assert_eq!(card.road_name, road);
         }
-        // No host input: the session timer must refresh the last complete
-        // card by itself. A START echo must not replay SHOW in between.
-        let sent_at = tokio::time::Instant::now();
-        let keepalive = NextTurn::decode_time(&expect(&mut hu, NEXT_TURN).await).unwrap();
-        assert_eq!(sent_at.elapsed(), Duration::from_secs(2));
-        assert_eq!(keepalive.action, 2);
-        assert_eq!(keepalive.road_name, "新街");
+        // A quiet HUD must not queue another card before the control response.
+        tokio::time::advance(Duration::from_millis(2200)).await;
+        sync_input(&mut hu).await;
         nav(TurnPending(route));
         let sink = host.outlet.sink();
         sink.navi(Navi::Pcm {
@@ -369,7 +365,7 @@ async fn replay_host<F: Future<Output = ()>>(
         drive(hu, handles.recv().await.unwrap(), host.clone()).await;
     };
     let machine = Machine::default();
-    let (result, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
         tokio::join!(session::run(device, &machine, None, &ports), peer)
     })
     .await

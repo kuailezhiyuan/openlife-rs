@@ -81,7 +81,7 @@ impl HudState {
             detail: latest.detail.clone(),
         };
         self.sent = Some((now, latest.clone()));
-        self.due = Some(now + config.keepalive_interval);
+        self.due = (!config.keepalive_interval.is_zero()).then(|| now + config.keepalive_interval);
         actions.push(SessionAction::SendNextTurn(turn));
         actions
     }
@@ -109,6 +109,11 @@ impl HudState {
         if let (Some(previous), Some((at, sent))) = (previous, &self.sent) {
             let current = self.latest.as_ref().unwrap();
             let interval = if current == sent {
+                if config.keepalive_interval.is_zero() {
+                    // A pending distance change may have reverted to the displayed value.
+                    self.due = None;
+                    return actions;
+                }
                 config.keepalive_interval
             } else if previous.next_turn == current.next_turn
                 && previous.road_name == current.road_name

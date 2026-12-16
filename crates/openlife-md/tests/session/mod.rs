@@ -1178,7 +1178,7 @@ async fn a_prompt_that_goes_quiet_is_ended_for_it() {
         car.expect(NAVI_TTS_END).await;
         // And it arrives once: a second one would be closing a player the
         // car no longer has.
-        car.expect_silence(TTS_IDLE * 2).await;
+        car.expect_silence(TTS_HOLD * 2).await;
 
         // The same stream speaking again is a new player, announced with the
         // format it was last given.

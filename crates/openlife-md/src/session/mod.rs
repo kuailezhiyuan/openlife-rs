@@ -77,17 +77,10 @@ const PROBE_QUIET: Duration = Duration::from_secs(2);
 /// takes it in one transfer; one that is not never does.
 const PROBE_WAIT: Duration = Duration::from_secs(1);
 
-/// How long silence on the navigation channel may last before the car is told
-/// the prompt is over.
-///
-/// The phone does not always tear a prompt's stream down when it stops speaking,
-/// and a head unit that took the channel up keeps the music down until it hears
-/// `MSG_NAVI_TTS_END` — so silence is the only evidence there is that the end is
-/// not coming. Long enough not to cut a sentence in two at the pause between two
-/// of them, short enough that the music comes back before anyone wonders why it
-/// stopped.
-const TTS_REPLY_HOLD: Duration = Duration::from_millis(1500);
-const TTS_IDLE: Duration = Duration::from_millis(700);
+/// HeadSwap-style delayed stop for navigation and completed assistant segments.
+const TTS_HOLD: Duration = Duration::from_millis(1500);
+/// Only an unfinished assistant segment uses the shorter PCM gap timeout.
+const ASSISTANT_TTS_IDLE: Duration = Duration::from_millis(700);
 
 /// The frame rates the video channel agrees to.
 ///
