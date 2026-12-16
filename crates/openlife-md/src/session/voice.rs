@@ -16,9 +16,11 @@ pub enum AssistantCommand {
     Data { timestamp_ms: u32, data: Vec<u8> },
     /// Stop only this reply. An explicit turn may contain several replies.
     /// TtsHalfDuplex keeps Ch4 available for 1500 ms after this command.
-    /// Wait for assistant_reply_ended and prompt_active=false before a graceful End.
     ReplyEnded,
-    /// Finish or cancel the current turn immediately, including any Ch4 tail.
+    /// Complete a turn naturally. MD releases Ch4 after its 1500 ms hold.
+    /// A new Start can resume the player or interrupt it for capture.
+    Finish,
+    /// Cancel the current turn immediately, including any Ch4 tail.
     End,
 }
 

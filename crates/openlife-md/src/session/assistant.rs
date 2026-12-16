@@ -36,6 +36,7 @@ pub struct AssistantState {
 pub(super) struct Turn {
     profile: AudioProfile,
     listening: bool,
+    pub(super) finishing: bool,
     // A TTS segment survives the player's idle timeout.
     rate: Option<u32>,
 }
@@ -45,6 +46,7 @@ impl Turn {
         Self {
             profile,
             listening: false,
+            finishing: false,
             rate: None,
         }
     }
@@ -82,8 +84,18 @@ impl Turn {
         let before = self.state(playing);
         let running = ReportVrModule(Running);
         let idle = ReportVrModule(Idle);
+        // A continuation may race the final timer. While still held, Start
+        // reuses this turn. After expiry the session creates a fresh one.
+        let command = match command {
+            Start { microphone } if self.finishing => {
+                self.finishing = false;
+                Microphone(microphone)
+            }
+            other => other,
+        };
         match command {
             Microphone(true) if !self.listening => {
+                self.finishing = false;
                 if mode == VrHalfDuplex && self.rate.take().is_some() {
                     steps.push_back(VrStop);
                     if self.profile.restart_vr_before_listen {
@@ -126,6 +138,7 @@ impl Turn {
                 } else {
                     16_000
                 };
+                self.finishing = false;
                 self.rate = Some(rate);
                 if let Some(previous) = tail_rate {
                     if previous == rate {
@@ -166,6 +179,7 @@ impl Turn {
                     return;
                 }
                 if mode == TtsHalfDuplex {
+                    self.finishing = false;
                     self.rate = self.rate.or(tail_rate);
                     if !playing {
                         steps.push_back(TtsInit);
@@ -179,13 +193,13 @@ impl Turn {
                 }
                 return;
             }
-            ReplyEnded if mode == TtsHalfDuplex => {
+            ReplyEnded | Finish if mode == TtsHalfDuplex => {
                 if let Some(rate) = self.rate.take().filter(|_| playing) {
                     steps.push_back(HoldTts {
                         tail_rate: Some(rate),
                     });
                 }
-                steps.push_back(ReplyAcknowledged);
+                self.finishing |= command == Finish;
                 return;
             }
             ReplyEnded if self.rate.take().is_some() => {
@@ -213,6 +227,10 @@ impl Turn {
         }
         if vr_running {
             steps.extend([ReportVrModule(Idle), VoiceReleased]);
+        }
+        // After Finish the host may already have handed off the next prompt.
+        if !self.finishing {
+            steps.push_back(DiscardNavi);
         }
         steps.push_back(AssistantChanged(None));
     }

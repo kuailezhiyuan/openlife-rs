@@ -659,3 +659,65 @@ async fn music_without_a_control_handle_needs_no_confirmed_stop() {
     );
     result.unwrap();
 }
+
+#[tokio::test(start_paused = true)]
+async fn queued_finish_separates_old_and_new_navigation_during_module_write() {
+    let host = Host::with_assistant_mode(AssistantMode::TtsHalfDuplex);
+    let sink = host.outlet.sink();
+    let (tx, mut gates) = mpsc::channel(1);
+    host.connect_with(
+        65536,
+        |pipe| Gated(pipe, tx),
+        |mut car, session, _| async move {
+            let info = gated_info(&mut car, &mut gates).await;
+            confirm_info(&mut car, info).await;
+            session
+                .try_send(HostCommand::Navigation(HostNavigation::RouteStarted(
+                    RouteId(1),
+                )))
+                .unwrap();
+            car.expect(MODULE_STATUS).await;
+            let module = gates.recv().await.unwrap();
+            let nav = |sample| {
+                sink.navi(Navi::Format {
+                    rate: 16000,
+                    channels: 1,
+                });
+                sink.navi(Navi::Pcm {
+                    timestamp_ms: 0,
+                    data: vec![sample; 2],
+                });
+                sink.navi(Navi::Ended);
+            };
+            nav(1);
+            for cmd in [
+                Start { microphone: false },
+                End,
+                Start { microphone: false },
+                Reply,
+                Data {
+                    timestamp_ms: 0,
+                    data: vec![2; 2],
+                },
+                Finish,
+            ] {
+                session.try_send(Assistant(cmd)).unwrap();
+            }
+            nav(3);
+            session.try_send(Assistant(Finish)).unwrap();
+            car.expect_silence(Duration::from_millis(20)).await;
+            module.send(Ok(())).unwrap();
+            for sample in [2, 3] {
+                car.expect(NAVI_TTS_INIT).await;
+                gates.recv().await.unwrap().send(Ok(())).unwrap();
+                assert_eq!(car.expect(NAVI_TTS_DATA).await.body, [sample; 2]);
+                gates.recv().await.unwrap().send(Ok(())).unwrap();
+                car.expect(NAVI_TTS_END).await;
+                gates.recv().await.unwrap().send(Ok(())).unwrap();
+            }
+            car.expect_silence(Duration::from_millis(20)).await;
+        },
+    )
+    .await
+    .unwrap();
+}

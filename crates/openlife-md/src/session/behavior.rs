@@ -4,6 +4,7 @@ use super::handshake::{HandshakeEvent, HandshakeStep};
 use super::video::{Keyframes, VideoRecovery};
 use super::voice::AssistantCommand;
 use crate::{link::Subscriptions, NextTurn, Track, TurnDetail};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
@@ -254,31 +255,66 @@ pub enum HostCommand {
 /// Commands wait for MD_INFO. Navigation, call and assistant commands also hold
 /// the FIFO until the initial module list has been sent.
 #[derive(Debug, Clone)]
-pub struct SessionHandle(mpsc::Sender<HostCommand>);
+pub struct SessionHandle {
+    tx: mpsc::Sender<HostCommand>,
+    navi: Arc<Mutex<super::NaviLane>>,
+}
 
 impl SessionHandle {
-    pub(super) fn channel() -> (Self, mpsc::Receiver<HostCommand>) {
+    pub(super) fn channel(
+        navi: Arc<Mutex<super::NaviLane>>,
+    ) -> (Self, mpsc::Receiver<HostCommand>) {
         let (tx, rx) = mpsc::channel(8);
-        (Self(tx), rx)
+        (Self { tx, navi }, rx)
+    }
+
+    // A Start waiting behind a module write must precede navigation on the
+    // other feed. Finish is the producer-side boundary for the next prompt.
+    fn enqueue(&self, permit: mpsc::Permit<'_, HostCommand>, command: HostCommand) {
+        use AssistantCommand::*;
+        if let HostCommand::Assistant(cmd @ (Start { .. } | Finish | End)) = &command {
+            let mut lane = self.navi.lock().unwrap();
+            if matches!(cmd, Start { .. }) {
+                lane.pending_starts += 1;
+                lane.discard_on_finish = true;
+            } else if std::mem::take(&mut lane.discard_on_finish) && *cmd == Finish {
+                lane.discard();
+            }
+            permit.send(command);
+            return;
+        }
+        permit.send(command);
     }
 
     pub async fn send(
         &self,
         command: HostCommand,
     ) -> Result<(), mpsc::error::SendError<HostCommand>> {
-        self.0.send(command).await
+        let Ok(permit) = self.tx.reserve().await else {
+            return Err(mpsc::error::SendError(command));
+        };
+        self.enqueue(permit, command);
+        Ok(())
     }
 
     pub fn try_send(
         &self,
         command: HostCommand,
     ) -> Result<(), mpsc::error::TrySendError<HostCommand>> {
-        self.0.try_send(command)
+        use mpsc::error::TrySendError::*;
+        match self.tx.try_reserve() {
+            Ok(permit) => {
+                self.enqueue(permit, command);
+                Ok(())
+            }
+            Err(Full(())) => Err(Full(command)),
+            Err(Closed(())) => Err(Closed(command)),
+        }
     }
 
     /// All outlet feeds owned by this session have been returned, including
     /// on cancellation or EOF before the handshake. A new connection may start.
     pub async fn closed(&self) {
-        self.0.closed().await;
+        self.tx.closed().await;
     }
 }

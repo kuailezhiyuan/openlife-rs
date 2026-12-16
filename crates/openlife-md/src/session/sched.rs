@@ -53,7 +53,10 @@ pub(crate) async fn serve(
     let feeds = Feeds {
         outlet,
         media: video.as_ref().and_then(|_| outlet.take_media()),
-        navi: video.as_ref().and_then(|_| outlet.take_navi()),
+        navi: Arc::new(std::sync::Mutex::new(super::NaviLane {
+            rx: video.as_ref().and_then(|_| outlet.take_navi()),
+            ..Default::default()
+        })),
         playing: video.as_ref().and_then(|_| outlet.take_playing()),
         video,
     };
@@ -67,7 +70,7 @@ pub(crate) async fn serve(
     tokio::pin!(incoming);
 
     let behavior = ports.delegate.behavior();
-    let (handle, host_rx) = SessionHandle::channel();
+    let (handle, host_rx) = SessionHandle::channel(feeds.navi.clone());
     let mut session = Session {
         feeds: Some(feeds),
         host_rx,
@@ -284,13 +287,7 @@ pub(crate) async fn serve(
                 session.probe().await?;
             }
             // P2L gives speech priority over bulk traffic.
-            navi = recv_feed(feeds.navi.as_mut().filter(|_| guards.allow_navi)) => match navi {
-                Some(item) => session.send_navi(item),
-                None => {
-                    feeds.navi = None;
-                    session.close_navi();
-                }
-            },
+            Some(item) = super::NaviLane::recv(&feeds.navi), if guards.allow_navi => session.send_navi(item),
             // Box MdMain.writeLoop: alternate music and video, polling
             // control and speech again before each new selection.
             next = next_pair(
@@ -416,7 +413,8 @@ impl LoopSchedule {
             allow_host: poll_host && self.host_due < INPUT_QUOTA,
             allow_video: session.writes.idr.is_none(),
             allow_music: !session.audio.in_call() && session.writes.media.is_none(),
-            allow_navi: session.audio.permits_navi() && session.audio_ready(),
+            allow_navi: (session.audio.permits_navi() || session.audio.finishing())
+                && session.audio_ready(),
         }
     }
 

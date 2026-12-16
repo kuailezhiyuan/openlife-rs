@@ -72,7 +72,7 @@ pub(super) enum AudioStep {
     HoldTts {
         tail_rate: Option<u32>,
     },
-    ReplyAcknowledged,
+    DiscardNavi,
     PromptWritten,
     PromptEnded,
     WaitNavi,
@@ -93,7 +93,11 @@ impl Audio {
         matches!(self.state, AudioState::Idle | AudioState::Recording)
     }
 
-    fn release(&mut self, running: bool, playing: bool) {
+    pub fn finishing(&self) -> bool {
+        matches!(&self.state, AudioState::Assistant(turn) if turn.finishing)
+    }
+
+    pub fn release(&mut self, running: bool, playing: bool) {
         match std::mem::take(&mut self.state) {
             AudioState::Recording => {
                 self.queue
@@ -132,6 +136,21 @@ impl<W: Sender> Session<'_, W> {
     pub(super) async fn host_command(&mut self, command: Option<HostCommand>) -> Result<()> {
         let running = self.vr_module == proto::VR_RUNNING;
         let playing = matches!(self.prompt, Prompt::Playing { .. });
+        if matches!(
+            command,
+            Some(HostCommand::Assistant(AssistantCommand::Start { .. }))
+        ) {
+            self.feeds
+                .as_ref()
+                .unwrap()
+                .navi
+                .lock()
+                .unwrap()
+                .pending_starts -= 1;
+        }
+        if self.audio.finishing() && matches!(command, Some(HostCommand::Microphone(true))) {
+            self.audio.release(running, playing);
+        }
         match command {
             Some(HostCommand::Navigation(nav)) => self.dispatch(SessionEvent::Host(nav)).await?,
             Some(HostCommand::Call(cmd)) => self.plan_call(cmd),
@@ -152,31 +171,35 @@ impl<W: Sender> Session<'_, W> {
                 (AudioState::Recording, false) => self.audio.release(running, playing),
                 _ => {}
             },
-            Some(HostCommand::Assistant(AssistantCommand::Start { microphone })) => {
-                if self.audio.permits_navi() {
-                    self.audio.release(running, playing);
-                    self.close_navi();
-                    let mut turn = Turn::new(self.behavior.audio_profile());
-                    self.audio
-                        .queue
-                        .push_back(AssistantChanged(Some(turn.state(false))));
-                    if microphone {
-                        turn.command(
-                            AssistantCommand::Microphone(true),
-                            false,
-                            &Prompt::Closed,
-                            &mut self.audio.queue,
-                        );
-                    }
-                    self.audio.state = AudioState::Assistant(turn);
+            Some(HostCommand::Assistant(AssistantCommand::Start { microphone }))
+                if self.audio.permits_navi() =>
+            {
+                self.audio.release(running, playing);
+                self.close_navi();
+                let mut turn = Turn::new(self.behavior.audio_profile());
+                self.audio
+                    .queue
+                    .push_back(AssistantChanged(Some(turn.state(false))));
+                if microphone {
+                    turn.command(
+                        AssistantCommand::Microphone(true),
+                        false,
+                        &Prompt::Closed,
+                        &mut self.audio.queue,
+                    );
                 }
+                self.audio.state = AudioState::Assistant(turn);
             }
             Some(HostCommand::Assistant(command)) => {
                 if let AudioState::Assistant(turn) = &mut self.audio.state {
-                    if command == AssistantCommand::End {
-                        self.audio.release(running, playing);
-                    } else {
-                        turn.command(command, running, &self.prompt, &mut self.audio.queue);
+                    use AssistantCommand::*;
+                    match command {
+                        End => self.audio.release(running, playing),
+                        Finish if !playing => {
+                            turn.finishing = true;
+                            self.audio.release(running, false);
+                        }
+                        _ => turn.command(command, running, &self.prompt, &mut self.audio.queue),
                     }
                 }
             }
@@ -258,18 +281,20 @@ impl<W: Sender> Session<'_, W> {
                     if mode.is_none() && self.audio.in_call() {
                         let feeds = self.feeds.as_mut().unwrap();
                         discard(&mut feeds.media);
-                        discard(&mut feeds.navi);
+                        feeds.navi.lock().unwrap().discard();
                         self.audio.state = AudioState::Idle;
                     }
                     self.behavior.call_changed(mode);
                     self.ports.delegate.call_changed(mode);
                 }
                 WaitMedia => {}
-                AssistantChanged(state) => {
-                    if state.is_none() {
-                        discard(&mut self.feeds.as_mut().unwrap().navi);
+                AssistantChanged(state) => self.ports.delegate.assistant_changed(state),
+                DiscardNavi => {
+                    let mut lane = self.feeds.as_ref().unwrap().navi.lock().unwrap();
+                    // A later Start owns its own navigation boundary.
+                    if lane.pending_starts == 0 {
+                        lane.discard();
                     }
-                    self.ports.delegate.assistant_changed(state);
                 }
                 VoiceReleased => self.ports.delegate.voice_released(),
                 Recording(on) => {
@@ -289,7 +314,6 @@ impl<W: Sender> Session<'_, W> {
                         tail_rate,
                     };
                 }
-                ReplyAcknowledged => self.ports.delegate.assistant_reply_ended(),
                 PromptWritten => {
                     self.prompt = Prompt::Playing {
                         deadline: Instant::now() + TTS_IDLE,

@@ -12,7 +12,7 @@
 //! The car's authentication challenge is answered, and the car is judged in turn,
 //! by `auth`; what that needs and what happens without it is documented there.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -128,13 +128,45 @@ pub async fn run_transport(
     serve(transport, settings, auth, ports, None).await
 }
 
-// Dropping a session future (for example on shutdown) must release the
-// receivers too, so a reconnect can use the same Ports.
+// Order the independent navigation feed against FIFO admission, even while
+// a previous module write prevents the session from polling host commands.
+#[derive(Debug, Default)]
+struct NaviLane {
+    rx: Option<mpsc::Receiver<Navi>>,
+    pending_starts: usize,
+    // Only the first Finish following a Start cuts off older navigation.
+    discard_on_finish: bool,
+}
+
+impl NaviLane {
+    async fn recv(shared: &Mutex<Self>) -> Option<Navi> {
+        std::future::poll_fn(|cx| {
+            let mut lane = shared.lock().unwrap();
+            if lane.pending_starts == 0 {
+                if let Some(rx) = &mut lane.rx {
+                    return rx.poll_recv(cx);
+                }
+            }
+            std::task::Poll::Pending
+        })
+        .await
+    }
+
+    fn discard(&mut self) {
+        if let Some(rx) = &mut self.rx {
+            for _ in 0..rx.len() {
+                rx.try_recv().expect("navigation receiver is locked");
+            }
+        }
+    }
+}
+
+// Dropping the session returns its receivers even if handles survive.
 struct Feeds<'a> {
     outlet: &'a crate::outlet::Outlet,
     video: Option<Arc<Video>>,
     media: Option<mpsc::Receiver<(Instant, Media)>>,
-    navi: Option<mpsc::Receiver<Navi>>,
+    navi: Arc<Mutex<NaviLane>>,
     playing: Option<mpsc::Receiver<NowPlaying>>,
 }
 
@@ -143,7 +175,7 @@ impl Drop for Feeds<'_> {
         if let Some(rx) = self.media.take() {
             self.outlet.return_media(rx);
         }
-        if let Some(rx) = self.navi.take() {
+        if let Some(rx) = self.navi.lock().unwrap().rx.take() {
             self.outlet.return_navi(rx);
         }
         if let Some(rx) = self.playing.take() {

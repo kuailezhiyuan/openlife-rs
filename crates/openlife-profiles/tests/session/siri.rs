@@ -537,17 +537,18 @@ async fn honda_ch4_followup_reuses_navi_and_releases_before_listening() {
         );
         expect(&mut hu, NAVI_TTS_INIT).await;
         expect(&mut hu, NAVI_TTS_DATA).await;
-        issue(ReplyEnded);
+        issue(Finish);
         sync_input(&mut hu).await;
         advance(Duration::from_millis(1200)).await;
+        issue(Start { microphone: false });
         issue(ReplyAt { rate: 24000 });
         sync_input(&mut hu).await;
         advance(Duration::from_millis(400)).await;
         issue(data());
         expect(&mut hu, NAVI_TTS_DATA).await;
-        issue(ReplyEnded);
+        issue(Finish);
         let now = tokio::time::Instant::now();
-        issue(Microphone(true));
+        issue(Start { microphone: true });
         expect(&mut hu, NAVI_TTS_END).await;
         assert_eq!(
             expect(&mut hu, MODULE_STATUS).await,

@@ -7,12 +7,15 @@ use tokio::time::Instant;
 
 impl<W: Sender> Session<'_, W> {
     pub(super) fn send_navi(&mut self, item: Navi) {
+        let takeover = self.audio.finishing();
         match item {
             Navi::Format { rate, channels } => {
-                if self.navi_format != Some((rate, channels)) {
+                if takeover {
+                    self.audio.release(false, true);
+                } else if self.navi_format != Some((rate, channels)) {
                     self.close_navi();
-                    self.navi_format = Some((rate, channels));
                 }
+                self.navi_format = Some((rate, channels));
             }
             Navi::Pcm { timestamp_ms, data } => {
                 let cap = frame::max_body(frame::TTS);
@@ -25,11 +28,15 @@ impl<W: Sender> Session<'_, W> {
                     );
                     return;
                 }
-                if matches!(self.prompt, Prompt::Closed) {
+                if takeover {
+                    self.audio.release(false, true);
+                }
+                if takeover || matches!(self.prompt, Prompt::Closed) {
                     self.audio.queue.push_back(TtsInit);
                 }
                 self.audio.queue.push_back(TtsData { timestamp_ms, data });
             }
+            Navi::Ended if takeover => {}
             Navi::Ended => self.close_navi(),
         }
     }
@@ -66,6 +73,10 @@ impl<W: Sender> Session<'_, W> {
             .prompt_deadline()
             .is_some_and(|at| at <= Instant::now())
         {
+            if self.audio.finishing() {
+                self.audio.release(false, true);
+                return;
+            }
             self.close_navi();
             if let AudioState::Assistant(turn) = &self.audio.state {
                 self.audio

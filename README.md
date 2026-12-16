@@ -140,17 +140,17 @@ the `AudioProfile` returned by `SessionBehavior::audio_profile()` (default
   During a segment, 700 ms of silence after the last confirmed write closes
   the player. More data reopens it at the same rate unless the host first
   sends a new `ReplyAt` or `Reply` (16 kHz).
-- Send `ReplyEnded` after each segment, including the last. In `TtsHalfDuplex`
-  this replaces the idle timeout with a 1500 ms hold on the open player.
-  New PCM or a same-rate reply reuses Ch4. Changing rate or reopening the
-  microphone closes the old player first. For a graceful finish, wait for
-  `Delegate::assistant_reply_ended()` for the last segment and
-  `SessionState::prompt_active == false` before sending `End`. Empty segments
-  also get an acknowledgement. `End` cancels any outstanding hold immediately.
-  `Delegate::assistant_changed` reports the turn's frozen mode and locally
-  confirmed capture and playback state. `None` marks assistant release. If a call took
-  over, wait for `call_changed(None)` before reopening normal streams. Clear
-  state on `session(false)`.
+- Use `ReplyEnded` between segments and `Finish` after the final segment.
+  OpenLife keeps an open Ch4 player for 1500 ms. Without an open player,
+  teardown starts immediately. Use `End` to cancel immediately.
+- After `Finish`, send `Start { microphone }` to listen or continue with
+  `Reply` / `ReplyAt` and `Data`. A same-rate reply can reuse the player.
+  Navigation, recording and non-muted calls can interrupt the hold.
+  Submit new navigation audio only after `Finish` enters the session FIFO.
+- `Delegate::assistant_changed` reports the turn's frozen mode and locally
+  confirmed capture and playback state. `None` follows the final teardown
+  write. After call takeover, wait for `call_changed(None)` before reopening
+  normal streams. Clear state on `session(false)`.
 
 For standalone capture outside an assistant turn or call, send
 `HostCommand::Microphone(bool)`. It works alongside navigation prompts (`Navi`)
