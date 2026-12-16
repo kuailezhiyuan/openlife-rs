@@ -137,10 +137,16 @@ the `AudioProfile` returned by `SessionBehavior::audio_profile()` (default
 - `Reply` selects 16 kHz mono PCM16LE. In `TtsHalfDuplex`, `ReplyAt { rate }`
   selects another sample rate for a segment. Send `Data { timestamp_ms, data }`
   with timestamps relative to the reply. The first TTS packet opens Ch4.
-  After 700 ms without a locally confirmed packet the idle player closes.
-  The next packet reopens it at the same rate unless the host first sends
-  a new `ReplyAt` or `Reply` (16 kHz).
-- `ReplyEnded` closes one segment. `End` ends the turn.
+  During a segment, 700 ms of silence after the last confirmed write closes
+  the player. More data reopens it at the same rate unless the host first
+  sends a new `ReplyAt` or `Reply` (16 kHz).
+- Send `ReplyEnded` after each segment, including the last. In `TtsHalfDuplex`
+  this replaces the idle timeout with a 1500 ms hold on the open player.
+  New PCM or a same-rate reply reuses Ch4. Changing rate or reopening the
+  microphone closes the old player first. For a graceful finish, wait for
+  `Delegate::assistant_reply_ended()` for the last segment and
+  `SessionState::prompt_active == false` before sending `End`. Empty segments
+  also get an acknowledgement. `End` cancels any outstanding hold immediately.
   `Delegate::assistant_changed` reports the turn's frozen mode and locally
   confirmed capture and playback state. `None` marks assistant release. If a call took
   over, wait for `call_changed(None)` before reopening normal streams. Clear

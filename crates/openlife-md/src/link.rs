@@ -122,6 +122,11 @@ pub trait Delegate: Send + Sync {
     /// last release write. On disconnect clear state in session(false).
     fn assistant_changed(&self, _state: Option<crate::AssistantState>) {}
 
+    /// FIFO acknowledgement for each ReplyEnded processed in an active
+    /// TtsHalfDuplex turn, including empty segments. Earlier local writes are
+    /// complete. Ch4 can still be open until state_changed reports it idle.
+    fn assistant_reply_ended(&self) {}
+
     /// Called once after a final VR_IDLE in an audio batch is written locally.
     /// A standalone idle report counts even without a preceding VR_RUNNING.
     /// Intermediate reports and handshake snapshots do not trigger this callback.

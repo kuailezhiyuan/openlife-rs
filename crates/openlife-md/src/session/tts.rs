@@ -56,7 +56,7 @@ impl<W: Sender> Session<'_, W> {
 
     pub(super) fn prompt_deadline(&self) -> Option<Instant> {
         match self.prompt {
-            Prompt::Playing { deadline } if self.audio_ready() => Some(deadline),
+            Prompt::Playing { deadline, .. } if self.audio_ready() => Some(deadline),
             _ => None,
         }
     }

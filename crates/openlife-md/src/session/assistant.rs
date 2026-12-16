@@ -1,6 +1,7 @@
 //! The assistant's requested directions live only in the current MD turn.
 use super::audio::AudioStep::{self, *};
 use super::voice::{AssistantCommand, VrStatus::*};
+use super::Prompt;
 use crate::{frame, CallMode};
 use std::collections::VecDeque;
 
@@ -69,10 +70,15 @@ impl Turn {
         &mut self,
         command: AssistantCommand,
         vr_running: bool,
-        playing: bool,
+        prompt: &Prompt,
         steps: &mut VecDeque<AudioStep>,
     ) {
         let mode = self.profile.assistant;
+        let playing = matches!(prompt, Prompt::Playing { .. });
+        let tail_rate = match prompt {
+            Prompt::Playing { tail_rate, .. } => *tail_rate,
+            _ => None,
+        };
         let before = self.state(playing);
         let running = ReportVrModule(Running);
         let idle = ReportVrModule(Idle);
@@ -108,16 +114,26 @@ impl Turn {
                 tracing::warn!(rate, ?mode, "invalid assistant reply format");
                 return;
             }
-            Reply | ReplyAt { .. } if mode == TtsHalfDuplex && !playing => {
+            Reply | ReplyAt { .. }
+                if mode == TtsHalfDuplex && (!playing || tail_rate.is_some()) =>
+            {
                 if self.listening {
                     self.listening = false;
                     steps.extend([MicEnd, idle, VoiceReleased]);
                 }
-                self.rate = Some(if let ReplyAt { rate } = command {
+                let rate = if let ReplyAt { rate } = command {
                     rate
                 } else {
                     16_000
-                });
+                };
+                self.rate = Some(rate);
+                if let Some(previous) = tail_rate {
+                    if previous == rate {
+                        steps.push_back(HoldTts { tail_rate: None });
+                        return;
+                    }
+                    steps.push_back(TtsEnd);
+                }
             }
             Reply if self.rate.is_none() => {
                 if !vr_running {
@@ -135,7 +151,7 @@ impl Turn {
                     channels: 1,
                 });
             }
-            Data { timestamp_ms, data } if self.rate.is_some() => {
+            Data { timestamp_ms, data } if self.rate.is_some() || tail_rate.is_some() => {
                 let channel = if mode == TtsHalfDuplex {
                     frame::TTS
                 } else {
@@ -150,6 +166,7 @@ impl Turn {
                     return;
                 }
                 if mode == TtsHalfDuplex {
+                    self.rate = self.rate.or(tail_rate);
                     if !playing {
                         steps.push_back(TtsInit);
                     }
@@ -162,12 +179,21 @@ impl Turn {
                 }
                 return;
             }
-            ReplyEnded if self.rate.take().is_some() => match mode {
-                TtsHalfDuplex if playing => steps.push_back(TtsEnd),
-                TtsHalfDuplex => return,
-                VrHalfDuplex => steps.extend([VrStop, idle, VoiceReleased]),
-                VrFullDuplex => steps.push_back(VrStop),
-            },
+            ReplyEnded if mode == TtsHalfDuplex => {
+                if let Some(rate) = self.rate.take().filter(|_| playing) {
+                    steps.push_back(HoldTts {
+                        tail_rate: Some(rate),
+                    });
+                }
+                steps.push_back(ReplyAcknowledged);
+                return;
+            }
+            ReplyEnded if self.rate.take().is_some() => {
+                steps.push_back(VrStop);
+                if mode == VrHalfDuplex {
+                    steps.extend([idle, VoiceReleased]);
+                }
+            }
             _ => return,
         }
         let after = self.state(false);

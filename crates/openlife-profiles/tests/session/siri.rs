@@ -515,3 +515,46 @@ async fn tts_reselects_the_rate_after_idle_without_interrupting_hud_guidance() {
     })
     .await;
 }
+
+#[tokio::test(start_paused = true)]
+async fn honda_ch4_followup_reuses_navi_and_releases_before_listening() {
+    replay("20772104", |mut hu, session, host| async move {
+        host.audio.lock().unwrap().assistant = Some(openlife_md::AssistantMode::TtsHalfDuplex);
+        let issue = |cmd| session.try_send(Assistant(cmd)).unwrap();
+        let data = || Data {
+            timestamp_ms: 0,
+            data: vec![3, 4],
+        };
+        issue(Start { microphone: true });
+        start(&mut hu).await;
+        issue(ReplyAt { rate: 24000 });
+        expect(&mut hu, MIC_RECORD_END).await;
+        status(&mut hu, 0).await;
+        issue(data());
+        assert_eq!(
+            expect(&mut hu, MODULE_STATUS).await,
+            proto::module_status(proto::NAVI_MODULE, 1)
+        );
+        expect(&mut hu, NAVI_TTS_INIT).await;
+        expect(&mut hu, NAVI_TTS_DATA).await;
+        issue(ReplyEnded);
+        sync_input(&mut hu).await;
+        advance(Duration::from_millis(1200)).await;
+        issue(ReplyAt { rate: 24000 });
+        sync_input(&mut hu).await;
+        advance(Duration::from_millis(400)).await;
+        issue(data());
+        expect(&mut hu, NAVI_TTS_DATA).await;
+        issue(ReplyEnded);
+        let now = tokio::time::Instant::now();
+        issue(Microphone(true));
+        expect(&mut hu, NAVI_TTS_END).await;
+        assert_eq!(
+            expect(&mut hu, MODULE_STATUS).await,
+            proto::module_status(proto::NAVI_MODULE, 0)
+        );
+        start(&mut hu).await;
+        assert_eq!(now.elapsed(), Duration::ZERO);
+    })
+    .await;
+}

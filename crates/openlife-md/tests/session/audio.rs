@@ -53,6 +53,7 @@ struct Host {
     states: Mutex<Vec<crate::SessionState>>,
     releases: Mutex<usize>,
     calls: Mutex<Vec<Option<CallMode>>>,
+    reply_acks: Mutex<usize>,
     turns: Mutex<Vec<Option<crate::AssistantState>>>,
     profile: Arc<Mutex<AudioProfile>>,
     vr_reports: Arc<Mutex<Vec<std::time::Instant>>>,
@@ -82,6 +83,9 @@ impl Delegate for Host {
     }
     fn call_changed(&self, mode: Option<CallMode>) {
         self.calls.lock().unwrap().push(mode);
+    }
+    fn assistant_reply_ended(&self) {
+        *self.reply_acks.lock().unwrap() += 1;
     }
     fn assistant_changed(&self, state: Option<crate::AssistantState>) {
         self.turns.lock().unwrap().push(state);

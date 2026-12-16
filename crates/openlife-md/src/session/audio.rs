@@ -4,7 +4,7 @@ use super::assistant::{AssistantState, Turn};
 use super::behavior::{HostCommand, SessionEvent};
 use super::call::{Call, CallCommand, CallMode};
 use super::voice::{AssistantCommand, MicOwner, VrStatus};
-use super::{Prompt, Session, TTS_IDLE};
+use super::{Prompt, Session, TTS_IDLE, TTS_REPLY_HOLD};
 use crate::{proto, service::*};
 use anyhow::Result;
 use openlife_proto::transport::Sender;
@@ -69,6 +69,10 @@ pub(super) enum AudioStep {
         data: Vec<u8>,
     },
     TtsEnd,
+    HoldTts {
+        tail_rate: Option<u32>,
+    },
+    ReplyAcknowledged,
     PromptWritten,
     PromptEnded,
     WaitNavi,
@@ -160,7 +164,7 @@ impl<W: Sender> Session<'_, W> {
                         turn.command(
                             AssistantCommand::Microphone(true),
                             false,
-                            false,
+                            &Prompt::Closed,
                             &mut self.audio.queue,
                         );
                     }
@@ -172,7 +176,7 @@ impl<W: Sender> Session<'_, W> {
                     if command == AssistantCommand::End {
                         self.audio.release(running, playing);
                     } else {
-                        turn.command(command, running, playing, &mut self.audio.queue);
+                        turn.command(command, running, &self.prompt, &mut self.audio.queue);
                     }
                 }
             }
@@ -277,9 +281,19 @@ impl<W: Sender> Session<'_, W> {
                     self.notify_state_changed();
                     self.dispatch(SessionEvent::TtsStarting).await?;
                 }
+                // HeadSwap cancels the delayed stop on START or new PCM.
+                // Bound a START with no data too, so it cannot pin NAVI.
+                HoldTts { tail_rate } => {
+                    self.prompt = Prompt::Playing {
+                        deadline: Instant::now() + TTS_REPLY_HOLD,
+                        tail_rate,
+                    };
+                }
+                ReplyAcknowledged => self.ports.delegate.assistant_reply_ended(),
                 PromptWritten => {
                     self.prompt = Prompt::Playing {
                         deadline: Instant::now() + TTS_IDLE,
+                        tail_rate: None,
                     }
                 }
                 PromptEnded => {

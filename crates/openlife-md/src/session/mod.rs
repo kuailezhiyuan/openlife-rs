@@ -86,6 +86,7 @@ const PROBE_WAIT: Duration = Duration::from_secs(1);
 /// not coming. Long enough not to cut a sentence in two at the pause between two
 /// of them, short enough that the music comes back before anyone wonders why it
 /// stopped.
+const TTS_REPLY_HOLD: Duration = Duration::from_millis(1500);
 const TTS_IDLE: Duration = Duration::from_millis(700);
 
 /// The frame rates the video channel agrees to.
@@ -195,7 +196,10 @@ enum Prompt {
     Closed,
     Waiting,
     Writing,
-    Playing { deadline: Instant },
+    Playing {
+        deadline: Instant,
+        tail_rate: Option<u32>,
+    },
     Call,
 }
 

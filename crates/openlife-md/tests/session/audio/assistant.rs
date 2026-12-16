@@ -418,3 +418,111 @@ async fn invalid_rate_keeps_playback_and_a_due_timeout_precedes_the_next_format(
     .await
     .unwrap();
 }
+
+#[tokio::test(start_paused = true)]
+async fn tts_segment_ack_waits_for_pcm_and_duplicate_stop_does_not_extend_hold() {
+    let host = &Host::with_assistant_mode(TtsHalfDuplex);
+    let (tx, mut gates) = tokio::sync::mpsc::channel(1);
+    host.connect_with(
+        65536,
+        |pipe| Gated(pipe, tx),
+        |mut car, session, _| async move {
+            let info = gated_info(&mut car, &mut gates).await;
+            confirm_info(&mut car, info).await;
+            for cmd in [
+                Start { microphone: false },
+                Reply,
+                ReplyEnded,
+                Reply,
+                pcm(),
+                ReplyEnded,
+            ] {
+                session.send(Assistant(cmd)).await.unwrap();
+            }
+            car.expect(NAVI_TTS_INIT).await;
+            gates.recv().await.unwrap().send(Ok(())).unwrap();
+            car.expect(NAVI_TTS_DATA).await;
+            let tail = gates.recv().await.unwrap();
+            car.expect_silence(Duration::from_millis(800)).await;
+            assert_eq!(*host.reply_acks.lock().unwrap(), 1);
+            let confirmed = Instant::now();
+            tail.send(Ok(())).unwrap();
+            car.expect_silence(Duration::from_millis(800)).await;
+            assert_eq!(*host.reply_acks.lock().unwrap(), 2);
+            session.send(Assistant(ReplyEnded)).await.unwrap();
+            car.expect(NAVI_TTS_END).await;
+            assert_eq!(confirmed.elapsed(), Duration::from_millis(1500));
+            assert_eq!(*host.reply_acks.lock().unwrap(), 3);
+            assert!(host.states.lock().unwrap().last().unwrap().prompt_active);
+            gates.recv().await.unwrap().send(Ok(())).unwrap();
+            car.expect_silence(Duration::from_millis(1)).await;
+            assert!(!host.states.lock().unwrap().last().unwrap().prompt_active);
+            session.send(Assistant(End)).await.unwrap();
+            car.expect_silence(Duration::from_millis(1)).await;
+            assert_eq!(host.turns.lock().unwrap().last(), Some(&None));
+        },
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn tts_hold_reuses_pcm_but_reinitializes_on_rate_change_and_cancels_on_end() {
+    let host = &Host::with_assistant_mode(TtsHalfDuplex);
+    host.connect(65536, |mut car, session, _| async move {
+        car.introduce("20062100").await;
+        for cmd in [Start { microphone: false }, Reply, pcm(), ReplyEnded] {
+            session.send(Assistant(cmd)).await.unwrap();
+        }
+        car.expect(NAVI_TTS_INIT).await;
+        car.expect(NAVI_TTS_DATA).await;
+        car.expect_silence(Duration::from_millis(1000)).await;
+        session.send(Assistant(pcm())).await.unwrap();
+        car.expect(NAVI_TTS_DATA).await;
+        let now = Instant::now();
+        for cmd in [ReplyEnded, ReplyAt { rate: 24000 }, pcm(), ReplyEnded, End] {
+            session.send(Assistant(cmd)).await.unwrap();
+        }
+        car.expect(NAVI_TTS_END).await;
+        assert_eq!(
+            car.expect(NAVI_TTS_INIT).await.body,
+            proto::media_init(24000, 1)
+        );
+        car.expect(NAVI_TTS_DATA).await;
+        car.expect(NAVI_TTS_END).await;
+        assert_eq!(now.elapsed(), Duration::ZERO);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn call_preempts_a_held_reply_without_a_stale_tts_stop() {
+    let host = &Host::with_assistant_mode(TtsHalfDuplex);
+    host.connect(65536, |mut car, session, _| async move {
+        car.introduce("20062100").await;
+        for cmd in [Start { microphone: false }, Reply, pcm(), ReplyEnded] {
+            session.send(Assistant(cmd)).await.unwrap();
+        }
+        car.expect(NAVI_TTS_INIT).await;
+        car.expect(NAVI_TTS_DATA).await;
+        car.expect_silence(Duration::from_millis(10)).await;
+        let now = Instant::now();
+        session
+            .send(Call(CallCommand::Start {
+                muted: false,
+                microphone: false,
+            }))
+            .await
+            .unwrap();
+        car.expect(NAVI_TTS_END).await;
+        car.expect(NAVI_TTS_INIT).await;
+        assert_eq!(now.elapsed(), Duration::ZERO);
+        assert_eq!(host.turns.lock().unwrap().last(), Some(&None));
+        car.expect_silence(Duration::from_millis(1510)).await;
+        session.send(Call(CallCommand::End)).await.unwrap();
+        car.expect(NAVI_TTS_END).await;
+    })
+    .await
+    .unwrap();
+}
