@@ -1,0 +1,37 @@
+// Adapted from 674809/carlife f9522db3, Copyright 2018 The Baidu Authors, Apache-2.0.
+// OpenLife groups messages by domain and tracks field presence on input.
+syntax = "proto2";
+package carlife;
+
+message ModuleStatus {
+  optional int32 module = 1;
+  optional int32 state = 2;
+}
+
+message ModuleStatusList {
+  required int32 count = 1;
+  repeated ModuleStatus entries = 2;
+}
+
+message Subscription {
+  optional int32 module = 1;
+  optional bool supported = 2;
+  optional int32 frequency = 3;
+}
+
+message SubscriptionList {
+  optional int32 count = 1;
+  repeated Subscription entries = 2;
+}
+
+message VehicleInfo {
+  required int32 module = 1;
+  optional int32 flag = 2;
+  optional int32 frequency = 3;
+  optional int32 support_flag = 4;
+}
+
+message VehicleInfoList {
+  required int32 count = 1;
+  repeated VehicleInfo entries = 2;
+}

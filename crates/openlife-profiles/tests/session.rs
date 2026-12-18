@@ -5,8 +5,10 @@ use openlife_md::{
     machine::{Machine, ScreenOverride},
     proto,
     service::*,
-    session, Command, HostCommand, HostNavigation, NextTurn, Ports, RouteId, SessionBehavior,
-    SessionHandle, Subscriptions,
+    session,
+    wire::{self, Message as _},
+    Command, HostCommand, HostNavigation, NextTurn, Ports, RouteId, SessionBehavior, SessionHandle,
+    Subscriptions,
 };
 use openlife_profiles::ProfileBehavior;
 use std::{
@@ -98,8 +100,7 @@ async fn navigation_subscribed_before_statistics_survives_repeated_channel_repor
         );
         send(&mut hu, HU_DATA_SUBSCRIBE_START, &navigation).await;
         send(&mut hu, HU_INFO, &[]).await;
-        let mut stats = Vec::new();
-        proto::put_str(&mut stats, 4, "20772104");
+        let stats = statistics("20772104");
         for _ in 0..2 {
             send(&mut hu, HU_STATISTIC_INFO, &stats).await;
             assert_eq!(expect(&mut hu, MD_AUTHEN_RESULT).await, [8, 1]);
@@ -120,13 +121,16 @@ async fn navigation_subscribed_before_statistics_survives_repeated_channel_repor
 }
 
 #[tokio::test(start_paused = true)]
-async fn route_end_sends_stop_only_on_honda_20772104() {
+async fn route_exit_reports_idle_on_honda_and_generic_units() {
     use HostNavigation::*;
-    for (channel, exit) in [("20772104", 2), ("20772105", 0)] {
+    for channel in ["20772104", "20772105"] {
         replay(channel, |mut hu, session, _| async move {
             let route = RouteId(1);
             for end in [RouteEnded(route), SourceChanged] {
-                for (event, state) in [(RouteStarted(route), 1), (end, exit)] {
+                for (event, state) in [
+                    (RouteStarted(route), proto::NAVI_RUNNING),
+                    (end, proto::NAVI_IDLE),
+                ] {
                     session.try_send(HostCommand::Navigation(event)).unwrap();
                     assert_eq!(
                         expect(&mut hu, MODULE_STATUS).await,
@@ -141,7 +145,7 @@ async fn route_end_sends_stop_only_on_honda_20772104() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn honda_hides_and_stops_navigation_before_the_last_prompt_packet() {
+async fn honda_hides_and_releases_navigation_before_the_last_prompt_packet() {
     use openlife_md::{HostNavigation::*, Navi, TurnDetail};
     replay("20772104", |mut hu, session, host| async move {
         let route = RouteId(1);
@@ -175,13 +179,9 @@ async fn honda_hides_and_stops_navigation_before_the_last_prompt_packet() {
             assert_eq!(card.action, action);
             assert_eq!(card.road_name, road);
         }
-        // No host input: the session timer must refresh the last complete
-        // card by itself. A START echo must not replay SHOW in between.
-        let sent_at = tokio::time::Instant::now();
-        let keepalive = NextTurn::decode_time(&expect(&mut hu, NEXT_TURN).await).unwrap();
-        assert_eq!(sent_at.elapsed(), Duration::from_secs(2));
-        assert_eq!(keepalive.action, 2);
-        assert_eq!(keepalive.road_name, "新街");
+        // A quiet HUD must not queue another card before the control response.
+        tokio::time::advance(Duration::from_millis(2200)).await;
+        sync_input(&mut hu).await;
         nav(TurnPending(route));
         let sink = host.outlet.sink();
         sink.navi(Navi::Pcm {
@@ -195,7 +195,7 @@ async fn honda_hides_and_stops_navigation_before_the_last_prompt_packet() {
         assert_eq!(end.action, 3);
         assert_eq!(
             expect(&mut hu, MODULE_STATUS).await,
-            proto::module_status(proto::NAVI_MODULE, 2)
+            proto::module_status(proto::NAVI_MODULE, proto::NAVI_IDLE)
         );
         sink.navi(Navi::Pcm {
             timestamp_ms: 20,
@@ -204,7 +204,7 @@ async fn honda_hides_and_stops_navigation_before_the_last_prompt_packet() {
         sink.navi(Navi::Ended);
         assert_eq!(expect(&mut hu, NAVI_TTS_DATA).await, [3, 4]);
         expect(&mut hu, NAVI_TTS_END).await;
-        // Finishing Ch4 must not enqueue IDLE after the route's STOP.
+        // Finishing Ch4 must not enqueue another IDLE.
         nav(RouteStarted(RouteId(2)));
         assert_eq!(
             expect(&mut hu, MODULE_STATUS).await,
@@ -214,92 +214,16 @@ async fn honda_hides_and_stops_navigation_before_the_last_prompt_packet() {
     .await;
 }
 
-struct CallModeBehavior(ProfileBehavior, openlife_md::CallMode);
-
-impl SessionBehavior for CallModeBehavior {
-    fn handshake(
-        &mut self,
-        event: openlife_md::HandshakeEvent<'_>,
-    ) -> Vec<openlife_md::HandshakeStep> {
-        self.0.handshake(event)
-    }
-    fn subscriptions(&self) -> Subscriptions {
-        self.0.subscriptions()
-    }
-    fn tts_requires_navi(&self) -> bool {
-        self.0.tts_requires_navi()
-    }
-    fn accept_input(&mut self, now: std::time::Instant, event: &openlife_md::InputEvent) -> bool {
-        self.0.accept_input(now, event)
-    }
-    fn module_command(&self, control: openlife_md::ModuleControl) -> Option<Command> {
-        self.0.module_command(control)
-    }
-    fn accept_module_command(&mut self, now: std::time::Instant, command: Command) -> bool {
-        self.0.accept_module_command(now, command)
-    }
-    fn vr_running_reported(&mut self, now: std::time::Instant) {
-        self.0.vr_running_reported(now);
-    }
-    fn feature_configs(&mut self, configs: &[(String, i32)]) {
-        self.0.feature_configs(configs);
-    }
-    fn carlife_music(&self) -> bool {
-        self.0.carlife_music()
-    }
-    fn media_max_age(&self) -> Option<Duration> {
-        self.0.media_max_age()
-    }
-    fn call_mode(&self) -> openlife_md::CallMode {
-        self.1
-    }
-    fn call_changed(&mut self, mode: Option<openlife_md::CallMode>) {
-        self.0.call_changed(mode);
-    }
-    fn assistant(
-        &mut self,
-        command: openlife_md::AssistantCommand,
-    ) -> Vec<openlife_md::AudioCommand> {
-        self.0.assistant(command)
-    }
-    fn fixed_video_size(&self) -> Option<openlife_md::machine::Size> {
-        self.0.fixed_video_size()
-    }
-    fn video_pause_keepalive(&self) -> Option<Duration> {
-        self.0.video_pause_keepalive()
-    }
-    fn recover_video_on_foreground(&self) -> bool {
-        self.0.recover_video_on_foreground()
-    }
-    fn max_video_frame_bytes(&self) -> Option<usize> {
-        self.0.max_video_frame_bytes()
-    }
-    fn video_queue_limits(&self) -> Option<openlife_md::VideoQueueLimits> {
-        self.0.video_queue_limits()
-    }
-    fn filters_media(&self) -> bool {
-        self.0.filters_media()
-    }
-    fn filter_media(&mut self, track: &mut openlife_md::Track, art: &mut Option<Vec<u8>>) {
-        self.0.filter_media(track, art);
-    }
-    fn on_event(
-        &mut self,
-        now: std::time::Instant,
-        event: openlife_md::SessionEvent,
-    ) -> Vec<openlife_md::SessionAction> {
-        self.0.on_event(now, event)
-    }
-    fn next_deadline(&self) -> Option<std::time::Instant> {
-        self.0.next_deadline()
-    }
+struct AudioSettings {
+    assistant: Option<openlife_md::AssistantMode>,
+    call: Option<openlife_md::CallMode>,
 }
 
 struct AudioHost {
     connected: mpsc::UnboundedSender<SessionHandle>,
     outlet: Arc<openlife_md::outlet::Outlet>,
     bluetooth: bool,
-    call_mode: Option<openlife_md::CallMode>,
+    audio: Arc<Mutex<AudioSettings>>,
     events: Mutex<Vec<Event>>,
     releases: Mutex<usize>,
     report: Arc<openlife_md::report::Report>,
@@ -317,10 +241,16 @@ impl Delegate for AudioHost {
                 media: false,
             })
         };
-        match self.call_mode {
-            Some(mode) => Box::new(CallModeBehavior(base, mode)),
-            None => Box::new(base),
-        }
+        let settings = self.audio.clone();
+        Box::new(base.with_audio_config(move |audio| {
+            let settings = settings.lock().unwrap();
+            if let Some(mode) = settings.assistant {
+                audio.assistant = mode;
+            }
+            if let Some(mode) = settings.call {
+                audio.call = mode;
+            }
+        }))
     }
     fn connected(&self, session: SessionHandle) {
         self.connected.send(session).unwrap();
@@ -380,10 +310,16 @@ async fn replay<F: Future<Output = ()>>(
     .await;
 }
 
+fn statistics(channel: &str) -> Vec<u8> {
+    wire::StatisticsInfo {
+        channel: channel.into(),
+        ..Default::default()
+    }
+    .encode_to_vec()
+}
+
 async fn identify(hu: &mut DuplexStream, channel: &str) {
-    let mut stats = Vec::new();
-    proto::put_str(&mut stats, 4, channel);
-    send(hu, HU_STATISTIC_INFO, &stats).await;
+    send(hu, HU_STATISTIC_INFO, &statistics(channel)).await;
     for service in [MD_AUTHEN_RESULT, FEATURE_CONFIG_REQUEST, CAR_DATA_SUBSCRIBE] {
         expect(hu, service).await;
     }
@@ -411,7 +347,10 @@ async fn replay_host<F: Future<Output = ()>>(
         connected,
         outlet: Default::default(),
         bluetooth,
-        call_mode,
+        audio: Arc::new(Mutex::new(AudioSettings {
+            assistant: None,
+            call: call_mode,
+        })),
         events: Mutex::default(),
         releases: Mutex::default(),
         report: Default::default(),
@@ -436,7 +375,7 @@ async fn replay_host<F: Future<Output = ()>>(
         drive(hu, handles.recv().await.unwrap(), host.clone()).await;
     };
     let machine = Machine::default();
-    let (result, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
         tokio::join!(session::run(device, &machine, None, &ports), peer)
     })
     .await
@@ -490,12 +429,7 @@ async fn replay_civic_down_down_up_before_and_after_identification() {
         }
         for identified in [false, true] {
             if identified {
-                let mut stats = Vec::new();
-                proto::put_str(&mut stats, 4, "20772104");
-                send(&mut hu, HU_STATISTIC_INFO, &stats).await;
-                for service in [MD_AUTHEN_RESULT, FEATURE_CONFIG_REQUEST, CAR_DATA_SUBSCRIBE] {
-                    expect(&mut hu, service).await;
-                }
+                identify(&mut hu, "20772104").await;
             }
             // Both DOWNs in the field capture arrived at the same millisecond.
             for action in [0, 0, 1] {

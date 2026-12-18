@@ -114,7 +114,7 @@ pub fn max_body(channel: u32) -> u32 {
 /// sent by the car without it, a leftover in the library rather than a second
 /// convention. They are listed by name so the exception stays visible.
 pub fn from_car(service_type: u32) -> bool {
-    const SENT_BY_CAR_DESPITE_THE_BIT: [u32; 2] = [0x0001_0029, 0x0001_0032];
+    const SENT_BY_CAR_DESPITE_THE_BIT: [u32; 2] = [crate::service::HU_GEAR_INFO, 0x0001_0032];
     SENT_BY_CAR_DESPITE_THE_BIT.contains(&service_type) || service_type & 0x8000 != 0
 }
 
@@ -228,7 +228,7 @@ fn inner_size_for(channel: u32, mode: Channel7Mode, bytes: &[u8]) -> io::Result<
         (VEHICLE, Channel7Mode::Data8) => matches!(service >> 16, CMD | VEHICLE),
         (VEHICLE, Channel7Mode::Vehicle12) => {
             // PC HU car_data_sender (966b0e67) uses command service numbers on port 9440.
-            service >> 16 == VEHICLE || matches!(service, 0x1800f..=0x18013 | 0x18029 | 0x10029)
+            service >> 16 == VEHICLE || crate::service::is_vehicle_data(service)
         }
         _ => service >> 16 == channel,
     };
@@ -256,12 +256,49 @@ fn body_length(size: usize, bytes: &[u8]) -> u32 {
     }
 }
 
+/// A view of one inner frame without copying media payloads.
+#[derive(Debug, Clone, Copy)]
+pub struct MessageRef<'a> {
+    pub service_type: u32,
+    pub timestamp_ms: Option<u32>,
+    pub body: &'a [u8],
+}
+
 /// Splits a message back into its header and body.
 ///
 /// `None` means the header describes a body that is not all there, or a body
 /// larger than the channel allows — either way the chunk is not usable.
-pub fn decode(channel: u32, message: &[u8]) -> Option<Message> {
-    decode_for(channel, Channel7Mode::Vehicle12, message)
+pub fn decode_ref(channel: u32, message: &[u8]) -> Option<MessageRef<'_>> {
+    decode_ref_for(channel, Channel7Mode::Vehicle12, message)
+}
+
+/// Zero-copy [`decode_ref`] under the given channel-7 mode.
+pub fn decode_ref_for(
+    channel: u32,
+    mode: Channel7Mode,
+    message: &[u8],
+) -> Option<MessageRef<'_>> {
+    let head_len = head_len_for(channel, mode);
+    if message.len() < head_len {
+        return None;
+    }
+    let body_len = body_length(head_len, message) as usize;
+    let timestamp_ms =
+        (head_len == 12).then(|| u32::from_be_bytes(message[4..8].try_into().unwrap()));
+    if body_len > max_body(channel) as usize || head_len + body_len > message.len() {
+        return None;
+    }
+    let service_type = u32::from_be_bytes([
+        message[head_len - 4],
+        message[head_len - 3],
+        message[head_len - 2],
+        message[head_len - 1],
+    ]);
+    Some(MessageRef {
+        service_type,
+        timestamp_ms,
+        body: &message[head_len..head_len + body_len],
+    })
 }
 
 /// Owned variant of [`decode`] that reuses `message`'s allocation.
@@ -298,27 +335,17 @@ pub fn decode_owned_for(channel: u32, mode: Channel7Mode, mut message: Vec<u8>) 
 
 /// Splits a message back into its header and body under the given channel-7 mode.
 pub fn decode_for(channel: u32, mode: Channel7Mode, message: &[u8]) -> Option<Message> {
-    let head_len = head_len_for(channel, mode);
-    if message.len() < head_len {
-        return None;
-    }
-    let body_len = body_length(head_len, message) as usize;
-    let timestamp_ms =
-        (head_len == 12).then(|| u32::from_be_bytes(message[4..8].try_into().unwrap()));
-    if body_len > max_body(channel) as usize || head_len + body_len > message.len() {
-        return None;
-    }
-    let service_type = u32::from_be_bytes([
-        message[head_len - 4],
-        message[head_len - 3],
-        message[head_len - 2],
-        message[head_len - 1],
-    ]);
+    let m = decode_ref_for(channel, mode, message)?;
     Some(Message {
-        service_type,
-        timestamp_ms,
-        body: message[head_len..head_len + body_len].to_vec(),
+        service_type: m.service_type,
+        timestamp_ms: m.timestamp_ms,
+        body: m.body.to_vec(),
     })
+}
+
+/// Owned form of [decode_ref].
+pub fn decode(channel: u32, message: &[u8]) -> Option<Message> {
+    decode_for(channel, Channel7Mode::Vehicle12, message)
 }
 
 /// Fills `buf`, returning how much arrived before the far end stopped.

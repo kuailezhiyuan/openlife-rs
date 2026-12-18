@@ -619,7 +619,9 @@ async fn unrelated_prompt_and_keyframe_do_not_wait_for_a_host_module_write() {
                 data: vec![1, 2],
             });
             car.expect(NAVI_TTS_INIT).await;
+            gates.recv().await.unwrap().send(Ok(())).unwrap();
             car.expect(NAVI_TTS_DATA).await;
+            gates.recv().await.unwrap().send(Ok(())).unwrap();
             pending.send(Ok(())).unwrap();
         },
     )
@@ -655,9 +657,9 @@ async fn reset_without_start_recovers_once_at_the_end_of_the_default_cooldown() 
         });
         car.expect(NAVI_TTS_INIT).await;
         car.expect(NAVI_TTS_DATA).await;
-        car.expect(NAVI_TTS_END).await;
         car.expect(VIDEO_HEARTBEAT).await;
         assert_eq!(*presses.0.lock().unwrap(), [Command::KeyFrame]);
+        car.expect(NAVI_TTS_END).await;
         car.expect(VIDEO_HEARTBEAT).await;
         car.expect_silence(Duration::from_millis(1)).await;
         assert_eq!(*presses.0.lock().unwrap(), [Command::KeyFrame; 2]);

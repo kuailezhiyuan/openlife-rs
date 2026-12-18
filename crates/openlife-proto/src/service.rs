@@ -21,7 +21,6 @@ pub const HU_LAUNCH_MODE_MUSIC: u32 = 0x0001_8020;
 pub const HU_GO_TO_FOREGROUND: u32 = 0x0001_8025;
 pub const HU_STATISTIC_INFO: u32 = 0x0001_8027;
 pub const HU_MODULE_CONTROL: u32 = 0x0001_8028;
-pub const HU_GEAR_INFO: u32 = 0x0001_8029;
 pub const HU_CAR_DATA_SUBSCRIBE_DONE: u32 = 0x0001_8032;
 pub const HU_DATA_SUBSCRIBE: u32 = 0x0001_8043;
 pub const HU_DATA_SUBSCRIBE_START: u32 = 0x0001_8045;
@@ -139,7 +138,11 @@ pub const TOUCH_UI_ACTION_SOUND: u32 = 0x0006_0009;
 pub const HU_CAR_GYROSCOPE: u32 = 0x0001_8011;
 pub const HU_CAR_ACCELERATION: u32 = 0x0001_8012;
 pub const HU_CAR_OIL: u32 = 0x0001_8013;
+/// Vehicle Lib sends gear without the direction bit. PC Tool sets it.
+pub const HU_GEAR_INFO: u32 = 0x0001_0029;
+pub const HU_CAR_DATA_GEAR: u32 = 0x0001_8029;
 
+pub const ASSISTANT_GUIDE: u32 = 0x0001_0047;
 pub const NEXT_TURN: u32 = 0x0001_0030;
 pub const TOUCH_ACTION_DOWN: u32 = 0x0006_8002;
 pub const TOUCH_ACTION_UP: u32 = 0x0006_8003;
@@ -157,6 +160,12 @@ pub const TOUCH_MULTI: u32 = 0x0006_800E;
 pub fn is_vehicle_data(service: u32) -> bool {
     matches!(
         service,
-        HU_CAR_VELOCITY | HU_CAR_GPS | HU_CAR_GYROSCOPE | HU_CAR_ACCELERATION | HU_CAR_OIL
+        HU_CAR_VELOCITY
+            | HU_CAR_GPS
+            | HU_CAR_GYROSCOPE
+            | HU_CAR_ACCELERATION
+            | HU_CAR_OIL
+            | HU_GEAR_INFO
+            | HU_CAR_DATA_GEAR
     )
 }

@@ -14,6 +14,7 @@ use crate::link::{Delegate, Event, Input, Location};
 use crate::machine::{ChannelEntry, Machine};
 use crate::outlet::Outlet;
 use crate::report::Report;
+use crate::wire::{self, Message as _};
 use crate::{
     HostCommand, HostNavigation, PanelInput, RouteId, SessionAction, SessionBehavior, SessionEvent,
     SessionHandle, StandardBehavior,
@@ -53,9 +54,12 @@ fn no_location() -> Arc<dyn Location> {
 
 type BehaviorFactory = Box<dyn Fn() -> Box<dyn SessionBehavior> + Send + Sync>;
 
+type GearReport = (i32, u32, Option<u32>);
+
 /// What a session tells the host, for a test to read back.
 #[derive(Default)]
 struct Watched {
+    gears: Mutex<Vec<GearReport>>,
     events: Mutex<Vec<Event>>,
     behavior: Option<BehaviorFactory>,
     handle: Mutex<Option<SessionHandle>>,
@@ -71,6 +75,13 @@ impl Watched {
 }
 
 impl Delegate for Watched {
+    fn gear(&self, gear: i32, channel: u32, timestamp_ms: Option<u32>) {
+        self.gears
+            .lock()
+            .unwrap()
+            .push((gear, channel, timestamp_ms));
+    }
+
     fn event(&self, event: Event) {
         self.events.lock().unwrap().push(event);
     }
@@ -314,9 +325,7 @@ impl Car {
     }
 
     async fn version(&mut self, major: i32) {
-        let mut version = Vec::new();
-        proto::put_int(&mut version, 1, major);
-        proto::put_int(&mut version, 2, 0);
+        let version = wire::ProtocolVersion { major, minor: 0 }.encode_to_vec();
         self.send(HU_PROTOCOL_VERSION, &version).await;
         assert_eq!(self.expect(MATCH_STATUS).await.body, [8, 1]);
     }
@@ -362,7 +371,10 @@ impl Car {
         self.send(HU_VIDEO_ENCODER_INIT, &proto::video_encoder_info(asked))
             .await;
         let answer = self.expect(VIDEO_ENCODER_INIT_DONE).await;
-        assert_eq!(proto::decode_video_encoder_info(&answer.body), served);
+        assert_eq!(
+            wire::VideoEncoderInfo::decode(answer.body.as_slice()).unwrap(),
+            served
+        );
         self.expect(FOREGROUND).await;
     }
 
@@ -402,14 +414,17 @@ impl Car {
 /// What the car sends when it asks about a module, or asks to be sent it: a
 /// count and that many `{moduleID}` entries.
 fn module_list(modules: &[i32]) -> Vec<u8> {
-    let mut out = Vec::new();
-    proto::put_int(&mut out, 1, modules.len() as i32);
-    for module in modules {
-        let mut entry = Vec::new();
-        proto::put_int(&mut entry, 1, *module);
-        proto::put_bytes(&mut out, 2, &entry);
+    wire::SubscriptionList {
+        count: Some(modules.len() as i32),
+        entries: modules
+            .iter()
+            .map(|&module| wire::Subscription {
+                module: Some(module),
+                ..Default::default()
+            })
+            .collect(),
     }
-    out
+    .encode_to_vec()
 }
 
 fn asked() -> proto::VideoEncoderInfo {
@@ -433,16 +448,19 @@ fn preset() -> proto::VideoEncoderInfo {
 /// What the car answers when asked what vehicle data it has: a count and
 /// that many `{moduleID, flag, frequency}` entries.
 fn vehicle_list(modules: &[(i32, i32)]) -> Vec<u8> {
-    let mut out = Vec::new();
-    proto::put_int(&mut out, 1, modules.len() as i32);
-    for (module, flag) in modules {
-        let mut entry = Vec::new();
-        proto::put_int(&mut entry, 1, *module);
-        proto::put_int(&mut entry, 2, *flag);
-        proto::put_int(&mut entry, 3, 0);
-        proto::put_bytes(&mut out, 2, &entry);
+    wire::VehicleInfoList {
+        count: modules.len() as i32,
+        entries: modules
+            .iter()
+            .map(|&(module, flag)| wire::VehicleInfo {
+                module,
+                flag: Some(flag),
+                frequency: Some(0),
+                support_flag: None,
+            })
+            .collect(),
     }
-    out
+    .encode_to_vec()
 }
 
 /// A fix at 30.317880 N, 120.128094 E, 45.6 m up and moving at 12.34 km/h.
@@ -453,22 +471,24 @@ fn position() -> Vec<u8> {
 /// The same report with the antenna state given: `-1` is a receiver that has
 /// lost its satellites, and it keeps reporting.
 fn position_with(antenna_state: i32) -> Vec<u8> {
-    let mut body = Vec::new();
-    proto::put_int(&mut body, 1, antenna_state);
-    proto::put_int(&mut body, 3, 30_317_880);
-    proto::put_int(&mut body, 4, 120_128_094);
-    proto::put_int(&mut body, 5, 456);
-    proto::put_int(&mut body, 6, 1234);
-    proto::put_int(&mut body, 7, 900);
-    proto::put_int(&mut body, 8, 2026);
-    proto::put_int(&mut body, 9, 10);
-    proto::put_int(&mut body, 10, 20);
-    proto::put_int(&mut body, 11, 14);
-    proto::put_int(&mut body, 12, 33);
-    proto::put_int(&mut body, 13, 57);
-    proto::put_int(&mut body, 20, 35);
-    proto::put_int(&mut body, 21, 20);
-    body
+    wire::Gps {
+        antenna_state: Some(antenna_state as u64),
+        latitude: Some(30_317_880),
+        longitude: Some(120_128_094),
+        height: Some(456),
+        speed: Some(1234),
+        heading: Some(900),
+        year: Some(2026),
+        month: Some(10),
+        day: Some(20),
+        hour: Some(14),
+        minute: Some(33),
+        second: Some(57),
+        hor_pos_error: Some(35),
+        vert_pos_error: Some(20),
+        ..Default::default()
+    }
+    .encode_to_vec()
 }
 
 /// The signal a tap on the phone's icon arrives on, and the handle a test
@@ -480,10 +500,19 @@ fn home() -> Arc<Notify> {
 /// The car's statistics, which is where the channel number it is judged by
 /// arrives.
 fn statistics(channel: &str) -> Vec<u8> {
-    let mut body = Vec::new();
-    proto::put_str(&mut body, 2, "7.0.0");
-    proto::put_str(&mut body, 4, channel);
-    body
+    wire::StatisticsInfo {
+        version_name: "7.0.0".into(),
+        channel: channel.into(),
+        ..Default::default()
+    }
+    .encode_to_vec()
+}
+
+fn challenge(value: &str) -> Vec<u8> {
+    wire::AuthenRequest {
+        random_value: value.into(),
+    }
+    .encode_to_vec()
 }
 
 /// What a phone makes of a car that names this channel.
@@ -579,22 +608,17 @@ async fn the_cars_challenge_is_answered_with_the_key_that_was_put_in() {
     let (pem, key) = a_key_of_its_own();
     let cfg = Machine::default();
     let (device, pipe) = tokio::io::duplex(64 * 1024);
-    let challenge = "9f2c1a_4.6.0";
+    let nonce = "9f2c1a_4.6.0";
 
     let car = tokio::spawn(async move {
         let mut car = Car { pipe };
-        let mut body = Vec::new();
-        proto::put_str(&mut body, 1, challenge);
-        car.send(HU_AUTHEN_REQUEST, &body).await;
+        car.send(HU_AUTHEN_REQUEST, &challenge(nonce)).await;
 
         let answer = car.expect(MD_AUTHEN_RESPONSE).await;
-        // The car reads one string field out of it, which is where the
-        // answer is.
-        let Some(proto::Field::Bytes { number: 1, value }) =
-            proto::Fields::new(&answer.body).next_field()
-        else {
-            panic!("the answer is not the string field it should be");
-        };
+        let value = wire::AuthenResponse::decode(answer.body.as_slice())
+            .unwrap()
+            .encrypt_value
+            .expect("the car receives a signed challenge");
         let sealed = BASE64.decode(value).expect("Base64");
         assert_eq!(sealed.len(), 128, "one block of the key the car was given");
         // What the car does with it: the public half, and a comparison with
@@ -602,7 +626,7 @@ async fn the_cars_challenge_is_answered_with_the_key_that_was_put_in() {
         key.to_public_key()
             .verify(
                 rsa::pkcs1v15::Pkcs1v15Sign::new_unprefixed(),
-                challenge.as_bytes(),
+                nonce.as_bytes(),
                 &sealed,
             )
             .expect("the car's check passes");
@@ -1178,7 +1202,7 @@ async fn a_prompt_that_goes_quiet_is_ended_for_it() {
         car.expect(NAVI_TTS_END).await;
         // And it arrives once: a second one would be closing a player the
         // car no longer has.
-        car.expect_silence(TTS_IDLE * 2).await;
+        car.expect_silence(TTS_HOLD * 2).await;
 
         // The same stream speaking again is a new player, announced with the
         // format it was last given.
@@ -1908,9 +1932,11 @@ async fn the_cars_question_about_what_this_device_can_provide_is_answered() {
 /// A speed as the car reports it: the number on its own, which is what a car
 /// that leaves the optional stamp out sends.
 fn speed(speed: i32) -> Vec<u8> {
-    let mut body = Vec::new();
-    proto::put_int(&mut body, 1, speed);
-    body
+    wire::Speed {
+        speed: Some(speed),
+        timestamp_ms: None,
+    }
+    .encode_to_vec()
 }
 
 /// The stamp a report carries is the only moment it is true at, and it is
@@ -2201,9 +2227,7 @@ async fn a_challenge_with_no_key_behind_it_is_left_alone() {
 
     let car = tokio::spawn(async move {
         let mut car = Car { pipe };
-        let mut challenge = Vec::new();
-        proto::put_str(&mut challenge, 1, "A_B");
-        car.send(HU_AUTHEN_REQUEST, &challenge).await;
+        car.send(HU_AUTHEN_REQUEST, &challenge("A_B")).await;
         car.expect_silence(Duration::from_millis(500)).await;
 
         // Still there: the next question is answered as it would have been.
@@ -2322,8 +2346,10 @@ async fn a_panel_key_is_read_rather_than_dropped_on_the_floor() {
 
     let car = tokio::spawn(async move {
         let mut car = Car { pipe };
-        let mut key = Vec::new();
-        proto::put_int(&mut key, 1, 0x14);
+        let key = wire::HardKey {
+            keycode: Some(0x14),
+        }
+        .encode_to_vec();
         car.send(TOUCH_HARD_KEY, &key).await;
         // Nothing answers it, so the session must simply carry on.
         car.expect_silence(Duration::from_millis(300)).await;

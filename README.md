@@ -72,8 +72,11 @@ The decoder does not infer contacts or synthesize gestures.
 
 Override `Delegate::state_changed(SessionState)` to observe synchronous changes
 to `video_active`, `microphone_active`, and `prompt_active`, and
-`Delegate::voice_released()` to be notified once the final `VR_MODULE_STATUS`
-idle write in an assistant/audio batch completes locally.
+`Delegate::voice_released()` to be notified after local VR release writes
+complete (including `VR_STOP` after `VR=0` for half-duplex Ch5 playback). A
+single assistant turn can fire `voice_released()` more than once when capture
+and playback release separately; use `Delegate::assistant_changed(None)` for
+turn completion.
 
 Override `SessionBehavior::subscriptions` to opt into navigation (module 0) or
 media metadata (module 2) at connection start—before `HU_STATISTIC_INFO` arrives.
@@ -86,7 +89,9 @@ keeps its original unsolicited behavior. Audio streams are independent.
 Use `HostCommand::Navigation` (`HostNavigation`) for route changes, turns,
 `TurnPending(RouteId)` (keep the displayed card while suspending refresh/replay),
 and `TurnHidden(RouteId)`. The session sends turns only while the HU has an
-active turn-by-turn subscription.
+active turn-by-turn subscription. On route end or source change, the standard
+and Honda profiles hide a displayed, subscribed turn (action 3, turn 24)
+before sending `NAVI=0`. Ch4 can finish playing independently.
 Select `TurnDetail::TimeSeconds` or `TurnDetail::Icon` for field 6. On
 receive, `NextTurn::decode_time` and `NextTurn::decode_icon` select only
 the requested wire type, including when both occur in one message.
@@ -98,9 +103,11 @@ Gear reporting remains unresolved.
 ## Session control
 
 Each connection gets a fresh `SessionBehavior` from `Delegate::behavior`.
-The default `StandardBehavior` starts navigation prompts immediately and
-limits keyframe requests to one attempt every two seconds while the screen
-stream is open. Custom behaviors can:
+The default `StandardBehavior` starts navigation prompts immediately, limits
+keyframe requests to one attempt every two seconds while the screen stream is
+open, and maps Ch1 `VR=1` to `Command::Siri` with 1500 ms VR echo suppression
+and 500 ms cross-channel voice-key debounce (preserved across channel
+identification). Custom behaviors can:
 
 - Configure video sizing and recovery (`fixed_video_size`,
   `video_pause_keepalive`, `recover_video_on_foreground`,
@@ -109,26 +116,77 @@ stream is open. Custom behaviors can:
   (`feature_configs`, `carlife_music`), and defer Ch4 TTS until `NAVI` opens
   (`tts_requires_navi`).
 - Filter physical inputs (`accept_input`), map/filter module controls
-  (`module_command`, `accept_module_command`), and expand unified assistant
-  intents (`assistant`).
+  (`module_command`, `accept_module_command`), and supply per-turn/per-call
+  audio settings (`audio_profile`).
 - Filter a copy of the current track and artwork (`filter_media`), return
   ordered actions from `on_event`, and schedule a monotonic deadline with
   `next_deadline`. Forward unhandled events to a per-connection
   `StandardBehavior` to retain its default actions.
 
-Keep the `SessionHandle` passed to `Delegate::connected`. Navigation,
-assistant (`HostCommand::Assistant(AssistantCommand)` with `Listen`, `Reply`,
-`Data`, and `End`), and call (`HostCommand::Call(CallCommand)`) commands share
-one bounded FIFO (capacity 8). Use `try_send` in callbacks and `send().await`
-outside the session loop. Success means the command was queued. Navigation,
-assistant, and call commands wait until the initial module list has been sent.
+Keep the `SessionHandle` passed to `Delegate::connected`. Navigation
+(`HostCommand::Navigation`), assistant (`HostCommand::Assistant`), standalone
+microphone (`HostCommand::Microphone(bool)`), and call (`HostCommand::Call`)
+commands share one bounded FIFO (capacity 8) and are exported by `openlife_md`.
+Use `try_send` in callbacks and `send().await` outside the session loop.
+Success means the command was queued. These commands wait until the initial
+module list has been sent.
+
+Every assistant turn begins with an explicit
+`HostCommand::Assistant(AssistantCommand::Start { microphone })`, which freezes
+the `AudioProfile` returned by `SessionBehavior::audio_profile()` (default
+`TtsHalfDuplex` on both the generic and built-in profiles) for the duration of
+that turn. Starting with `microphone: false` does not claim VR ahead of time.
+
+- `Microphone(bool)` sets capture demand within the active turn.
+  In `TtsHalfDuplex` and `VrHalfDuplex`, requesting capture sends
+  `MIC_START → VR=1`, closing capture sends `MIC_END → VR=0` and fires
+  `voice_released`, a reply closes capture, and resuming capture stops playback.
+  `VrFullDuplex` controls both directions independently at the protocol level,
+  without guaranteeing real-device full duplex (the head unit may still mute
+  playback while recording).
+- In `TtsHalfDuplex` (default), `Reply` selects 16 kHz mono PCM16LE and
+  `ReplyAt { rate }` selects another sample rate for a segment. Send
+  `Data { timestamp_ms, data }` with timestamps relative to the reply. The first
+  PCM packet ensures `NAVI=1` before opening Ch4 (sharing `NAVI` with an active
+  route without releasing route ownership). During a segment, 700 ms of silence
+  after the last confirmed write closes the player. More data reopens it at the
+  same rate unless the host first sends a new `ReplyAt` or `Reply` (16 kHz).
+- In `VrHalfDuplex` (selectable via `with_audio_config`), `Reply` selects
+  16 kHz mono PCM16LE and immediately closes and releases an active microphone
+  (`MIC_END → VR=0`). Only the first valid PCM packet opens Ch5
+  (`VR=1 → VR_INIT → VR_DATA`, with no extra `MIC_END` on a direct reply) and
+  sets `reply_active` after the write completes. Empty replies send neither
+  `VR_INIT` nor `VR_STOP`. On normal reply end or when switching back to
+  listening, playback releases with `VR=0 → VR_STOP` before firing
+  `voice_released` (call preemption still stops playback before releasing VR).
+- Use `ReplyEnded` between segments and `Finish` after the final segment.
+  OpenLife keeps an open Ch4 player for 1500 ms. Without an open player,
+  teardown starts immediately. Use `End` to cancel immediately.
+- After `Finish`, send `Start { microphone }` to listen or continue with
+  `Reply` / `ReplyAt` and `Data`. A same-rate reply can reuse the player.
+  Navigation, recording and non-muted calls can interrupt the hold.
+  Submit new navigation audio only after `Finish` enters the session FIFO.
+- `Delegate::assistant_changed` reports the turn's frozen mode and locally
+  confirmed capture and playback state. `None` follows the final teardown
+  write. `Delegate::voice_released` may fire multiple times within a single turn
+  as capture and playback release separately. After call takeover, wait for
+  `call_changed(None)` before reopening normal streams. Clear state on
+  `session(false)`.
+
+For standalone capture outside an assistant turn or call, send
+`HostCommand::Microphone(bool)`. It works alongside navigation prompts (`Navi`)
+and reports through `Delegate::state_changed` and `Delegate::voice_released`.
 
 The `Outlet` maintains bounded queues for video (8 frames, preserving keyframes),
 music (`Media`, 28 frames + 2 control slots), navigation prompts (`Navi`,
-8 frames + 2 control slots), duplex call voice (`Voice`, 8 frames), and
-now-playing metadata (`NowPlaying`, 8 items). The session serves control and
-speech before alternating between music and video. After `closed().await`,
-the outlet feeds are available for reconnection.
+8 frames + 2 control slots; supports sample-rate changes via `Navi::Format` and
+holds Ch4 for 1500 ms after the last confirmed PCM write or `Navi::Ended`.
+Same-format prompts reuse the player. Format changes, assistant starts and
+non-muted calls can end the hold immediately), and
+now-playing metadata (`NowPlaying`, 8 items). The session serves control,
+ordered audio steps, and navigation prompts before alternating between music
+and video. After `closed().await`, the outlet feeds are available for
+reconnection.
 
 ## Head-unit profiles (`openlife-profiles`)
 
@@ -156,6 +214,10 @@ fn behavior(&self) -> Box<dyn SessionBehavior> {
         })
         // Optional when the host routes music over Bluetooth:
         // .with_bluetooth_music()
+        // Optional per-turn/per-call AudioProfile override:
+        // .with_audio_config(|audio| {
+        //     audio.call = openlife_profiles::CallMode::TtsMic;
+        // })
     )
 }
 ```
@@ -167,8 +229,12 @@ semantics, and a step-by-step guide to adding new brands or head-unit models.
 ## Call audio
 
 Send `HostCommand::Call` over `SessionHandle` to drive a phone call.
-`CallCommand::Start { microphone }` uses the profile's `SessionBehavior::call_mode()`
-(default `CallMode::DownlinkOnly`).
+`CallCommand::Start { microphone, muted }` selects `CallMode::Muted` when
+`muted` is `true` (leaving the current audio owner untouched, e.g. for Bluetooth
+calls) and otherwise freezes `SessionBehavior::audio_profile().call` (default
+`CallMode::DownlinkOnly`) for that call. On `ProfileBehavior`, use
+`with_audio_config(|audio| ...)` to override `AudioProfile` defaults for
+subsequent turns and calls without affecting active ones.
 
 | Mode | Downlink channel | PCM16LE format | Microphone |
 | --- | --- | --- | --- |
@@ -180,18 +246,45 @@ Send `HostCommand::Call` over `SessionHandle` to drive a phone call.
 
 Request microphone capture only when the host recorder needs it. Capture uses
 Ch5 VR at 16 kHz mono. Use `mode.playback_format()` for downlink
-resampling.
+resampling. Even in duplex modes, real-device full duplex is not guaranteed by
+the head unit.
 The host sends `CallCommand::Microphone`, `CallCommand::Pcm` and `CallCommand::End`, while `openlife-md` controls the underlying channel and module sequencing.
-`Delegate::call_changed(Some(mode))` reports the chosen mode before playback begins, and `None` fires after local teardown writes complete.
+`Delegate::call_changed(Some(mode))` fires when `Start` is accepted, before playback writes begin; on non-muted takeover of an active assistant turn, `call_changed(Some(mode))` precedes `assistant_changed(None)`, which follows assistant teardown and precedes call player `INIT`.
+`call_changed(None)` fires after final local teardown writes complete.
 Clear call state in `Delegate::session(false)` as well, since a disconnect can interrupt pending writes.
 Non-muted calls take over ordinary media, prompt and voice audio, so wait for `call_changed(None)` before reopening normal streams.
 
 ```rust
-session.send(HostCommand::Call(CallCommand::Start { microphone: false })).await?;
+let start = CallCommand::Start {
+    microphone: false,
+    muted: false,
+};
+session.send(HostCommand::Call(start)).await?;
 session.send(HostCommand::Call(CallCommand::Microphone(true))).await?;
 session.send(HostCommand::Call(CallCommand::Pcm { timestamp_ms, data })).await?;
 session.send(HostCommand::Call(CallCommand::End)).await?;
 ```
+
+## Transport tracing (`openlife-trace`)
+
+`openlife-trace` is an optional standalone crate shared by both MD and HU
+endpoints. No other crate depends on it by default. It wraps any `Transport`
+(or `Sender`) without session or UI dependencies.
+
+- Construct `Diagnostics::new(Role::Md)` or `Diagnostics::new(Role::Hu)` and
+  call `diagnostics.wrap(transport, mode, observer)` or `wrap_sender`. Choose
+  `Mode::Usb` for a serial USB writer and `Mode::Tcp` for queued TCP writes.
+- Implement `Observer` with synchronous, non-blocking callbacks.
+  `Observer::raw_frame` borrows complete inner frames (including media) at
+  `submitted` before send or `received` right after receipt. When
+  `debug_enabled()` is true, `Observer::log` receives Chinese summary lines
+  and `Observer::control` receives the original control payloads. The log hides
+  heartbeats, progress updates and stream data unless `include_frequent()` is true.
+- `Diagnostics::status(mode)` returns frame/byte counters and write timings.
+  `Diagnostics::handshake()` exports a bounded raw Ch1 control transcript
+  without redaction. Use `reset_handshake()` before the next connection.
+- Ordinary TCP sends report `socket_queued`. USB and confirmed writes report
+  `written` on local completion. Playback on the peer requires separate verification.
 
 ## Workspace
 
@@ -202,7 +295,18 @@ session.send(HostCommand::Call(CallCommand::End)).await?;
   unified `ProfileBehavior` state machine.
 - `openlife-usb` provides Linux FunctionFS and accessory transports.
 - `openlife-tcp` provides the listener and connector for either peer.
+- `openlife-trace` provides optional transport tracing and diagnostics for both
+  MD and HU endpoints (no default dependency).
 - `openlife-hu` runs a [plaintext head unit](docs/hu-md-interop.md) over TCP, a duplex stream or [USB](docs/hu-md-interop.md#usb-receiver) with the `usb` feature.
+
+Domain-grouped proto2 definitions in [`crates/openlife-proto/proto`](crates/openlife-proto/proto)
+are adapted from the Apache-2.0 schemas in
+[674809/carlife](https://github.com/674809/carlife/tree/f9522db31a5244b89a2f3f555b2e0ad882b48674/CarLife-Vehicle-Lib/LibSource/protobuf/proto)
+and cross-checked against
+[MeshHun/carlife_pc_tool](https://github.com/MeshHun/carlife_pc_tool/tree/966b0e67bffc4bf105f3d2df2ec68155a87c725c).
+`openlife-proto` compiles them at build time into `openlife_proto::wire` with
+`prost-build` and `protoc-bin-vendored`, so supported build hosts do not need a
+system `protoc`. Outer framing and business validation remain handled separately.
 
 ## Verify on Linux
 

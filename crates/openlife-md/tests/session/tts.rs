@@ -49,7 +49,7 @@ fn delayed_prompt(events: Arc<Mutex<Vec<SessionEvent>>>) -> Watched {
 }
 
 #[tokio::test(start_paused = true)]
-async fn prompt_backlog_preserves_end_and_next_format_without_waiting_for_idle() {
+async fn prompt_backlog_closes_immediately_only_on_format_change() {
     let watched = Watched::default();
     let ports = ports(
         Arc::new(Outlet::new()),
@@ -90,7 +90,10 @@ async fn prompt_backlog_preserves_end_and_next_format_without_waiting_for_idle()
             }
             let last_data = Instant::now();
             car.expect(NAVI_TTS_END).await;
-            assert_eq!(last_data.elapsed(), Duration::ZERO);
+            assert_eq!(
+                last_data.elapsed(),
+                Duration::from_millis(if rate == 16_000 { 0 } else { 1500 })
+            );
         }
     };
     let (result, ()) = tokio::join!(run(device, &settings, None, &ports), peer);
@@ -146,10 +149,7 @@ async fn delayed_init_holds_the_first_pcm_and_explicit_end_or_silence_closes_onc
                 assert_eq!(pcm.body, [n as u8, 0]);
             }
             car.expect(NAVI_TTS_END).await;
-            assert_eq!(
-                start.elapsed(),
-                Duration::from_millis(if explicit { 100 } else { 800 })
-            );
+            assert_eq!(start.elapsed(), Duration::from_millis(1600));
             assert_eq!(
                 car.expect(MODULE_STATUS).await.body,
                 proto::module_status(proto::NAVI_MODULE, proto::NAVI_IDLE)
@@ -212,7 +212,9 @@ async fn due_tts_init_waits_for_the_navigation_module_write() {
         ));
         module.send(Ok(())).unwrap();
         car.expect(NAVI_TTS_INIT).await;
+        gates.recv().await.unwrap().send(Ok(())).unwrap();
         assert_eq!(car.expect(NAVI_TTS_DATA).await.body, [1, 2]);
+        gates.recv().await.unwrap().send(Ok(())).unwrap();
     };
     let (result, ()) = tokio::join!(
         run_transport(Gated(device, tx), &settings, None, &ports),
@@ -310,7 +312,9 @@ async fn prompt_sharing_navi_waits_for_an_in_flight_route_write() {
         car.expect_silence(Duration::from_millis(150)).await;
         module.send(Ok(())).unwrap();
         car.expect(NAVI_TTS_INIT).await;
+        gates.recv().await.unwrap().send(Ok(())).unwrap();
         assert_eq!(car.expect(NAVI_TTS_DATA).await.body, [3, 4]);
+        gates.recv().await.unwrap().send(Ok(())).unwrap();
     };
     let (result, ()) = tokio::join!(
         run_transport(Gated(device, tx), &settings, None, &ports),
@@ -337,7 +341,10 @@ async fn queued_call_end_cannot_defer_the_tick_that_opens_its_prompt() {
         car.introduce("20062100").await;
         let session = watched.handle();
         session
-            .try_send(Call(CallCommand::Start { microphone: false }))
+            .try_send(Call(CallCommand::Start {
+                muted: false,
+                microphone: false,
+            }))
             .unwrap();
         session.try_send(Call(CallCommand::End)).unwrap();
         for id in [MODULE_STATUS, NAVI_TTS_INIT, NAVI_TTS_END, MODULE_STATUS] {
@@ -349,5 +356,37 @@ async fn queued_call_end_cannot_defer_the_tick_that_opens_its_prompt() {
     })
     .await
     .unwrap();
+    result.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn oversized_navigation_pcm_does_not_start_or_disconnect_the_player() {
+    let host = Watched::default();
+    let ports = ports(
+        Arc::new(Outlet::new()),
+        &host,
+        home(),
+        Arc::new(Report::new()),
+        no_location(),
+    );
+    let sink = ports.outlet.sink();
+    let (device, pipe) = tokio::io::duplex(65536);
+    let settings = Machine::default();
+    let peer = async move {
+        let mut car = Car { pipe };
+        car.introduce("20062100").await;
+        sink.navi(Navi::Pcm {
+            timestamp_ms: 0,
+            data: vec![0; frame::max_body(frame::TTS) as usize + 2],
+        });
+        car.expect_silence(Duration::from_millis(10)).await;
+        sink.navi(Navi::Pcm {
+            timestamp_ms: 20,
+            data: vec![1, 2],
+        });
+        car.expect(NAVI_TTS_INIT).await;
+        assert_eq!(car.expect(NAVI_TTS_DATA).await.body, [1, 2]);
+    };
+    let (result, ()) = tokio::join!(run(device, &settings, None, &ports), peer);
     result.unwrap();
 }

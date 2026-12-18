@@ -20,14 +20,17 @@ flowchart TD
     Proto["openlife-proto（帧编解码、MD5/RSA 认证、协议消息与 Transport 抽象）"]
     Usb["openlife-usb（Linux FunctionFS / /dev/usb_accessory）"]
     Tcp["openlife-tcp（7 通道 TCP Listener / Connector）"]
+    Trace["openlife-trace（可选传输追踪与诊断，MD/HU 共用）"]
 
     Host --> Profiles
     Host --> Md
+    Host -.->|"按需可选"| Trace
     Profiles --> Md
     Md --> Proto
     Md -.->|"Linux 默认 feature: functionfs"| Usb
     Usb --> Proto
     Tcp --> Proto
+    Trace --> Proto
 ```
 
 | Crate | 职责 | 说明 |
@@ -37,6 +40,7 @@ flowchart TD
 | `openlife-profiles` | 车机兼容策略层 | 三层静态配置继承（`generic → 品牌基线 → 具体渠道号`）与唯一兼容状态机 `ProfileBehavior`；引入时默认关闭 `openlife-md` 的 `functionfs` feature |
 | `openlife-usb` | Linux USB 传输层 | 仅限 Linux，提供自管 Gadget 的 `FunctionFs` 与对接系统 `/dev/usb_accessory` 的 `Accessory` |
 | `openlife-tcp` | 7 通道 TCP 传输层 | 提供 MD 监听端 `Listeners` 与 HU 连接端 `connect` |
+| `openlife-trace` | 可选传输追踪层 | 独立可选 crate，MD/HU 两端共用，提供 `Transport`/`Sender` 诊断包装、计数与原始握手导出 |
 | `openlife-hu` | 车机端（HU）预留 | 预留给车机端（Head Unit）协议引擎 |
 
 ---
@@ -82,7 +86,7 @@ openlife-profiles = { git = "https://github.com/kuailezhiyuan/openlife-rs" }
   - `delegate: &dyn Delegate`：生命周期、行为策略（`ProfileBehavior`）、身份、屏幕/渠道参数与同步事件回调
   - `input: Arc<dyn Input>`：接收过滤并解码后的触摸、按键与关键帧请求
   - `home: Arc<Notify>`：触发时向车机发送 `GO_TO_DESKTOP`
-  - `outlet: Arc<Outlet>`：音视频、TTS、双工通话与媒体信息队列（通过 `outlet.sink()` 写入）
+  - `outlet: Arc<Outlet>`：音视频、导航播报（TTS）与媒体信息队列（通过 `outlet.sink()` 写入）
   - `report: Arc<Report>`：线程安全的状态快照，供宿主状态页读取
   - `location: Arc<dyn Location>`：接收车机上报 GPS 转换后的 NMEA 语句块
   - `voice: Arc<dyn Voice>`：接收车机麦克风上行的 16 kHz 单声道 16-bit 小端 PCM
@@ -157,7 +161,7 @@ impl Delegate for AppHost {
     }
 
     fn voice_released(&self) {
-        // 语音批处理中最终的 VR_IDLE 写入完成后触发
+        // 本地 VR 释放写入完成后触发（含 Ch5 半双工 VR=0 → VR_STOP；单轮助手可能触发多次）
     }
 }
 
@@ -222,12 +226,22 @@ async fn run_example() -> anyhow::Result<()> {
    - `navigation = true`：响应模块 `0` 查询；仅在车机订阅处于激活状态时下发 `NEXT_TURN`。
    - `media = false`（默认）：保留原有非订阅模式，可直接主动推送 `MEDIA_INFO` 与进度条且不受 `HU_DATA_SUBSCRIBE_STOP(2)` 关闭。
    - `media = true`：响应模块 `2` 查询，并在首次 `START` 前保持静默、仅在激活期间下发歌曲与进度。
-2. **控制队列 vs 媒体队列的职责划分**：
-   - **`SessionHandle`（容量 `8` 的有界 FIFO）**：用于发送 `HostCommand::Navigation`（含 `RouteStarted`、`TurnChanged`、`TurnPending`、`TurnHidden`、`RouteEnded`、`SourceChanged`）、`HostCommand::Assistant`（`Listen`、`Reply`、`Data`、`End`）以及 `HostCommand::Audio`。其中 `Navigation` 与 `Assistant` 会等待 `MD_INFO` 及 500 ms 初始模块列表发出后才释放，`Audio` 等待 `MD_INFO`。
-   - **`Outlet::sink()`**：用于推入高频媒体与状态流——`video`/`submit_video`（默认 8 帧，优先保留关键帧）、`media`（28 帧 + 2 个控制预留槽，防止 `Format`/`Ended` 被满队列 PCM 挤掉）、`navi`（8 帧 + 2 个控制预留槽，空闲 `700 ms` 自动发 `NAVI_TTS_END`）、`voice`（8 帧，用于双向通话，无空闲超时）、`playing`（8 帧，封面限制 `MAX_ARTWORK` = 30 KiB）以及 `stream(bool)`（切换视频源时清理待发帧并推进代次）。
-3. **语音通路互斥**：同一条连接上发送首条 `HostCommand::Audio` 或使用 `HostCommand::Assistant` 时，会话接管语音控制；**切勿在同一连接混用 `HostCommand::Audio` 与 `Outlet::voice`**。普通双向通话请走 `Outlet::voice`，需要按轮次控制听/说切换的语音助手请走 `HostCommand::Assistant`。
-4. **会话写入优先级调度**：事件循环优先服务控制通道与本地写入完成确认，其次交替服务 Ch4 播报与 Ch5 语音，最后在 Ch3 音乐与 Ch2 视频之间交替调度，防止大流量视频饿死控制信令或语音播报。
-5. **输入与事件观测**：无论 `SessionBehavior::accept_input` 是否过滤掉某个输入（例如本田的同点重复按下过滤），`Delegate::event(Event::Input(...))` 始终能观察到原始报文。
+   - 通用和本田在路线结束或换源时，若箭头已显示且仍订阅，先发 `action=3, next_turn=24` 撤下箭头，随即发 `NAVI=0`。Ch4 继续播完。
+2. **控制队列与媒体队列**
+   - `SessionHandle` 的 FIFO 容量为 8。`HostCommand::Navigation`、`Assistant`、`Microphone` 和 `Call` 在 `MD_INFO` 和初始模块列表发出后按序执行。发送成功仅表示入队。
+   - **`Outlet::sink()`**：用于推入高频媒体与状态流——`video`/`submit_video`（默认 8 帧，优先保留关键帧）、`media`（28 帧 + 2 个控制预留槽，防止 `Format`/`Ended` 被满队列 PCM 挤掉）、`navi`（8 帧 + 2 个控制预留槽，支持通过 `Navi::Format` 切换采样率，最后一帧 PCM 本地写入确认或收到 `Navi::Ended` 后保留播放器 `1500 ms`，同格式续播复用播放器，切换格式、助手启动和非静音通话可立即打断）、`playing`（8 帧，封面限制 `MAX_ARTWORK` = 30 KiB）以及 `stream(bool)`（切换视频源时清理待发帧并推进代次）。
+3. **语音与通话控制**由宿主发送意图，OpenLife 负责通道写序。回调仅表示本地写入完成，不承诺真机全双工，车机实际放音行为仍以实测为准。
+   - 助手与非静音通话在开始时从 `SessionBehavior::audio_profile()` 读取并冻结本轮/本通配置（通用与本田 `20772104` 均默认 `AssistantMode::TtsHalfDuplex` 与 `CallMode::DownlinkOnly`）；`ProfileBehavior` 可通过 `.with_audio_config(|audio| ...)` 闭包手动切换助手模式（如 `VrHalfDuplex` / `VrFullDuplex`）或通话模式，仅作用于后续新轮次或新通话，不影响进行中的会话。
+   - 用 `HostCommand::Assistant` 发送 `Start { microphone }` 开启一轮（`microphone: false` 时不提前占用 VR），随后用 `Microphone(bool)` 控制收音。用 `Reply`（16 kHz 单声道 PCM16LE）或 `TtsHalfDuplex` 下的 `ReplyAt { rate }` 指定回复格式，再发送 `Data { timestamp_ms, data }`。两种半双工模式下，实际请求收音按 `MIC_START → VR=1`，关麦按 `MIC_END → VR=0` 并释放；回复前关麦，恢复收音前停止回复。`VrFullDuplex` 允许独立控制录放，车机仍可能在录音时静音。
+   - 默认 `TtsHalfDuplex` 下，Ch4 在收到首包 PCM 时先确保 `NAVI=1` 再开启播放（与活动导航路线共享 `NAVI`，不误关路线状态）。段内最后一帧本地写入确认后静默 700 ms，播放器自动关闭；后续数据可按原采样率重开，也可先用 `ReplyAt` 换采样率或用 `Reply` 恢复 16 kHz。
+   - 可选 `VrHalfDuplex` 下，收到 `Reply` 即关闭并释放已开启的麦克风，首包有效 PCM 到达才按 `VR=1 → VR_INIT → VR_DATA` 开启 Ch5（直接回复无多余 `MIC_END`），首包写完后才报告 `reply_active=true`；空回复不发 `VR_INIT` 或 `VR_STOP`。正常结束或直接切回收音时先发 `VR=0 → VR_STOP` 再触发 `voice_released`（通话打断仍优先发 `VR_STOP` 再释放）。
+   - 中间段结束发 `ReplyEnded`，末段自然结束发 `Finish`。OpenLife 会将已打开的 Ch4 播放器保留 1500 ms，没有播放器则立即收尾。要立即取消可发 `End`。收尾写入完成后通过 `assistant_changed(None)` 通知宿主。
+   - `Finish` 入队后即可投递新导航。若要再次收音或回复，发 `Start { microphone }`，再按需发 `Reply` 或 `ReplyAt` 和 `Data`。同采样率的回复可以复用播放器。导航、录音和非静音通话都能打断等待。
+   - 独立录音用 `HostCommand::Microphone(bool)`，可与普通导航播报共用，状态通过 `Delegate::state_changed` 和 `Delegate::voice_released` 通知。
+   - 通话通过 `HostCommand::Call(CallCommand::Start { microphone, muted })` 启动：`muted = true` 进入 `CallMode::Muted` 且不打断当前音频归属（如蓝牙通话）；`muted = false` 冻结 `audio_profile().call`（默认 `DownlinkOnly`），随后用 `CallCommand::Microphone`、`Pcm`（按 `CallMode::playback_format()`）、`End` 驱动。
+   - 回调顺序：`Delegate::assistant_changed` 报告显式轮次冻结的模式与本地确认的收放状态；`Delegate::voice_released` 在单轮助手中可能因收音与播报分段释放而触发多次，轮次结束以 `assistant_changed(None)` 为准；`Delegate::call_changed(Some(mode))` 在受理 `Start` 时先于播放写入触发。非静音通话接管助手轮次时，`call_changed(Some(mode))` 先于 `assistant_changed(None)`（后者在助手收尾写入完成后、通话播放 `INIT` 前触发）。通话接管后需等 `call_changed(None)` 再恢复普通音频流，断线时在 `session(false)` 清空状态。
+4. **会话写入优先级调度**：事件循环优先服务控制通道与本地写入完成确认，其次按序推进音频队列与 Ch4 导航播报，最后在 Ch3 音乐与 Ch2 视频之间交替调度，防止大流量视频饿死控制信令或语音播报。
+5. **输入与事件观测**：无论 `SessionBehavior::accept_input` 是否过滤掉某个输入（例如本田的同点重复按下过滤，或通用 `StandardBehavior` 的 Ch1 `VR=1` 唤醒 1500 ms 回声过滤与跨通道 500 ms 语音键去抖），`Delegate::event(Event::Input(...))` 始终能观察到原始报文。
 
 ---
 
@@ -257,6 +271,18 @@ OpenLife 将所有非标准车机兼容逻辑收口在 [`openlife-profiles`](cra
 
 ---
 
+## 传输追踪与诊断（`openlife-trace`）
+
+`openlife-trace` 是独立可选 crate，供 MD 与 HU 两端共用。其他 crate 默认不依赖它，不引入会话层或 UI 依赖，可直接包装任意 `Transport`（或 `Sender`）。
+
+- 用 `Diagnostics::new(Role::Md)` 或 `Diagnostics::new(Role::Hu)` 指定本端。调用 `diagnostics.wrap(transport, mode, observer)` 包装连接，单独包装发送端可用 `wrap_sender`。按传输方式选择 `Mode::Usb` 或 `Mode::Tcp`。
+- `Observer` 回调同步执行，应避免阻塞。`raw_frame` 在提交前（`submitted`）和接收后（`received`）借用完整内帧，包含音视频。
+- 开启 `debug_enabled()` 后，`log` 输出中文摘要，`control` 提供原始控制报文负载。中文日志默认过滤心跳、播放进度和音视频数据包，可用 `include_frequent()` 显示。
+- `status(mode)` 返回收发计数和耗时。`handshake()` 手动导出有容量限制的 Ch1 握手记录，包含未脱敏的设备信息。重连前用 `reset_handshake()` 清空。
+- TCP 普通发送返回 `socket_queued`，表示已入队。USB 和确认写入完成后记录 `written`，表示本地已写完，实际播放情况仍需对端验证。
+
+---
+
 ## 构建与验证
 
 工作区测试全部基于内存流、Socket Pair 与 TCP 回环实现，不需要真实车机、USB 硬件或签名私钥：
@@ -268,6 +294,8 @@ cargo test -p openlife-md --no-default-features --locked
 ```
 
 在 macOS 上开发时，`openlife-usb` 的 Linux 实现和 `openlife-md` 默认 `functionfs` feature 会被条件编译跳过；完整 Linux 行为与交叉构建请以 Linux 环境和 CI 为准。
+
+[`crates/openlife-proto/proto`](crates/openlife-proto/proto) 中按领域分组的 proto2 定义参考自 [674809/carlife](https://github.com/674809/carlife/tree/f9522db31a5244b89a2f3f555b2e0ad882b48674/CarLife-Vehicle-Lib/LibSource/protobuf/proto)（Apache 2.0）并对照 [MeshHun/carlife_pc_tool](https://github.com/MeshHun/carlife_pc_tool/tree/966b0e67bffc4bf105f3d2df2ec68155a87c725c) 整理。构建时由 `prost-build` 配合 `protoc-bin-vendored` 自动生成 `openlife_proto::wire`，在支持的构建机上无需手动安装 `protoc`；外层帧编解码与业务校验仍单独处理。
 
 ---
 

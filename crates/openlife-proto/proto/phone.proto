@@ -1,0 +1,39 @@
+// Adapted from 674809/carlife f9522db3
+// Copyright 2018 The Baidu Authors
+// SPDX-License-Identifier: Apache-2.0
+
+syntax = "proto2";
+package carlife;
+
+message Contacts {
+  required int32 cid = 1;
+  required string name = 2;
+  required string number = 3;
+}
+
+message ContactsList {
+  required int32 count = 1;
+  repeated Contacts entries = 2;
+}
+
+message CallRecords {
+  required int32 cid = 1;
+  required string name = 2;
+  required string number = 3;
+  required string duration = 4;
+  required string time = 5;
+
+  enum CallRecordsType {
+    DEFAULT_TYPE = 0;
+    INCOMING_TYPE = 1;
+    OUTGOING_TYPE = 2;
+    MISSED_TYPE = 3;
+  }
+
+  required CallRecordsType type = 6 [default = DEFAULT_TYPE];
+}
+
+message CallRecordsList {
+  required int32 count = 1;
+  repeated CallRecords entries = 2;
+}

@@ -1,5 +1,6 @@
 //! Independent local write confirmations. Only the session polls these
 //! futures, and each lane holds at most one outstanding confirmation.
+use super::audio::AudioState;
 use super::behavior::{NavigationStatus, SessionAction, SessionEvent};
 use super::Session;
 use crate::{frame, proto, Command};
@@ -15,13 +16,12 @@ const MAX_DEFERRED_ACTIONS: usize = 64;
 #[derive(Default)]
 pub(super) struct Writes {
     pub greeting: Option<Pending<std::vec::IntoIter<super::handshake::HandshakeStep>>>,
-    pub audio: Option<Pending<super::voice::AfterWrite>>,
-    pub audio_tail: std::vec::IntoIter<super::voice::AudioCommand>,
-    pub tts_end: Option<Pending<()>>,
+    pub audio: Option<Pending<()>>,
     pub module: Option<Pending<()>>,
     pub media: Option<Pending<()>>,
     pub idr: Option<Pending<usize>>,
     actions: VecDeque<SessionAction>,
+    assistant_raised_navi: bool,
 }
 
 impl Writes {
@@ -123,10 +123,17 @@ impl<W: Sender> Session<'_, W> {
                 .actions
                 .retain(|action| !matches!(action, SessionAction::SendNextTurn(_)));
         }
-        let independent_prompt =
-            matches!(event, SessionEvent::TtsStarting) && !self.behavior.tts_requires_navi();
+        let independent_prompt = matches!(event, SessionEvent::TtsStarting)
+            && !matches!(self.audio.state, AudioState::Assistant(_))
+            && !self.behavior.tts_requires_navi();
+        if matches!(event, SessionEvent::TtsEnded) && self.writes.assistant_raised_navi {
+            self.writes.enqueue(
+                SessionAction::SetNaviModule(NavigationStatus::Idle),
+                self.writes.module.is_some(),
+            )?;
+        }
         let actions = self.behavior.on_event(Instant::now().into_std(), event);
-        if actions.is_empty() {
+        if actions.is_empty() && self.writes.actions.is_empty() {
             return Ok(());
         }
         for action in actions {
@@ -134,7 +141,7 @@ impl<W: Sender> Session<'_, W> {
                 SessionAction::RequestKeyframe => self.press_keyframe().await?,
                 SessionAction::ResendNowPlaying => self.write_media().await?,
                 SessionAction::EmitTtsInit if independent_prompt => {
-                    self.emit_tts_init().await?;
+                    self.emit_tts_init();
                 }
                 other => {
                     let module_busy = self.writes.module.is_some();
@@ -143,6 +150,13 @@ impl<W: Sender> Session<'_, W> {
             }
         }
         self.flush_actions().await
+    }
+
+    async fn write_navi(&mut self, state: i32) -> Result<()> {
+        let body = proto::module_status(proto::NAVI_MODULE, state);
+        self.writes.module = Some(self.start_write(MODULE_STATUS, 0, &body, ()).await?);
+        self.navi_module = state;
+        Ok(())
     }
 
     pub(super) async fn flush_actions(&mut self) -> Result<()> {
@@ -157,9 +171,11 @@ impl<W: Sender> Session<'_, W> {
                         NavigationStatus::Running => proto::NAVI_RUNNING,
                         NavigationStatus::Stopped => proto::NAVI_STOP,
                     };
-                    let body = proto::module_status(proto::NAVI_MODULE, state);
-                    self.writes.module = Some(self.start_write(MODULE_STATUS, 0, &body, ()).await?);
-                    self.navi_module = state;
+                    // A route can take over NAVI while a reply is playing.
+                    if !self.writes.assistant_raised_navi || self.navi_module != state {
+                        self.write_navi(state).await?;
+                    }
+                    self.writes.assistant_raised_navi = false;
                 }
                 SessionAction::SendNextTurn(turn) => {
                     if self.subscriptions.tbt_active() {
@@ -167,7 +183,15 @@ impl<W: Sender> Session<'_, W> {
                     }
                 }
                 SessionAction::RequestKeyframe => self.press_keyframe().await?,
-                SessionAction::EmitTtsInit => self.emit_tts_init().await?,
+                SessionAction::EmitTtsInit
+                    if matches!(self.audio.state, AudioState::Assistant(_))
+                        && self.navi_module != proto::NAVI_RUNNING =>
+                {
+                    self.write_navi(proto::NAVI_RUNNING).await?;
+                    self.writes.assistant_raised_navi = true;
+                    self.writes.actions.push_front(SessionAction::EmitTtsInit);
+                }
+                SessionAction::EmitTtsInit => self.emit_tts_init(),
                 SessionAction::ResendNowPlaying => self.write_media().await?,
             }
         }

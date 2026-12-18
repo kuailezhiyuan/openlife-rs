@@ -1,0 +1,72 @@
+// Adapted from 674809/carlife f9522db3
+// Copyright 2018 The Baidu Authors
+// SPDX-License-Identifier: Apache-2.0
+
+syntax = "proto2";
+package carlife;
+
+// The second pointer extends the original single-finger messages.
+// Both coordinates must be present together, including at (0, 0).
+message TouchAction {
+  optional int32 action = 1;
+  optional int32 x = 2;
+  optional int32 y = 3;
+  optional int32 second_x = 4;
+  optional int32 second_y = 5;
+}
+
+message TouchSinglePoint {
+  optional int32 x = 1;
+  optional int32 y = 2;
+  optional int32 second_x = 3;
+  optional int32 second_y = 4;
+}
+
+message HardKey {
+  optional int32 keycode = 1;
+}
+
+message TouchEvent {
+  required int32 type = 1;
+  required int32 code = 2;
+  required int32 value = 3;
+}
+
+message TouchEventDevice {
+  required int32 cid = 1;
+  required int32 eventx = 2;
+  required int32 screen_width = 3;
+  required int32 screen_height = 4;
+  required int32 abs_x_min = 5;
+  required int32 abs_x_max = 6;
+  required int32 abs_y_min = 7;
+  required int32 abs_y_max = 8;
+  required string device = 9;
+  repeated TouchEvent down_event = 10;
+  repeated TouchEvent up_event = 11;
+  repeated TouchEvent move_event = 12;
+}
+
+message TouchEventAllDevice {
+  required int32 version = 1;
+  required int32 count = 2;
+  repeated TouchEventDevice devices = 3;
+}
+
+message TouchFling {
+  required int32 x1 = 1;
+  required int32 y1 = 2;
+  required int32 x2 = 3;
+  required int32 y2 = 4;
+  required float velocity_x = 5;
+  required float velocity_y = 6;
+}
+
+message TouchScroll {
+  required int32 x1 = 1;
+  required int32 y1 = 2;
+  required int32 x2 = 3;
+  required int32 y2 = 4;
+  required float distance_x = 5;
+  required float distance_y = 6;
+}

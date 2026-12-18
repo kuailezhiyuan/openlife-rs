@@ -2,11 +2,15 @@ use super::*;
 use openlife_md::{Media, Navi, NowPlaying, Position, Track};
 
 async fn mode(hu: &mut DuplexStream, value: i32) {
-    let mut entry = Vec::new();
-    proto::put_str(&mut entry, 1, "AUDIO_TRANSMISSION_MODE");
-    proto::put_int(&mut entry, 2, value);
-    let mut body = vec![8, 1];
-    proto::put_bytes(&mut body, 2, &entry);
+    let body = wire::FeatureConfigList {
+        count: 1,
+        entries: vec![wire::FeatureConfig {
+            key: Some("AUDIO_TRANSMISSION_MODE".into()),
+            value: Some(value),
+        }],
+        ..Default::default()
+    }
+    .encode_to_vec();
     send(hu, HU_FEATURE_CONFIG_RESPONSE, &body).await;
 }
 
@@ -145,7 +149,10 @@ async fn bluetooth_from_host_or_early_features_keeps_keys_metadata_and_speech() 
                 expect(&mut hu, NAVI_TTS_INIT).await;
                 assert_eq!(expect(&mut hu, NAVI_TTS_DATA).await, [1, 2]);
                 session
-                    .send(HostCommand::Call(CallCommand::Start { microphone: true }))
+                    .send(HostCommand::Call(CallCommand::Start {
+                        muted: false,
+                        microphone: true,
+                    }))
                     .await
                     .unwrap();
                 session
@@ -247,7 +254,10 @@ async fn late_bluetooth_cannot_erase_the_player_a_call_must_stop() {
             });
             tokio::time::sleep(Duration::from_millis(10)).await;
             session
-                .send(HostCommand::Call(CallCommand::Start { microphone: false }))
+                .send(HostCommand::Call(CallCommand::Start {
+                    muted: false,
+                    microphone: false,
+                }))
                 .await
                 .unwrap();
             expect(&mut hu, MEDIA_STOP).await;

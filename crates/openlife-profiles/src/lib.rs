@@ -4,7 +4,7 @@ pub mod honda;
 
 pub use behavior::ProfileBehavior;
 use openlife_md::machine::Size;
-pub use openlife_md::{CallMode, VideoQueueLimits, VideoRecovery};
+pub use openlife_md::{AssistantMode, AudioProfile, CallMode, VideoQueueLimits, VideoRecovery};
 use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -25,15 +25,12 @@ pub struct Profile {
     pub media_max_age: Option<Duration>,
     pub duplicate_down_window: Option<Duration>,
     pub hud: Option<Hud>,
-    pub siri_half_duplex: bool,
-    /// Used only when the host requests automatic call routing.
-    pub call_mode: CallMode,
+    pub audio: AudioProfile,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Hud {
     pub update_interval: Duration,
-    pub keepalive_interval: Duration,
 }
 
 impl Profile {
@@ -43,8 +40,10 @@ impl Profile {
             media_max_age: None,
             duplicate_down_window: None,
             hud: None,
-            siri_half_duplex: false,
-            call_mode: CallMode::DownlinkOnly,
+            audio: AudioProfile {
+                assistant: AssistantMode::TtsHalfDuplex,
+                call: CallMode::DownlinkOnly,
+            },
             video: VideoProfile {
                 fixed_size: None,
                 pause_keepalive: None,

@@ -17,6 +17,18 @@ use super::{clock, Encoder, Session, FALLBACK, MAX_FPS, MIN_FPS};
 use crate::link::Event;
 use crate::report::{Geometry, Physical, Statistic};
 use crate::{frame, names, proto};
+use openlife_proto::{
+    vehicle::{Gps, Speed},
+    wire, VehicleData,
+};
+
+fn decode_body<T: wire::Message + Default>(message: &frame::Message) -> Option<T> {
+    T::decode(message.body.as_slice())
+        .inspect_err(
+            |error| tracing::warn!(service=message.service_type,%error,"invalid CarLife message"),
+        )
+        .ok()
+}
 
 /// A panel key as one of the commands the CarPlay side sends, or nothing when the
 /// key is the car's own business.
@@ -168,8 +180,8 @@ impl<W: Sender> Session<'_, W> {
             return Ok(());
         }
 
-        if is_vehicle_data(message.service_type) {
-            if let Some(data) = crate::VehicleData::decode(message.service_type, &message.body) {
+        let report_vehicle = |data: Option<VehicleData>| {
+            if let Some(data) = data {
                 self.ports.delegate.event(Event::Vehicle {
                     channel: chunk.channel,
                     timestamp_ms: message.timestamp_ms,
@@ -178,12 +190,18 @@ impl<W: Sender> Session<'_, W> {
             } else {
                 tracing::warn!(service = message.service_type, "incomplete vehicle event");
             }
-            // Legacy location and speed reports also accept partial fixes.
-            if !matches!(message.service_type, HU_CAR_GPS | HU_CAR_VELOCITY) {
-                return Ok(());
-            }
-        }
+        };
         match message.service_type {
+            HU_GEAR_INFO | HU_CAR_DATA_GEAR => match proto::decode_gear(&message.body) {
+                Some(gear) => self
+                    .ports
+                    .delegate
+                    .gear(gear, chunk.channel, message.timestamp_ms),
+                None => tracing::warn!(service = message.service_type, "invalid gear report"),
+            },
+            HU_CAR_GYROSCOPE | HU_CAR_ACCELERATION | HU_CAR_OIL => {
+                report_vehicle(VehicleData::decode(message.service_type, &message.body))
+            }
             HU_PROTOCOL_VERSION => {
                 self.handshake(HandshakeEvent::Version {
                     body: &message.body,
@@ -192,17 +210,19 @@ impl<W: Sender> Session<'_, W> {
                 .await?
             }
             HU_INFO => {
-                let info = proto::decode_hu_info(&message.body);
+                let Some(info) = decode_body::<wire::DeviceInfo>(&message) else {
+                    return Ok(());
+                };
                 tracing::info!(
                     "carlife.msg.recv service_type={} os={:?} manufacturer={:?} model={:?} \
                      release={:?} btaddress={:?} btname={:?}",
                     names::ServiceType(HU_INFO),
-                    info.os,
-                    info.manufacturer,
-                    info.model,
-                    info.release,
-                    info.bt_address,
-                    info.bt_name
+                    info.os(),
+                    info.manufacturer(),
+                    info.model(),
+                    info.release(),
+                    info.bt_address(),
+                    info.version_or_bt_name()
                 );
                 self.handshake(HandshakeEvent::HuInfo {
                     version: self.car_version,
@@ -210,7 +230,9 @@ impl<W: Sender> Session<'_, W> {
                 .await?;
             }
             HU_STATISTIC_INFO => {
-                let info = proto::decode_statistic_info(&message.body);
+                let Some(info) = decode_body::<wire::StatisticsInfo>(&message) else {
+                    return Ok(());
+                };
                 // `connect_time` is reported as-is: the field is an int32 and
                 // neither the guide nor the head-unit library says in what unit.
                 tracing::info!(
@@ -228,10 +250,10 @@ impl<W: Sender> Session<'_, W> {
                 );
                 self.status.with(|s| {
                     s.carlife.statistic = Some(Statistic {
-                        cuid: info.cuid.to_string(),
-                        version_name: info.version_name.to_string(),
+                        cuid: info.cuid,
+                        version_name: info.version_name,
                         version_code: info.version_code,
-                        channel: info.channel.to_string(),
+                        channel: info.channel.clone(),
                         connect_count: info.connect_count,
                         connect_success_count: info.connect_success_count,
                         connect_time: info.connect_time,
@@ -239,13 +261,13 @@ impl<W: Sender> Session<'_, W> {
                 });
                 // `/info` is answered from this: the channel picks the icon and
                 // the label the phone shows for us.
-                self.ports.delegate.channel_id(Some(info.channel));
+                self.ports.delegate.channel_id(Some(&info.channel));
                 // What the table says about this car's panel. The number arrives
                 // here and nowhere else, so it is read here: the size is what
                 // stands in for the one the car will name. Nothing is reported
                 // from it — `INIT_DONE` is where the screen is settled, and it is
                 // settled in one place.
-                self.channel_entry = self.ports.delegate.channel_entry(Some(info.channel));
+                self.channel_entry = self.ports.delegate.channel_entry(Some(&info.channel));
                 if let Some(preset) = self.channel_entry.preset {
                     tracing::info!(
                         "carlife.panel_preset width={} height={} frameRate={} source=channel_map",
@@ -254,7 +276,7 @@ impl<W: Sender> Session<'_, W> {
                         preset.fps
                     );
                 }
-                self.car_channel = Some(info.channel.to_owned());
+                self.car_channel = Some(info.channel);
                 self.handshake(HandshakeEvent::Statistics { online: self.up })
                     .await?;
                 self.dispatch(SessionEvent::ChannelId(self.car_channel.clone()))
@@ -262,7 +284,14 @@ impl<W: Sender> Session<'_, W> {
                 self.configure_video_queue();
             }
             HU_FEATURE_CONFIG_RESPONSE => {
-                let configs = proto::decode_feature_configs(&message.body);
+                let Some(list) = decode_body::<wire::FeatureConfigList>(&message) else {
+                    return Ok(());
+                };
+                let configs: Vec<_> = list
+                    .entries
+                    .into_iter()
+                    .filter_map(|item| Some((item.key?, item.value?)))
+                    .collect();
                 // One line for the answer, with the car's own keys: the message
                 // is a map, and a map read a key per line is a message nobody
                 // can see the shape of.
@@ -284,7 +313,10 @@ impl<W: Sender> Session<'_, W> {
             // which nothing here consumes. The other four are the phone's own
             // navigation's business and nothing here reads them.
             HU_CAR_DATA_SUBSCRIBE_DONE => {
-                let offered = proto::decode_vehicle_infos(&message.body);
+                let Some(list) = decode_body::<wire::VehicleInfoList>(&message) else {
+                    return Ok(());
+                };
+                let offered = list.entries;
                 // What is asked for back: the position when the car named a
                 // datum this side can hand on, the speed whether or not it did —
                 // nothing here consumes the speed, but a car that reports only
@@ -293,7 +325,7 @@ impl<W: Sender> Session<'_, W> {
                 let gps = offered
                     .iter()
                     .find(|info| info.module == proto::CAR_DATA_GPS);
-                let asked = gps.is_none_or(|info| matches!(info.flag, 1 | 2));
+                let asked = gps.is_none_or(|info| matches!(info.flag(), 1 | 2));
                 let mut said = format!(
                     "carlife.msg.recv service_type={} cnt={}",
                     names::ServiceType(HU_CAR_DATA_SUBSCRIBE_DONE),
@@ -312,13 +344,13 @@ impl<W: Sender> Session<'_, W> {
                         let _ = write!(
                             said,
                             " flag_{index}={}({})",
-                            info.flag,
-                            names::coordinate_system(info.flag)
+                            info.flag(),
+                            names::coordinate_system(info.flag())
                         );
                     } else {
-                        let _ = write!(said, " flag_{index}={}", info.flag);
+                        let _ = write!(said, " flag_{index}={}", info.flag());
                     }
-                    let _ = write!(said, " frequency_{index}={}", info.frequency);
+                    let _ = write!(said, " frequency_{index}={}", info.frequency());
                 }
                 if asked {
                     tracing::info!("{said} action=subscribe");
@@ -330,9 +362,9 @@ impl<W: Sender> Session<'_, W> {
                 }
                 // What every report after this one is in: 1 is WGS84, 2 is the
                 // datum Chinese maps are drawn in.
-                if let Some(info) = gps.filter(|info| matches!(info.flag, 1 | 2)) {
-                    self.gcj02 = info.flag == 2;
-                    let body = proto::car_data_subscribe_start(proto::CAR_DATA_GPS, info.flag, 0);
+                if let Some(info) = gps.filter(|info| matches!(info.flag(), 1 | 2)) {
+                    self.gcj02 = info.flag() == 2;
+                    let body = proto::car_data_subscribe_start(proto::CAR_DATA_GPS, info.flag(), 0);
                     self.send(CAR_DATA_SUBSCRIBE_START, &body).await?;
                 }
                 // The speed's flag is not a coordinate system, so it is only
@@ -342,7 +374,7 @@ impl<W: Sender> Session<'_, W> {
                     .find(|info| info.module == proto::CAR_DATA_VELOCITY)
                 {
                     let body =
-                        proto::car_data_subscribe_start(proto::CAR_DATA_VELOCITY, info.flag, 0);
+                        proto::car_data_subscribe_start(proto::CAR_DATA_VELOCITY, info.flag(), 0);
                     self.send(CAR_DATA_SUBSCRIBE_START, &body).await?;
                 }
             }
@@ -351,26 +383,33 @@ impl<W: Sender> Session<'_, W> {
             // when it is the first one; the stamp on it is the only real time
             // this board ever hears, so that is acted on — see `adopt_clock`.
             HU_CAR_VELOCITY => {
-                let speed = proto::decode_car_speed(&message.body);
-                self.status.with(|s| s.carlife.speed = Some(speed.speed));
+                let Some(speed) = decode_body::<wire::Speed>(&message) else {
+                    return Ok(());
+                };
+                report_vehicle(Speed::from_wire(speed).map(VehicleData::Speed));
+                self.status.with(|s| s.carlife.speed = Some(speed.speed()));
                 if !self.speed_seen {
                     self.speed_seen = true;
                     tracing::info!(
                         "carlife.msg.recv service_type={} speed={} timeStamp={}",
                         names::ServiceType(HU_CAR_VELOCITY),
-                        speed.speed,
-                        clock(speed.timestamp_ms)
+                        speed.speed(),
+                        clock(speed.timestamp_ms())
                     );
                 }
                 if let Some(set_clock) = self.set_clock {
-                    set_clock(speed.timestamp_ms);
+                    set_clock(speed.timestamp_ms());
                 }
             }
             // The car's position, at the rate it reports at. Two consumers: the
             // page, and the phone, which takes a fix only as NMEA sentences and
             // only while it has asked for them.
             HU_CAR_GPS => {
-                let fix = proto::decode_car_gps(&message.body);
+                let Some(gps) = decode_body::<wire::Gps>(&message) else {
+                    return Ok(());
+                };
+                report_vehicle(Gps::from_wire(gps).map(VehicleData::Gps));
+                let fix = proto::CarGps::from(gps);
                 let latitude = f64::from(fix.latitude) / 1e6;
                 let longitude = f64::from(fix.longitude) / 1e6;
                 if !self.position_seen {
@@ -412,13 +451,15 @@ impl<W: Sender> Session<'_, W> {
                 tracing::info!(passed, "carlife.auth.head_unit_verdict");
             }
             HU_VIDEO_ENCODER_INIT => {
+                let Some(asked) = decode_body::<wire::VideoEncoderInfo>(&message) else {
+                    return Ok(());
+                };
                 // Repeated INIT asks for the negotiated format again.
                 if let Some(current) = self.init_format {
                     return self
                         .send(VIDEO_ENCODER_INIT_DONE, &proto::video_encoder_info(current))
                         .await;
                 }
-                let asked = proto::decode_video_encoder_info(&message.body);
                 // What the car names, clamped into what this side can produce.
                 let (fallback_width, fallback_height, fallback_fps) = FALLBACK;
                 let named = proto::VideoEncoderInfo {
@@ -539,7 +580,10 @@ impl<W: Sender> Session<'_, W> {
                 }
             }
             HU_VIDEO_ENCODER_FRAME_RATE_CHANGE => {
-                let asked = proto::decode_frame_rate(&message.body).unwrap_or(0);
+                let Some(asked) = proto::decode_frame_rate(&message.body) else {
+                    tracing::warn!("carlife.video.invalid_rate reason=missing_or_invalid_field");
+                    return Ok(());
+                };
                 // Only a car that nothing else has a rate for changes its own: the
                 // file's rate and a preset's are what the phone renders at, and
                 // another would leave the car pacing a picture it never sends.
@@ -624,13 +668,17 @@ impl<W: Sender> Session<'_, W> {
                 }
             }
             HU_ERROR_CODE => {
-                self.status
-                    .with(|s| s.carlife.error_bytes = Some(message.body.len()));
+                let code = proto::decode_error_code(&message.body);
                 tracing::warn!(
+                    error_code = ?code,
                     "carlife.msg.recv service_type={} bytes={}",
                     names::ServiceType(HU_ERROR_CODE),
                     message.body.len()
                 );
+                self.status.with(|s| {
+                    s.carlife.error_bytes = Some(message.body.len());
+                    s.carlife.error_code = code;
+                });
             }
             other => self.unknown(&chunk, Some(other), "unhandled"),
         }

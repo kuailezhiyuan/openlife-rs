@@ -1,0 +1,66 @@
+// Adapted from 674809/carlife f9522db3
+// Copyright 2018 The Baidu Authors
+// SPDX-License-Identifier: Apache-2.0
+
+syntax = "proto2";
+package carlife;
+
+// Track presence so VehicleData can reject missing fields, even for zero values.
+message Speed {
+  optional int32 speed = 1;
+  optional uint64 timestamp_ms = 2;
+}
+
+// Decode the original uint32 varints as uint64 so Rust can reject overflow
+// before prost would truncate them to 32 bits. The timestamp is already uint64.
+message Gps {
+  optional uint64 antenna_state = 1;
+  optional uint64 signal_quality = 2;
+  optional int32 latitude = 3;
+  optional int32 longitude = 4;
+  optional int32 height = 5;
+  optional uint64 speed = 6;
+  optional uint64 heading = 7;
+  optional uint64 year = 8;
+  optional uint64 month = 9;
+  optional uint64 day = 10;
+  optional uint64 hour = 11;
+  optional uint64 minute = 12;
+  optional uint64 second = 13;
+  optional uint64 fix = 14;
+  optional uint64 hdop = 15;
+  optional uint64 pdop = 16;
+  optional uint64 vdop = 17;
+  optional uint64 sats_used = 18;
+  optional uint64 sats_visible = 19;
+  optional uint64 hor_pos_error = 20;
+  optional uint64 vert_pos_error = 21;
+  optional int32 north_speed = 22;
+  optional int32 east_speed = 23;
+  optional int32 vert_speed = 24;
+  optional uint64 timestamp_ms = 25;
+}
+
+message Oil {
+  optional int32 level = 1;
+  optional int32 range = 2;
+  optional bool low_fuel_warning = 3;
+}
+
+message Gyroscope {
+  optional int32 gyro_type = 1;
+  optional double x = 2;
+  optional double y = 3;
+  optional double z = 4;
+  optional uint64 timestamp_ms = 5;
+}
+
+message Acceleration {
+  optional double x = 1;
+  optional double y = 2;
+  optional double z = 3;
+  optional uint64 timestamp_ms = 4;
+}
+
+// Zero is a reported value. Leave the meaning of gear codes to the host.
+message GearInfo { optional int32 gear = 1; }
