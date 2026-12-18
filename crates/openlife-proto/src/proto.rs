@@ -87,9 +87,29 @@ pub fn device_info(info: &DeviceInfo) -> Vec<u8> {
 }
 
 /// Require a complete encoder reply before starting playback.
-pub fn checked_video_encoder_info(body: &[u8]) -> Option<VideoEncoderInfo> {
-    let info = wire::VideoEncoderInfo::decode(body).ok()?;
-    (info.width >= 0 && info.height >= 0 && info.frame_rate >= 0).then_some(info)
+pub fn checked_video_encoder_info(mut body: &[u8]) -> Option<VideoEncoderInfo> {
+    let (mut width, mut height, mut frame_rate) = (None, None, None);
+    while !body.is_empty() {
+        let (tag, kind) = decode_key(&mut body).ok()?;
+        match (tag, kind) {
+            (1, WireType::Varint) => {
+                width = Some(i32::try_from(decode_varint(&mut body).ok()?).ok()?)
+            }
+            (2, WireType::Varint) => {
+                height = Some(i32::try_from(decode_varint(&mut body).ok()?).ok()?)
+            }
+            (3, WireType::Varint) => {
+                frame_rate = Some(i32::try_from(decode_varint(&mut body).ok()?).ok()?)
+            }
+            (1..=3, _) => return None,
+            _ => skip_field(kind, tag, &mut body, Default::default()).ok()?,
+        }
+    }
+    Some(VideoEncoderInfo {
+        width: width?,
+        height: height?,
+        frame_rate: frame_rate?,
+    })
 }
 
 pub fn decode_video_encoder_info(body: &[u8]) -> VideoEncoderInfo {
@@ -420,6 +440,14 @@ impl ModuleControl {
     }
 }
 
+pub fn decode_module_control(body: &[u8]) -> ModuleControl {
+    let msg = wire::ModuleStatus::decode(body).unwrap_or_default();
+    ModuleControl {
+        module: msg.module.unwrap_or_default(),
+        state: msg.state.unwrap_or_default(),
+    }
+}
+
 /// Require exactly one major and one minor before accepting a handshake.
 /// Unknown fields are allowed, but the entire message must decode.
 pub fn checked_protocol_version(mut body: &[u8]) -> Option<(i32, i32)> {
@@ -595,8 +623,7 @@ pub fn protocol_version(major: i32, minor: i32) -> Vec<u8> {
 }
 
 pub fn decode_protocol_version_match_status(body: &[u8]) -> Option<i32> {
-    let msg = wire::VersionMatch::decode(body).ok()?;
-    (msg.status >= 0).then_some(msg.status)
+    decode_varint_field(body, 1).filter(|&s| s >= 0)
 }
 
 /// `MSG_CMD_HU_STATISTIC_INFO`: who the car thinks it is talking to.
@@ -827,7 +854,9 @@ pub fn decode_car_speed(body: &[u8]) -> CarSpeed {
 }
 
 pub fn decode_car_gps(body: &[u8]) -> CarGps {
-    wire::Gps::decode(body).map(CarGps::from).unwrap_or_default()
+    wire::Gps::decode(body)
+        .map(CarGps::from)
+        .unwrap_or_default()
 }
 
 pub fn decode_touch_action(body: &[u8]) -> Option<TouchAction> {

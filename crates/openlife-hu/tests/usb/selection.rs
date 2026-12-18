@@ -18,6 +18,19 @@ fn dev(vid: u16, pid: u16, device_class: u8, serial: Option<&str>) -> UsbDeviceC
         address: 2,
         serial: serial.map(str::to_owned),
         interface_classes: Vec::new(),
+        aoa_supported: None,
+    }
+}
+
+fn dev_with_aoa(
+    vid: u16,
+    pid: u16,
+    serial: Option<&str>,
+    aoa_supported: Option<bool>,
+) -> UsbDeviceCandidate {
+    UsbDeviceCandidate {
+        aoa_supported,
+        ..dev(vid, pid, 0x00, serial)
     }
 }
 
@@ -36,13 +49,33 @@ fn dev_with_classes(
 
 #[test]
 fn candidate_allows_generic_android_phones_and_excludes_hubs() {
-    assert!(is_candidate(0x18d1, 0x2d00, 0x00, false));
-    assert!(is_candidate(0x18d1, 0x2d01, 0x00, false));
+    for pid in 0x2d00..=0x2d05 {
+        assert!(is_candidate(0x18d1, pid, 0x00, false));
+    }
     assert!(!is_candidate(0x1d6b, 0x0104, 0x00, false));
     assert!(is_candidate(0x1d6b, 0x0104, 0x00, true));
     assert!(is_candidate(0x18d1, 0x4ee7, 0x00, true));
     assert!(is_candidate(0x2717, 0xff48, 0x00, true));
     assert!(!is_candidate(0x2109, 0x2817, 0x09, true));
+
+    let mixed = vec![
+        dev_with_aoa(0x05ac, 0x12a8, Some("IPHONE"), Some(false)),
+        dev_with_aoa(0x2717, 0xff48, Some("XIAOMI"), Some(true)),
+    ];
+    assert_eq!(
+        select_device(
+            &mixed,
+            &UsbFilter {
+                serial: None,
+                allow_aoa_switch: true,
+            },
+        )
+        .unwrap(),
+        DeviceMatch {
+            index: 1,
+            needs_aoa_switch: true,
+        }
+    );
 }
 
 #[test]

@@ -1,7 +1,7 @@
 use super::{After, Phase, Session};
 use crate::{Command, Event};
 use anyhow::{ensure, Context, Result};
-use openlife_proto::{proto, service::*, VideoEncoderInfo};
+use openlife_proto::{frame, proto, service::*, VehicleData, VideoEncoderInfo};
 use std::sync::atomic::Ordering;
 use tokio::time::Instant;
 
@@ -43,6 +43,29 @@ impl<F: FnMut(Event)> Session<F> {
                 self.writes.send(HU_VIDEO_ENCODER_START, &[], After::Resume)
             }
             Command::Pause | Command::Resume => Ok(()),
+            Command::Vehicle(data) => {
+                let ts = match &data {
+                    VehicleData::Speed(s) => s.timestamp_ms.unwrap_or(0) as u32,
+                    VehicleData::Gps(g) => g.timestamp_ms.unwrap_or(0) as u32,
+                    VehicleData::Gyroscope(g) => g.timestamp_ms.unwrap_or(0) as u32,
+                    VehicleData::Acceleration(a) => a.timestamp_ms.unwrap_or(0) as u32,
+                    VehicleData::Oil(_) => 0,
+                };
+                self.writes.send_on_channel(
+                    frame::VEHICLE,
+                    data.service_type(),
+                    ts,
+                    &data.encode(),
+                    After::Sent,
+                )
+            }
+            Command::Gear(gear) => self.writes.send_on_channel(
+                frame::VEHICLE,
+                HU_CAR_DATA_GEAR,
+                0,
+                &proto::gear_info(gear),
+                After::Sent,
+            ),
             Command::Raw { service_type, body } => {
                 self.writes.send(service_type, &body, After::Sent)
             }

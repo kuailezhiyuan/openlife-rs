@@ -273,11 +273,7 @@ pub fn decode_ref(channel: u32, message: &[u8]) -> Option<MessageRef<'_>> {
 }
 
 /// Zero-copy [`decode_ref`] under the given channel-7 mode.
-pub fn decode_ref_for(
-    channel: u32,
-    mode: Channel7Mode,
-    message: &[u8],
-) -> Option<MessageRef<'_>> {
+pub fn decode_ref_for(channel: u32, mode: Channel7Mode, message: &[u8]) -> Option<MessageRef<'_>> {
     let head_len = head_len_for(channel, mode);
     if message.len() < head_len {
         return None;

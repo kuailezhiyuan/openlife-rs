@@ -64,8 +64,18 @@ impl<F: FnMut(Event)> Session<F> {
         Ok(())
     }
 
+    fn maybe_query_data_subscribe(&mut self) -> Result<()> {
+        if self.config.query_data_subscribe_before_info && !self.data_subscribe_queried {
+            self.data_subscribe_queried = true;
+            self.writes
+                .send(HU_DATA_SUBSCRIBE, &proto::data_subscribe(&[0]), After::Sent)?;
+        }
+        Ok(())
+    }
+
     fn on_mobile_identity(&mut self, mobile: proto::MobileIdentity) -> Result<()> {
         self.mobile = Some(mobile);
+        self.maybe_query_data_subscribe()?;
         self.writes.send(
             HU_STATISTIC_INFO,
             &proto::statistic_info(&self.config.statistics),
@@ -130,6 +140,7 @@ impl<F: FnMut(Event)> Session<F> {
                 }
                 ensure!(matched, "protocol version mismatch");
                 if self.phase == Phase::Version {
+                    self.maybe_query_data_subscribe()?;
                     if let Some(mobile) = self.mobile.take() {
                         self.on_mobile_identity(mobile)?;
                     } else {
@@ -186,11 +197,13 @@ impl<F: FnMut(Event)> Session<F> {
                     .iter()
                     .map(|(k, v)| (k.as_ref(), *v))
                     .collect();
-                self.writes.send(
-                    HU_FEATURE_CONFIG_RESPONSE,
-                    &proto::feature_configs(&pairs),
-                    After::Sent,
-                )?;
+                let payload = if let Some(bt) = &self.config.bt_features {
+                    proto::feature_configs_with_bt(&pairs, bt.audio_support, &bt.name, &bt.mac)
+                } else {
+                    proto::feature_configs(&pairs)
+                };
+                self.writes
+                    .send(HU_FEATURE_CONFIG_RESPONSE, &payload, After::Sent)?;
             }
             MD_AUTHEN_RESPONSE => {
                 ensure!(

@@ -354,6 +354,10 @@ mod tests {
         );
         assert_eq!(
             ServiceType(HU_GEAR_INFO).to_string(),
+            "0x00010029(MSG_CMD_GEAR_INFO)"
+        );
+        assert_eq!(
+            ServiceType(HU_CAR_DATA_GEAR).to_string(),
             "0x00018029(MSG_CMD_GEAR_INFO)"
         );
         assert_eq!(

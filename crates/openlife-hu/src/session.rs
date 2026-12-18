@@ -3,7 +3,7 @@ mod handshake;
 mod video;
 mod writes;
 
-use crate::{Command, Config, Event};
+use crate::{Command, Config, Event, TraceDirection, TraceEntry};
 use anyhow::{ensure, Context, Result};
 use futures_util::{stream, StreamExt};
 use openlife_proto::{
@@ -25,6 +25,7 @@ const MAX_EARLY_VIDEO_BYTES: usize = 512 * 1024;
 struct Session<F> {
     phase: Phase,
     emit: F,
+    started_at: Instant,
     deadline: Instant,
     config: Config,
     writes: Writes,
@@ -33,6 +34,7 @@ struct Session<F> {
     early_video_bytes: usize,
     mobile: Option<proto::MobileIdentity>,
     challenge_nonce: Option<String>,
+    data_subscribe_queried: bool,
     admitted: bool,
     admit_acked: bool,
     encrypt_ready: bool,
@@ -76,17 +78,21 @@ pub async fn run<T: Transport>(
             let _ = pre_rsa_tx.send(RsaKeyExchange::generate(&mut rand::thread_rng()));
         });
     }
+    let started_at = Instant::now();
+    let trace = config.trace.clone();
     let mut session = Session {
         phase: Phase::Version,
-        deadline: Instant::now() + timeout,
+        started_at,
+        deadline: started_at + timeout,
         config,
         emit,
-        writes: Writes::default(),
+        writes: Writes::with_trace(trace, started_at),
         heartbeat,
         early_video: VecDeque::new(),
         early_video_bytes: 0,
         mobile: None,
         challenge_nonce: None,
+        data_subscribe_queried: false,
         admitted: false,
         admit_acked: false,
         encrypt_ready: false,
@@ -105,6 +111,8 @@ pub async fn run<T: Transport>(
     tokio::pin!(incoming);
     let deadline_sleep = time::sleep_until(session.deadline);
     tokio::pin!(deadline_sleep);
+    let write_deadline_sleep = time::sleep_until(started_at + timeout);
+    tokio::pin!(write_deadline_sleep);
     let retry_sleep = time::sleep_until(retry_at);
     tokio::pin!(retry_sleep);
     let mut eof = false;
@@ -115,9 +123,15 @@ pub async fn run<T: Transport>(
             return Ok(());
         }
         let idle = next.is_none();
+        let write_service = next.as_ref().map_or(0, |w| w.service());
+        if !idle {
+            write_deadline_sleep
+                .as_mut()
+                .reset(Instant::now() + timeout);
+        }
         let pending = async {
             if let Some(write) = next {
-                write.confirm(&mut tx, timeout).await
+                write.confirm(&mut tx).await
             } else {
                 std::future::pending().await
             }
@@ -148,6 +162,9 @@ pub async fn run<T: Transport>(
                     session.on_aes_seed_ready(cipher)?;
                 }
                 result = &mut pending, if !idle => session.written(result?)?,
+                _ = &mut write_deadline_sleep, if !idle => {
+                    anyhow::bail!("HU write timed out for {:#x}", write_service);
+                }
                 _ = &mut deadline_sleep, if idle && !matches!(session.phase, Phase::Paused) => {
                     if Instant::now() < session.deadline {
                         deadline_sleep.as_mut().reset(session.deadline);
@@ -204,6 +221,16 @@ impl<F: FnMut(Event)> Session<F> {
                     .decrypt_in_place(&mut msg.body)
                     .map_err(|e| anyhow::anyhow!("decrypt {:#x}: {e}", msg.service_type))?;
             }
+        }
+        if let Some(tx) = &self.config.trace {
+            let _ = tx.send(TraceEntry {
+                direction: TraceDirection::Rx,
+                at_us: self.started_at.elapsed().as_micros() as u64,
+                channel: chunk.channel,
+                service_type: msg.service_type,
+                timestamp_ms: msg.timestamp_ms,
+                body: msg.body.clone(),
+            });
         }
         match msg.service_type {
             service if audio::is_audio(service) => (self.emit)(Event::Audio(msg)),

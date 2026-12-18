@@ -105,6 +105,43 @@ fn parses_usb_aoa_retry_and_discover_args() {
             trace: false,
         }
     );
+    assert_eq!(
+        parse_args(std::iter::empty::<String>()).unwrap(),
+        Target::Usb {
+            serial: None,
+            allow_aoa_switch: true,
+            retry: true,
+            strict_auth: true,
+            trace: false,
+        }
+    );
+    let base = parse_args(["--lenient-auth", "--trace"].into_iter().map(String::from)).unwrap();
+    assert_eq!(
+        base,
+        Target::Usb {
+            serial: None,
+            allow_aoa_switch: true,
+            retry: true,
+            strict_auth: false,
+            trace: true,
+        }
+    );
+    assert_eq!(
+        resolve_target(&base, Some("discover"), None).unwrap(),
+        Target::Discover {
+            strict_auth: false,
+            trace: true,
+        }
+    );
+    assert_eq!(
+        resolve_target(&base, Some("tcp"), Some("192.168.1.20")).unwrap(),
+        Target::Tcp {
+            ip: "192.168.1.20".parse().unwrap(),
+            strict_auth: false,
+            trace: true,
+        }
+    );
+    assert!(resolve_target(&base, Some("tcp"), Some("")).is_err());
     assert!(parse_args(["--host"].into_iter().map(String::from)).is_err());
 }
 
@@ -261,4 +298,351 @@ fn auto_probe_stops_on_transport_video_sync_or_exhausted_dialects() {
         RoundEnd::Command
     )
     .is_none());
+}
+
+#[test]
+fn parses_honda_sample_and_tbt_commands() {
+    assert_eq!(parse_sample(None), Some(HuSample::Generic));
+    assert_eq!(parse_sample(Some("generic")), Some(HuSample::Generic));
+    assert_eq!(
+        parse_sample(Some("honda-20772104")),
+        Some(HuSample::Honda20772104)
+    );
+    assert_eq!(parse_sample(Some("unknown")), None);
+
+    let cfg = build_sample_config(
+        HuSample::Honda20772104,
+        (4, 1),
+        HandshakeDialect::CarWithEncrypted41,
+        vec![],
+        true,
+        true,
+        Arc::new(ProbeProgress::default()),
+    );
+    assert_eq!(cfg.statistics.channel, "20772104");
+    assert_eq!(cfg.statistics.version_name, "1.1.0");
+    assert!(cfg.device.brand.is_empty());
+    assert!(cfg.device.model.is_empty());
+    assert_eq!(cfg.video.width, 1024);
+    assert_eq!(cfg.video.height, 768);
+    assert!(cfg.query_data_subscribe_before_info);
+
+    match parse_ws_command(r#"{"kind":"tbt","action":"query"}"#, None).unwrap() {
+        Command::Raw { service_type, body } => {
+            assert_eq!(service_type, HU_DATA_SUBSCRIBE);
+            assert_eq!(proto::decode_data_subscribe(&body), vec![0]);
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+    match parse_ws_command(r#"{"kind":"tbt","action":"start"}"#, None).unwrap() {
+        Command::Raw { service_type, body } => {
+            assert_eq!(service_type, HU_DATA_SUBSCRIBE_START);
+            assert_eq!(proto::decode_data_subscribe(&body), vec![0]);
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+    match parse_ws_command(r#"{"kind":"tbt","action":"stop"}"#, None).unwrap() {
+        Command::Raw { service_type, body } => {
+            assert_eq!(service_type, HU_DATA_SUBSCRIBE_STOP);
+            assert_eq!(proto::decode_data_subscribe(&body), vec![0]);
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+#[test]
+fn timeline_records_navi_burst_empty_road_voice_packets_and_redacts_secrets() {
+    use openlife_hu::{TraceDirection, TraceEntry};
+    use openlife_proto::{NextTurn, TurnDetail};
+
+    let mut store = timeline::TimelineStore::default();
+    store.reset(timeline::TimelineMeta {
+        session_id: 1,
+        clock: "monotonic_session_start_us",
+        sample: "honda-20772104".into(),
+        version: "4.1".into(),
+        notes: "test".into(),
+        ended_at_us: None,
+        dropped: 0,
+    });
+
+    // Redacted device info & AES seed
+    store.push(&TraceEntry {
+        direction: TraceDirection::Rx,
+        at_us: 100,
+        channel: 1,
+        service_type: MD_INFO,
+        timestamp_ms: None,
+        body: b"secret-phone-model".to_vec(),
+    });
+    store.push(&TraceEntry {
+        direction: TraceDirection::Rx,
+        at_us: 200,
+        channel: 1,
+        service_type: MD_AES_SEED,
+        timestamp_ms: None,
+        body: b"secret-aes-seed".to_vec(),
+    });
+
+    // Rapid NAVI=1->2->1->2->1 sequence
+    for (idx, state) in [1, 2, 1, 2, 1].into_iter().enumerate() {
+        store.push(&TraceEntry {
+            direction: TraceDirection::Rx,
+            at_us: 1_000 + (idx as u64) * 50,
+            channel: 1,
+            service_type: MODULE_STATUS,
+            timestamp_ms: None,
+            body: proto::module_status(2, state),
+        });
+    }
+
+    // NEXT_TURN with empty road_name
+    let turn = NextTurn {
+        action: 1,
+        next_turn: 2,
+        road_name: String::new(),
+        total_distance: 500,
+        remaining_distance: 200,
+        detail: TurnDetail::TimeSeconds(45),
+    };
+    store.push(&TraceEntry {
+        direction: TraceDirection::Rx,
+        at_us: 2_000,
+        channel: 1,
+        service_type: NEXT_TURN,
+        timestamp_ms: None,
+        body: turn.encode(),
+    });
+
+    // Ch4 TTS burst interrupted mid-prompt -> Ch5 VR mic & stop
+    store.push(&TraceEntry {
+        direction: TraceDirection::Rx,
+        at_us: 3_000,
+        channel: 4,
+        service_type: NAVI_TTS_INIT,
+        timestamp_ms: None,
+        body: proto::media_init(16_000, 1),
+    });
+    store.push(&TraceEntry {
+        direction: TraceDirection::Rx,
+        at_us: 3_100,
+        channel: 4,
+        service_type: NAVI_TTS_DATA,
+        timestamp_ms: Some(111),
+        body: vec![0xAA; 640],
+    });
+    store.push(&TraceEntry {
+        direction: TraceDirection::Rx,
+        at_us: 3_200,
+        channel: 4,
+        service_type: NAVI_TTS_DATA,
+        timestamp_ms: Some(131),
+        body: vec![0xBB; 320],
+    });
+    store.push(&TraceEntry {
+        direction: TraceDirection::Rx,
+        at_us: 3_250,
+        channel: 4,
+        service_type: NAVI_TTS_INTERRUPT,
+        timestamp_ms: None,
+        body: vec![],
+    });
+    store.push(&TraceEntry {
+        direction: TraceDirection::Tx,
+        at_us: 3_300,
+        channel: 6,
+        service_type: TOUCH_HARD_KEY,
+        timestamp_ms: None,
+        body: InputEvent::Key(33).encode(),
+    });
+    store.push(&TraceEntry {
+        direction: TraceDirection::Tx,
+        at_us: 3_400,
+        channel: 5,
+        service_type: VR_MIC_DATA,
+        timestamp_ms: None,
+        body: vec![0xCC; 640],
+    });
+    store.finish(Some(3_500));
+
+    let json = serde_json::to_string(&store).unwrap();
+    assert!(!json.contains("secret-phone-model"));
+    assert!(!json.contains("secret-aes-seed"));
+
+    // Verify NAVI=1..1 seq order & microsecond timestamps
+    let navi_states: Vec<i64> = store.events[2..7]
+        .iter()
+        .map(|e| {
+            e.fields.as_ref().unwrap()["modules"][0]["state"]
+                .as_i64()
+                .unwrap()
+        })
+        .collect();
+    assert_eq!(navi_states, vec![1, 2, 1, 2, 1]);
+    assert_eq!(store.events[2].seq, 3);
+
+    // Verify empty road_name preserved
+    let turn_ev = &store.events[7];
+    assert_eq!(turn_ev.fields.as_ref().unwrap()["road_name"], "");
+    assert_eq!(turn_ev.fields.as_ref().unwrap()["action"], 1);
+
+    // Verify TTS DATA first/last packet markers, timestamp_ms, len
+    let tts_first = &store.events[9];
+    assert_eq!(tts_first.packet_pos, Some("first"));
+    assert_eq!(tts_first.timestamp_ms, Some(111));
+    assert_eq!(tts_first.len, 640);
+    let tts_last = &store.events[10];
+    assert_eq!(tts_last.packet_pos, Some("last"));
+    assert_eq!(tts_last.timestamp_ms, Some(131));
+    assert_eq!(tts_last.len, 320);
+
+    // Verify Voice key & single mic packet marker
+    assert_eq!(
+        store.events[12].fields.as_ref().unwrap()["key_name"],
+        "KEY_VR_START"
+    );
+    assert_eq!(store.events[13].packet_pos, Some("single"));
+}
+
+#[test]
+fn parses_vehicle_telemetry_ws_commands() {
+    match parse_ws_command(r#"{"kind":"vehicle","speed":88}"#, None).unwrap() {
+        Command::Vehicle(VehicleData::Speed(s)) => {
+            assert_eq!(s.speed, 88);
+            assert!(s.timestamp_ms.is_some());
+        }
+        other => panic!("expected speed command, got {other:?}"),
+    }
+    assert!(parse_ws_command(r#"{"kind":"vehicle","speed":500}"#, None).is_err());
+
+    assert!(matches!(
+        parse_ws_command(r#"{"kind":"vehicle","gear":4}"#, None).unwrap(),
+        Command::Gear(4)
+    ));
+
+    match parse_ws_command(r#"{"kind":"vehicle","lat":31.23,"lon":121.47}"#, None).unwrap() {
+        Command::Vehicle(VehicleData::Gps(gps)) => {
+            assert_eq!(gps.antenna_state, 1);
+            assert_eq!(gps.latitude, 31_230_000);
+            assert_eq!(gps.longitude, 121_470_000);
+        }
+        other => panic!("expected gps command, got {other:?}"),
+    }
+}
+
+#[test]
+fn formats_control_events_for_simulator_ui() {
+    use openlife_proto::{NextTurn, Track, TurnDetail};
+
+    let turn = NextTurn {
+        action: 1,
+        next_turn: 3,
+        road_name: "世纪大道".into(),
+        total_distance: 2400,
+        remaining_distance: 180,
+        detail: TurnDetail::Icon(vec![0x89, b'P', b'N', b'G']),
+    };
+    let hud_json = control_event_json(&openlife_proto::Message {
+        service_type: NEXT_TURN,
+        timestamp_ms: None,
+        body: turn.encode(),
+    });
+    assert_eq!(hud_json["control"]["hud"]["roadName"], "世纪大道");
+    assert_eq!(hud_json["control"]["hud"]["remainingDistance"], 180);
+    assert_eq!(hud_json["control"]["hud"]["iconBase64"], "iVBORw==");
+
+    let media_json = control_event_json(&openlife_proto::Message {
+        service_type: MEDIA_INFO,
+        timestamp_ms: None,
+        body: proto::media_info(
+            &Track {
+                source: None,
+                song: Some("夜曲".into()),
+                artist: Some("周杰伦".into()),
+                album: Some("十一月的萧邦".into()),
+                duration_s: Some(226),
+            },
+            &[1, 2, 3],
+            "qqmusic",
+        ),
+    });
+    assert_eq!(media_json["control"]["media"]["song"], "夜曲");
+    assert_eq!(media_json["control"]["media"]["artist"], "周杰伦");
+    assert_eq!(media_json["control"]["media"]["albumArtBase64"], "AQID");
+
+    let mod_json = control_event_json(&openlife_proto::Message {
+        service_type: MODULE_STATUS,
+        timestamp_ms: None,
+        body: proto::module_statuses(&[(2, 1)]),
+    });
+    assert_eq!(mod_json["control"]["modules"][0]["moduleName"], "navi");
+    assert_eq!(mod_json["control"]["modules"][0]["stateName"], "running");
+}
+
+#[tokio::test]
+async fn bind_loopback_increments_port_when_busy_and_checks_origin() {
+    let busy = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let busy_port = busy.local_addr().unwrap().port();
+    let (listener, chosen_port) = bind_loopback(busy_port, 10).await.unwrap();
+    assert!(chosen_port > busy_port);
+    assert!(chosen_port <= busy_port + 10);
+    drop(listener);
+    drop(busy);
+
+    assert!(is_allowed_origin(Some(b"http://127.0.0.1:8081"), 8081));
+    assert!(is_allowed_origin(Some(b"http://localhost:8081"), 8081));
+    assert!(!is_allowed_origin(Some(b"http://127.0.0.1:8080"), 8081));
+    assert!(!is_allowed_origin(None, 8081));
+}
+
+#[test]
+fn formats_trace_and_usb_logs_for_live_console() {
+    let usb = usb_log_json(&UsbLog {
+        level: UsbLogLevel::Success,
+        message: "发现 Android 设备".into(),
+    });
+    assert_eq!(usb.0["log"]["text"], "[+] 发现 Android 设备");
+    assert_eq!(usb.0["log"]["cls"], "log-mod");
+
+    let ver = TraceEntry {
+        direction: TraceDirection::Tx,
+        at_us: 100,
+        channel: 1,
+        service_type: HU_PROTOCOL_VERSION,
+        timestamp_ms: None,
+        body: proto::protocol_version(4, 1),
+    };
+    let (ver_json, _) = trace_log_json(&ver).unwrap();
+    assert_eq!(ver_json["log"]["cls"], "log-tx");
+    assert!(ver_json["log"]["text"]
+        .as_str()
+        .unwrap()
+        .contains("-> 发送: MSG_CMD_HU_PROTOCOL_VERSION v4.1 (ID: 98305)"));
+
+    let mod_rx = TraceEntry {
+        direction: TraceDirection::Rx,
+        at_us: 200,
+        channel: 1,
+        service_type: MODULE_STATUS,
+        timestamp_ms: None,
+        body: proto::module_statuses(&[(2, 0)]),
+    };
+    let (mod_json, _) = trace_log_json(&mod_rx).unwrap();
+    assert_eq!(mod_json["log"]["cls"], "log-mod");
+    assert!(mod_json["log"]["text"]
+        .as_str()
+        .unwrap()
+        .contains("<- [模块状态]"));
+
+    let video_rx = TraceEntry {
+        direction: TraceDirection::Rx,
+        at_us: 300,
+        channel: 2,
+        service_type: VIDEO_DATA,
+        timestamp_ms: Some(1),
+        body: vec![0, 0, 0, 1],
+    };
+    assert!(trace_log_json(&video_rx).is_none());
 }

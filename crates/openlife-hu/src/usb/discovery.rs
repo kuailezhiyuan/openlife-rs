@@ -11,6 +11,8 @@ pub struct UsbDeviceCandidate {
     pub address: u8,
     pub serial: Option<String>,
     pub interface_classes: Vec<u8>,
+    /// `Some(true/false)` when `AOA_GET_PROTOCOL` was probed during discovery; `None` if unprobed.
+    pub aoa_supported: Option<bool>,
 }
 
 pub(super) fn is_peripheral_interface_classes(classes: &[u8]) -> bool {
@@ -59,7 +61,7 @@ pub struct DeviceMatch {
 
 /// Select a unique USB device matching `filter`.
 ///
-/// Already-enumerated AOA accessories (`18d1:2d00`/`2d01`) are preferred over
+/// Already-enumerated AOA accessories (`18d1:2d00`..=`2d05`) are preferred over
 /// non-accessory devices when both are present without a serial filter.
 pub fn select_device(devices: &[UsbDeviceCandidate], filter: &UsbFilter) -> Result<DeviceMatch> {
     let mut accessory_matches = Vec::new();
@@ -73,7 +75,9 @@ pub fn select_device(devices: &[UsbDeviceCandidate], filter: &UsbFilter) -> Resu
             if dev.serial.as_deref() != Some(expected) {
                 continue;
             }
-        } else if !is_accessory(dev.vid, dev.pid) && is_peripheral_only(dev) {
+        } else if !is_accessory(dev.vid, dev.pid)
+            && (is_peripheral_only(dev) || dev.aoa_supported == Some(false))
+        {
             continue;
         }
         if is_accessory(dev.vid, dev.pid) {

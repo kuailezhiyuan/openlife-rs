@@ -1,7 +1,8 @@
+use crate::{TraceDirection, TraceEntry};
 use anyhow::{ensure, Context, Result};
 use openlife_proto::{frame, transport::Sender, Chunk, ContentCipher};
-use std::{collections::VecDeque, time::Duration};
-use tokio::time;
+use std::collections::VecDeque;
+use tokio::{sync::mpsc, time::Instant};
 
 use super::After;
 
@@ -9,6 +10,7 @@ use super::After;
 pub(super) struct Writes {
     queue: VecDeque<Pending>,
     cipher: Option<ContentCipher>,
+    trace: Option<(mpsc::UnboundedSender<TraceEntry>, Instant)>,
 }
 
 pub(super) struct Pending {
@@ -18,16 +20,48 @@ pub(super) struct Pending {
 }
 
 impl Writes {
+    pub(super) fn with_trace(
+        trace: Option<mpsc::UnboundedSender<TraceEntry>>,
+        started_at: Instant,
+    ) -> Self {
+        Self {
+            queue: VecDeque::new(),
+            cipher: None,
+            trace: trace.map(|tx| (tx, started_at)),
+        }
+    }
+
     pub(super) fn enable_encryption(&mut self, cipher: ContentCipher) {
         self.cipher = Some(cipher);
     }
 
     pub(super) fn send(&mut self, service: u32, body: &[u8], after: After) -> Result<()> {
+        self.send_on_channel(service >> 16, service, 0, body, after)
+    }
+
+    pub(super) fn send_on_channel(
+        &mut self,
+        channel: u32,
+        service: u32,
+        timestamp_ms: u32,
+        body: &[u8],
+        after: After,
+    ) -> Result<()> {
         // Bound replies to repeated feature requests when the phone stops reading.
         ensure!(
             self.queue.len() < 64,
             "HU write backlog full for {service:#x}"
         );
+        if let Some((tx, started_at)) = &self.trace {
+            let _ = tx.send(TraceEntry {
+                direction: TraceDirection::Tx,
+                at_us: started_at.elapsed().as_micros() as u64,
+                channel,
+                service_type: service,
+                timestamp_ms: (frame::head_len(channel) == 12).then_some(timestamp_ms),
+                body: body.to_vec(),
+            });
+        }
         let encrypted;
         let wire_body = match &self.cipher {
             Some(cipher) if !body.is_empty() => {
@@ -36,7 +70,6 @@ impl Writes {
             }
             _ => body,
         };
-        let channel = service >> 16;
         ensure!(
             wire_body.len() <= frame::max_body(channel) as usize,
             "oversized HU message {service:#x}"
@@ -45,7 +78,7 @@ impl Writes {
             service,
             chunk: Chunk {
                 channel,
-                body: frame::encode(channel, service, 0, wire_body),
+                body: frame::encode(channel, service, timestamp_ms, wire_body),
             },
             after,
         });
@@ -62,10 +95,13 @@ impl Writes {
 }
 
 impl Pending {
-    pub(super) async fn confirm(self, tx: &mut impl Sender, timeout: Duration) -> Result<After> {
-        time::timeout(timeout, tx.send_confirmed(self.chunk))
+    pub(super) fn service(&self) -> u32 {
+        self.service
+    }
+
+    pub(super) async fn confirm(self, tx: &mut impl Sender) -> Result<After> {
+        tx.send_confirmed(self.chunk)
             .await
-            .with_context(|| format!("HU write timed out for {:#x}", self.service))?
             .with_context(|| format!("confirm HU write {:#x}", self.service))?;
         Ok(self.after)
     }

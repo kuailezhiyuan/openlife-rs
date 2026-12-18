@@ -356,7 +356,7 @@ impl DialectSelection {
         if self.stage == ProbeStage::RestartProbe {
             return self.select(HandshakeDialect::SystemPlain32, ProbeStage::RestartProbe);
         }
-        if self.plain_30_matched && self.stage == ProbeStage::Probing {
+        if self.stage == ProbeStage::Probing {
             return self.select(HandshakeDialect::SystemPlain32, ProbeStage::Probing);
         }
         self.exhaust_plain30(false, now)
@@ -562,5 +562,22 @@ mod tests {
             t0 + PLAIN_RECOVERY_BACKOFF,
         ));
         assert_eq!(choice.current(), SystemPlain32);
+    }
+
+    #[test]
+    fn plain30_unmatched_failures_advance_to_plain32_and_standard() {
+        let mut choice = DialectSelection::new(true, Standard);
+        assert!(choice.round_ended(ProbeEvidence::default(), RoundEnd::Command));
+        assert_eq!(choice.current(), SystemPlain30);
+
+        for _ in 0..2 {
+            assert!(!choice.round_ended(ProbeEvidence::default(), RoundEnd::Command));
+            assert_eq!(choice.current(), SystemPlain30);
+        }
+        assert!(choice.round_ended(ProbeEvidence::default(), RoundEnd::Command));
+        assert_eq!(choice.current(), SystemPlain32);
+
+        assert!(choice.round_ended(ProbeEvidence::default(), RoundEnd::Command));
+        assert_eq!(choice.current(), Standard);
     }
 }

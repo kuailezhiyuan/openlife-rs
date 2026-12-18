@@ -57,10 +57,14 @@ pub fn request_accessory_with<C: AoaControl>(control: &C, identity: &AoaIdentity
     Ok(version)
 }
 
-/// Google AOA accessory PIDs (`18d1:2d00` and `18d1:2d01`).
+/// Google AOA accessory PIDs (`18d1:2d00`..=`18d1:2d05`).
 pub fn is_accessory(vid: u16, pid: u16) -> bool {
-    matches!((vid, pid), (0x18d1, 0x2d00 | 0x2d01))
+    matches!((vid, pid), (0x18d1, 0x2d00..=0x2d05))
 }
+
+/// 8-byte AOA exit frame (`channel = 0xFFFF_FFFF`, `len = 0`) that tells mobile
+/// `AoaReadTransport` / CarWith implementations to tear down the accessory reader cleanly.
+pub const EXIT_FRAME: [u8; 8] = [0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0];
 
 /// Whether a USB device should be considered for connection or AOA switching.
 ///

@@ -1,8 +1,9 @@
-use openlife_hu::{run, Command, Config, Event};
+use openlife_hu::{run, BtFeatureConfig, Command, Config, Event};
 use openlife_proto::{
     auth, frame, proto,
     service::*,
     transport::{Multiplexed, Sender, Transport},
+    vehicle::{Speed, VehicleData},
     Chunk, DeviceInfo, InputEvent, VideoEncoderInfo,
 };
 use tokio::{
@@ -1005,6 +1006,264 @@ async fn carwith_41_accepts_early_md_authen_result_before_md_info() {
         peer.events.recv().await,
         Some(Event::Ready { .. })
     ));
+    drop(peer.commands);
+    peer.task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn honda_20772104_queries_data_subscribe_before_hu_info_and_statistic_info() {
+    let (io, hu) = duplex(STREAM_CAPACITY);
+    let (commands, rx) = mpsc::channel(4);
+    let (tx, events) = mpsc::unbounded_channel();
+    let config = Config::honda_20772104_sample();
+    let task = tokio::spawn(run(Queued(hu, None), config, rx, move |event| {
+        tx.send(event).unwrap()
+    }));
+    let mut peer = Peer {
+        io,
+        commands,
+        events,
+        task,
+    };
+    assert_eq!(
+        proto::decode_protocol_version(&peer.expect(HU_PROTOCOL_VERSION).await),
+        (2, 0)
+    );
+    peer.send(
+        MATCH_STATUS,
+        &proto::protocol_version_match_status(proto::MATCH),
+    )
+    .await;
+    assert_eq!(
+        proto::decode_data_subscribe(&peer.expect(HU_DATA_SUBSCRIBE).await),
+        vec![0]
+    );
+
+    let mobile = proto::MobileIdentity {
+        device: DeviceInfo {
+            brand: "Xiaomi".into(),
+            model: "22081212C".into(),
+            ..Default::default()
+        },
+        sdk: "35".into(),
+        ..Default::default()
+    };
+    peer.send(MD_INFO, &mobile.encode()).await;
+    let stat_body = peer.expect(HU_STATISTIC_INFO).await;
+    let stat = proto::decode_statistic_info(&stat_body);
+    assert_eq!(stat.channel, "20772104");
+    assert_eq!(stat.version_name, "1.1.0");
+    let info_body = peer.expect(HU_INFO).await;
+    let info = proto::decode_hu_info(&info_body);
+    assert!(info.manufacturer.is_empty());
+    assert!(info.model.is_empty());
+
+    let challenge = proto::decode_authen_request(&peer.expect(HU_AUTHEN_REQUEST).await)
+        .unwrap()
+        .to_owned();
+    let auth::Challenge::Md5V2 { nonce } = auth::parse_challenge(&challenge).unwrap() else {
+        panic!("expected v2 challenge");
+    };
+    peer.send(MD_AUTHEN_RESULT, &proto::authen_result(true))
+        .await;
+    peer.send(
+        MD_AUTHEN_RESPONSE,
+        &proto::authen_response(&auth::answer_md5_v2(&mobile, nonce)),
+    )
+    .await;
+    assert_eq!(
+        proto::decode_authen_result(&peer.expect(HU_AUTHEN_RESULT).await),
+        Some(true)
+    );
+    assert_eq!(
+        proto::checked_video_encoder_info(&peer.expect(HU_VIDEO_ENCODER_INIT).await),
+        Some(VideoEncoderInfo {
+            width: 1024,
+            height: 768,
+            frame_rate: 30,
+        })
+    );
+    drop(peer.commands);
+    peer.task.await.unwrap().unwrap_err();
+}
+
+#[tokio::test]
+async fn decrypted_trace_captures_rx_and_tx_on_encrypted_41() {
+    use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+    use openlife_proto::ContentCipher;
+    use rsa::{pkcs8::DecodePublicKey, Pkcs1v15Encrypt, RsaPublicKey};
+
+    let (io, hu) = duplex(STREAM_CAPACITY);
+    let (commands, rx) = mpsc::channel(4);
+    let (tx, events) = mpsc::unbounded_channel();
+    let (trace_tx, mut trace_rx) = mpsc::unbounded_channel();
+    let config = Config {
+        version: (4, 1),
+        dialect: openlife_hu::HandshakeDialect::CarWithEncrypted41,
+        trace: Some(trace_tx),
+        ..Config::default()
+    };
+    let task = tokio::spawn(run(Queued(hu, None), config, rx, move |event| {
+        tx.send(event).unwrap()
+    }));
+    let mut peer = Peer {
+        io,
+        commands,
+        events,
+        task,
+    };
+    peer.expect(HU_PROTOCOL_VERSION).await;
+    peer.send(
+        MATCH_STATUS,
+        &proto::protocol_version_match_status(proto::MATCH),
+    )
+    .await;
+    let mobile = proto::MobileIdentity {
+        device: DeviceInfo {
+            brand: "Redmi".into(),
+            model: "diting".into(),
+            ..Default::default()
+        },
+        sdk: "35".into(),
+        ..Default::default()
+    };
+    peer.send(MD_INFO, &mobile.encode()).await;
+    peer.expect(HU_STATISTIC_INFO).await;
+    peer.expect(HU_INFO).await;
+    let challenge = proto::decode_authen_request(&peer.expect(HU_AUTHEN_REQUEST).await)
+        .unwrap()
+        .to_owned();
+    let auth::Challenge::Md5V2 { nonce } = auth::parse_challenge(&challenge).unwrap() else {
+        panic!("expected v2 challenge");
+    };
+    peer.send(MD_AUTHEN_RESULT, &proto::authen_result(true))
+        .await;
+    peer.expect(HU_MD_AUTH_RESULT_ACK).await;
+    peer.send(
+        MD_AUTHEN_RESPONSE,
+        &proto::authen_response(&auth::answer_md5_v2(&mobile, nonce)),
+    )
+    .await;
+    peer.expect(HU_AUTHEN_RESULT).await;
+    peer.send(MD_RSA_KEY_REQUEST, &[]).await;
+    let pub_body = peer.expect(HU_RSA_PUBLIC_KEY).await;
+    let pub_b64 = proto::decode_crypto_payload(&pub_body).unwrap();
+    let pub_key = RsaPublicKey::from_public_key_der(&BASE64.decode(pub_b64).unwrap()).unwrap();
+    let seed = [0x33u8; 16];
+    let encrypted_seed = pub_key
+        .encrypt(&mut rand::thread_rng(), Pkcs1v15Encrypt, &seed)
+        .unwrap();
+    peer.send(
+        MD_AES_SEED,
+        &proto::crypto_payload(&BASE64.encode(encrypted_seed)),
+    )
+    .await;
+    peer.expect(HU_AES_ACK).await;
+    peer.send(MD_ENCRYPT_READY, &[]).await;
+
+    let cipher = ContentCipher::new(seed.to_vec()).unwrap();
+    peer.expect(HU_VIDEO_ENCODER_INIT).await;
+    let expected_video = proto::video_encoder_info(Config::default().video);
+    peer.send(VIDEO_ENCODER_INIT_DONE, &cipher.encrypt(&expected_video))
+        .await;
+    peer.expect(HU_VIDEO_ENCODER_START).await;
+    peer.events.recv().await;
+    drop(peer.commands);
+    peer.task.await.unwrap().unwrap();
+
+    let mut entries = Vec::new();
+    while let Ok(entry) = trace_rx.try_recv() {
+        entries.push(entry);
+    }
+    assert!(entries
+        .iter()
+        .any(|e| e.direction == openlife_hu::TraceDirection::Tx
+            && e.service_type == HU_VIDEO_ENCODER_INIT
+            && e.body == expected_video));
+    assert!(entries
+        .iter()
+        .any(|e| e.direction == openlife_hu::TraceDirection::Rx
+            && e.service_type == VIDEO_ENCODER_INIT_DONE
+            && e.body == expected_video));
+}
+
+#[tokio::test]
+async fn vehicle_commands_send_on_channel_7_and_bt_features_encode() {
+    let config = Config {
+        bt_features: Some(BtFeatureConfig {
+            audio_support: false,
+            name: "CarLife_PC".into(),
+            mac: "00:11:22:33:44:55".into(),
+        }),
+        ..Config::default().with_aoa_features()
+    };
+    let (io, hu) = duplex(64 * 1024);
+    let (commands, rx) = mpsc::channel(8);
+    let (tx, events) = mpsc::unbounded_channel();
+    let task = tokio::spawn(run(Multiplexed(hu), config, rx, move |event| {
+        tx.send(event).unwrap()
+    }));
+    let mut peer = Peer {
+        io,
+        commands,
+        events,
+        task,
+    };
+    assert_eq!(
+        proto::decode_protocol_version(&peer.expect(HU_PROTOCOL_VERSION).await),
+        (4, 2)
+    );
+    let answer = peer.challenge().await;
+    peer.send(MD_AUTHEN_RESULT, &proto::authen_result(true))
+        .await;
+    peer.send(FEATURE_CONFIG_REQUEST, &[]).await;
+    let fcl = proto::decode_feature_config_list(&peer.expect(HU_FEATURE_CONFIG_RESPONSE).await);
+    assert!(fcl.features.contains(&("USB_MTU".into(), 16384)));
+    assert!(fcl.features.contains(&("CONNECT_TYPE".into(), 2)));
+    assert_eq!(fcl.hu_bt_audio_support, Some(false));
+    assert_eq!(fcl.hu_bt_name.as_deref(), Some("CarLife_PC"));
+    assert_eq!(fcl.hu_bt_mac.as_deref(), Some("00:11:22:33:44:55"));
+
+    peer.send(MD_AUTHEN_RESPONSE, &proto::authen_response(&answer))
+        .await;
+    peer.expect(HU_AUTHEN_RESULT).await;
+    peer.expect(HU_VIDEO_ENCODER_INIT).await;
+    peer.send(
+        VIDEO_ENCODER_INIT_DONE,
+        &proto::video_encoder_info(Config::default().video),
+    )
+    .await;
+    peer.expect(HU_VIDEO_ENCODER_START).await;
+    let Some(Event::Ready { .. }) = peer.events.recv().await else {
+        panic!("expected Ready");
+    };
+
+    peer.commands
+        .send(Command::Vehicle(VehicleData::Speed(Speed {
+            speed: 72,
+            timestamp_ms: Some(1_700_000_123),
+        })))
+        .await
+        .unwrap();
+    let speed_chunk = frame::read_chunk(&mut peer.io).await.unwrap().unwrap();
+    assert_eq!(speed_chunk.channel, frame::VEHICLE);
+    let speed_msg = frame::decode(speed_chunk.channel, &speed_chunk.body).unwrap();
+    assert_eq!(speed_msg.service_type, HU_CAR_VELOCITY);
+    assert_eq!(
+        VehicleData::decode(HU_CAR_VELOCITY, &speed_msg.body),
+        Some(VehicleData::Speed(Speed {
+            speed: 72,
+            timestamp_ms: Some(1_700_000_123),
+        }))
+    );
+
+    peer.commands.send(Command::Gear(4)).await.unwrap();
+    let gear_chunk = frame::read_chunk(&mut peer.io).await.unwrap().unwrap();
+    assert_eq!(gear_chunk.channel, frame::VEHICLE);
+    let gear_msg = frame::decode(gear_chunk.channel, &gear_chunk.body).unwrap();
+    assert_eq!(gear_msg.service_type, HU_CAR_DATA_GEAR);
+    assert_eq!(proto::decode_gear(&gear_msg.body), Some(4));
+
     drop(peer.commands);
     peer.task.await.unwrap().unwrap();
 }
