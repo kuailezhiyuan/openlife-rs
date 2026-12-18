@@ -129,6 +129,68 @@ pub async fn connect(addrs: [SocketAddr; 7], connect_timeout: Duration) -> io::R
     Connection::new([cmd, video, media, tts, vr, touch, vehicle])
 }
 
+async fn dial_with_retry(
+    addr: SocketAddr,
+    channel: u32,
+    retry_interval: Duration,
+) -> io::Result<TcpStream> {
+    loop {
+        match TcpStream::connect(addr).await {
+            Ok(stream) => return Ok(stream),
+            Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => {
+                tokio::time::sleep(retry_interval).await;
+            }
+            Err(e) => return Err(channel_error("connect", channel, e)),
+        }
+    }
+}
+
+/// Connect `CMD` first, run `on_cmd` (for example to exchange protocol version),
+/// then dial `VIDEO` and the remaining five channels with retry on
+/// `ConnectionRefused` until `connect_timeout` expires.
+pub async fn connect_cmd_then<F, Fut>(
+    addrs: [SocketAddr; 7],
+    connect_timeout: Duration,
+    retry_interval: Duration,
+    on_cmd: F,
+) -> io::Result<Connection>
+where
+    F: FnOnce(TcpStream) -> Fut,
+    Fut: std::future::Future<Output = io::Result<TcpStream>>,
+{
+    timeout(connect_timeout, async {
+        let cmd = TcpStream::connect(addrs[0])
+            .await
+            .map_err(|e| channel_error("connect", 1, e))?;
+        cmd.set_nodelay(true)?;
+        let cmd = on_cmd(cmd).await?;
+        let video = dial_with_retry(addrs[1], 2, retry_interval).await?;
+        let (media, tts, vr, touch, vehicle) = tokio::try_join!(
+            dial_with_retry(addrs[2], 3, retry_interval),
+            dial_with_retry(addrs[3], 4, retry_interval),
+            dial_with_retry(addrs[4], 5, retry_interval),
+            dial_with_retry(addrs[5], 6, retry_interval),
+            dial_with_retry(addrs[6], 7, retry_interval),
+        )?;
+        Connection::new([cmd, video, media, tts, vr, touch, vehicle])
+    })
+    .await
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "staged TCP connect timed out"))?
+}
+
+/// Connect `CMD` first, then `VIDEO`, then the remaining five channels, retrying
+/// `ConnectionRefused` for ports that the peer opens lazily.
+pub async fn connect_staged(
+    addrs: [SocketAddr; 7],
+    connect_timeout: Duration,
+    retry_interval: Duration,
+) -> io::Result<Connection> {
+    connect_cmd_then(addrs, connect_timeout, retry_interval, |cmd| async move {
+        Ok(cmd)
+    })
+    .await
+}
+
 /// A complete session. IO starts on split. Keep both halves alive while in use.
 pub struct Connection([TcpStream; 7]);
 

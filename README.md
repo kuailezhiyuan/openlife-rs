@@ -297,7 +297,7 @@ endpoints. No other crate depends on it by default. It wraps any `Transport`
 - `openlife-tcp` provides the listener and connector for either peer.
 - `openlife-trace` provides optional transport tracing and diagnostics for both
   MD and HU endpoints (no default dependency).
-- `openlife-hu` is reserved for the head-unit protocol engine.
+- `openlife-hu` runs a [plaintext head unit](docs/hu-md-interop.md) over TCP, a duplex stream or [USB](docs/hu-md-interop.md#usb-receiver) with the `usb` feature.
 
 Domain-grouped proto2 definitions in [`crates/openlife-proto/proto`](crates/openlife-proto/proto)
 are adapted from the Apache-2.0 schemas in

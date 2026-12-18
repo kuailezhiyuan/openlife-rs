@@ -22,6 +22,18 @@ pub struct NextTurn {
     pub detail: TurnDetail,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NextTurnUpdate {
+    /// 1 show, 2 update, 3 hide.
+    pub action: i32,
+    pub next_turn: Option<i32>,
+    pub road_name: Option<String>,
+    pub total_distance: Option<i32>,
+    pub remaining_distance: Option<i32>,
+    pub time_seconds: Option<i32>,
+    pub icon: Option<Vec<u8>>,
+}
+
 impl NextTurn {
     pub fn encode(&self) -> Vec<u8> {
         let mut out = wire::NextTurn {
@@ -50,6 +62,48 @@ impl NextTurn {
     pub fn decode_icon(body: &[u8]) -> Option<Self> {
         Self::read(body, WireType::LengthDelimited, |v: wire::TurnIcon| {
             TurnDetail::Icon(v.data)
+        })
+    }
+
+    /// Decode a turn update, including short `action = 3` hide messages (`[0x08, 0x03]`).
+    pub fn decode_update(mut body: &[u8]) -> Option<NextTurnUpdate> {
+        let mut msg = wire::NextTurn::default();
+        let mut time: Option<wire::TurnTime> = None;
+        let mut icon: Option<wire::TurnIcon> = None;
+        while !body.is_empty() {
+            let (tag, kind) = decode_key(&mut body).ok()?;
+            match (tag, kind) {
+                (6, WireType::Varint) => {
+                    time.get_or_insert_with(Default::default)
+                        .merge_field(tag, kind, &mut body, Default::default())
+                        .ok()?;
+                }
+                (6, WireType::LengthDelimited) => {
+                    icon.get_or_insert_with(Default::default)
+                        .merge_field(tag, kind, &mut body, Default::default())
+                        .ok()?;
+                }
+                _ => {
+                    msg.merge_field(tag, kind, &mut body, Default::default())
+                        .ok()?;
+                }
+            }
+        }
+        let action = msg.action?;
+        if !(1..=3).contains(&action) {
+            return None;
+        }
+        if action != 3 && msg.next_turn.is_none() {
+            return None;
+        }
+        Some(NextTurnUpdate {
+            action,
+            next_turn: msg.next_turn,
+            road_name: msg.road_name,
+            total_distance: msg.total_distance,
+            remaining_distance: msg.remaining_distance,
+            time_seconds: time.map(|t| t.seconds),
+            icon: icon.map(|i| i.data),
         })
     }
 

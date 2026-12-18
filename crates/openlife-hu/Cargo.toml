@@ -3,3 +3,18 @@ name = "openlife-hu"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+
+[dependencies]
+openlife-proto.workspace = true
+anyhow.workspace = true
+futures-util.workspace = true
+rand.workspace = true
+tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
+
+[dev-dependencies]
+base64.workspace = true
+openlife-md = { path = "../openlife-md", default-features = false }
+openlife-tcp = { path = "../openlife-tcp" }
+openlife-usb = { path = "../openlife-usb", default-features = false, features = ["host"] }
+rsa.workspace = true
+tokio = { workspace = true, features = ["rt", "test-util", "net"] }

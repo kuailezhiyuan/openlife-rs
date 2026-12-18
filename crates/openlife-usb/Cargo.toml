@@ -4,9 +4,27 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
-[target.'cfg(target_os = "linux")'.dependencies]
-openlife-proto.workspace = true
+[features]
+default = ["accessory", "functionfs"]
+host = ["dep:nusb", "dep:openlife-proto", "dep:tokio", "dep:tracing"]
+accessory = ["dep:libc", "dep:openlife-proto", "dep:tokio", "dep:tracing"]
+functionfs = ["dep:libc", "dep:tokio", "dep:tracing"]
+
+[dependencies]
+openlife-proto = { workspace = true, optional = true }
 anyhow.workspace = true
-libc.workspace = true
-tokio = { workspace = true, features = ["fs", "rt", "sync", "time", "macros"] }
-tracing.workspace = true
+nusb = { version = "0.2", optional = true }
+tokio = { workspace = true, features = ["rt", "sync", "time"], optional = true }
+tracing = { workspace = true, optional = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = { workspace = true, optional = true }
+tokio = { workspace = true, features = ["fs", "rt", "sync", "time", "macros"], optional = true }
+
+[dev-dependencies]
+openlife-proto.workspace = true
+tokio = { workspace = true, features = ["rt", "test-util", "macros"] }
+
+[[test]]
+name = "accessory"
+required-features = ["accessory"]

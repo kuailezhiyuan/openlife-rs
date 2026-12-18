@@ -144,3 +144,65 @@ fn checked_versions_reject_incomplete_ambiguous_or_out_of_range_fields() {
         assert_eq!(checked_protocol_version(&body), None);
     }
 }
+
+#[test]
+fn head_unit_messages_match_reference_bytes() {
+    use openlife_proto::proto::*;
+    assert_eq!(protocol_version(4, 2), [8, 4, 16, 2]);
+    assert_eq!(decode_protocol_version_match_status(&[8, 1]), Some(MATCH));
+    assert_eq!(decode_protocol_version_match_status(&[8, 1, 16]), None);
+    assert_eq!(authen_request("2.0;abc"), b"\x0a\x072.0;abc");
+    assert_eq!(decode_authen_response(b"\x0a\x03abc"), Some("abc"));
+    // WheelPlay Wire.statistics(), d4398b95.
+    let stats = StatisticInfo {
+        cuid: "wheelplay",
+        version_name: "4.0.0",
+        version_code: 16,
+        channel: "20029999",
+        connect_count: 1,
+        ..Default::default()
+    };
+    assert_eq!(
+        statistic_info(&stats),
+        b"\x0a\x09wheelplay\x12\x054.0.0\x18\x10\x22\x0820029999\x28\x01\x30\x00\x38\x00"
+    );
+    assert_eq!(
+        feature_configs(&[("VOICE_MIC", 0)]),
+        b"\x08\x01\x12\x0d\x0a\x09VOICE_MIC\x10\x00"
+    );
+}
+
+#[test]
+fn hu_checks_the_identity_used_in_the_v2_proof() {
+    use openlife_proto::proto::{decode_mobile_identity, device_info};
+    let encoded = identity().encode();
+    let decoded = decode_mobile_identity(&encoded).unwrap();
+    assert_eq!(decoded.encode(), encoded);
+    assert_eq!(
+        answer_md5_v2(&decoded, "abc"),
+        "8e6f8699f77a26d37a4376a0abbf7b8b"
+    );
+    assert!(decode_mobile_identity(&device_info(&identity().device)).is_none());
+    for tail in [&[0x22, 1, 0xff][..], &[0x72, 0], &[0x80]] {
+        assert!(decode_mobile_identity(&[encoded.as_slice(), tail].concat()).is_none());
+    }
+}
+
+#[test]
+fn video_reply_requires_complete_fields_in_range() {
+    use openlife_proto::proto::{checked_video_encoder_info, video_encoder_info, VideoEncoderInfo};
+    let video = VideoEncoderInfo {
+        width: 1280,
+        height: 720,
+        frame_rate: 30,
+    };
+    let mut body = video_encoder_info(video);
+    assert_eq!(checked_video_encoder_info(&body), Some(video));
+    assert_eq!(checked_video_encoder_info(&body[..body.len() - 2]), None);
+    body.push(0x80);
+    assert_eq!(checked_video_encoder_info(&body), None);
+    assert_eq!(
+        checked_video_encoder_info(b"\x08\x81\x80\x80\x80\x10\x10\x01\x18\x01"),
+        None
+    );
+}

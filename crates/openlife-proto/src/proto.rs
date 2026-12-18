@@ -81,6 +81,72 @@ pub fn video_encoder_info(info: VideoEncoderInfo) -> Vec<u8> {
     info.encode_to_vec()
 }
 
+/// Encode `DeviceInfo` as `MSG_CMD_HU_INFO` / `MSG_CMD_MD_INFO`.
+pub fn device_info(info: &DeviceInfo) -> Vec<u8> {
+    wire::DeviceInfo::from(info).encode_to_vec()
+}
+
+/// Require a complete encoder reply before starting playback.
+pub fn checked_video_encoder_info(mut body: &[u8]) -> Option<VideoEncoderInfo> {
+    let (mut width, mut height, mut frame_rate) = (None, None, None);
+    while !body.is_empty() {
+        let (tag, kind) = decode_key(&mut body).ok()?;
+        match (tag, kind) {
+            (1, WireType::Varint) => {
+                width = Some(i32::try_from(decode_varint(&mut body).ok()?).ok()?)
+            }
+            (2, WireType::Varint) => {
+                height = Some(i32::try_from(decode_varint(&mut body).ok()?).ok()?)
+            }
+            (3, WireType::Varint) => {
+                frame_rate = Some(i32::try_from(decode_varint(&mut body).ok()?).ok()?)
+            }
+            (1..=3, _) => return None,
+            _ => skip_field(kind, tag, &mut body, Default::default()).ok()?,
+        }
+    }
+    Some(VideoEncoderInfo {
+        width: width?,
+        height: height?,
+        frame_rate: frame_rate?,
+    })
+}
+
+pub fn decode_video_encoder_info(body: &[u8]) -> VideoEncoderInfo {
+    wire::VideoEncoderInfo::decode(body).unwrap_or_default()
+}
+
+/// The v2 proof covers the textual SDK, not the numeric SDK in field 21.
+pub fn decode_mobile_identity(body: &[u8]) -> Option<MobileIdentity> {
+    let identity = decode_mobile_identity_lenient(body)?;
+    if identity.device.brand.is_empty()
+        || identity.device.model.is_empty()
+        || identity.sdk.is_empty()
+    {
+        return None;
+    }
+    Some(identity)
+}
+
+/// Decode `MD_INFO` without requiring `brand`, `model`, or `sdk` to be non-empty.
+pub fn decode_mobile_identity_lenient(body: &[u8]) -> Option<MobileIdentity> {
+    let msg = wire::DeviceInfo::decode(body).ok()?;
+    Some(MobileIdentity {
+        device: DeviceInfo {
+            os: msg.os.unwrap_or_default(),
+            brand: msg.brand.unwrap_or_default(),
+            model: msg.model.unwrap_or_default(),
+            release: msg.release.unwrap_or_default(),
+            sdk_int: msg.sdk_int.unwrap_or_default(),
+            bt_address: msg.bt_address.unwrap_or_default(),
+        },
+        manufacturer: msg.manufacturer.unwrap_or_default(),
+        sdk: msg.sdk.unwrap_or_default(),
+        carlife_version: msg.version_or_bt_name.unwrap_or_default(),
+        carlife_type: msg.carlife_type.unwrap_or_default(),
+    })
+}
+
 /// `MSG_CMD_MD_AUTHEN_RESPONSE` — the answer to the car's authentication
 /// challenge, which is `carlife::auth`'s business to produce.
 pub fn authen_response(encrypt_value: &str) -> Vec<u8> {
@@ -374,6 +440,14 @@ impl ModuleControl {
     }
 }
 
+pub fn decode_module_control(body: &[u8]) -> ModuleControl {
+    let msg = wire::ModuleStatus::decode(body).unwrap_or_default();
+    ModuleControl {
+        module: msg.module.unwrap_or_default(),
+        state: msg.state.unwrap_or_default(),
+    }
+}
+
 /// Require exactly one major and one minor before accepting a handshake.
 /// Unknown fields are allowed, but the entire message must decode.
 pub fn checked_protocol_version(mut body: &[u8]) -> Option<(i32, i32)> {
@@ -493,4 +567,539 @@ pub struct TouchAction {
 /// `MSG_CMD_VIDEO_ENCODER_FRAME_RATE_CHANGE`.
 pub fn decode_frame_rate(body: &[u8]) -> Option<i32> {
     wire::VideoFrameRate::decode(body).ok()?.frame_rate
+}
+
+fn encode_varint_field(tag: u32, value: i32) -> Vec<u8> {
+    let mut out = Vec::with_capacity(8);
+    prost::encoding::encode_key(tag, WireType::Varint, &mut out);
+    prost::encoding::encode_varint(value as i64 as u64, &mut out);
+    out
+}
+
+fn decode_varint_field(mut body: &[u8], target: u32) -> Option<i32> {
+    let mut found = None;
+    while !body.is_empty() {
+        let (tag, kind) = decode_key(&mut body).ok()?;
+        if tag == target && kind == WireType::Varint {
+            found = i32::try_from(decode_varint(&mut body).ok()? as i64).ok();
+        } else {
+            skip_field(kind, tag, &mut body, Default::default()).ok()?;
+        }
+    }
+    found
+}
+
+/// `MSG_CMD_HU_INFO` decoded from `wire::DeviceInfo`.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct HuInfo {
+    pub os: String,
+    pub manufacturer: String,
+    pub model: String,
+    pub release: String,
+    pub bt_address: String,
+    pub bt_name: String,
+}
+
+pub fn decode_hu_info(body: &[u8]) -> HuInfo {
+    let msg = wire::DeviceInfo::decode(body).unwrap_or_default();
+    HuInfo {
+        os: msg.os.unwrap_or_default(),
+        manufacturer: msg.manufacturer.unwrap_or_default(),
+        model: msg.model.unwrap_or_default(),
+        release: msg.release.unwrap_or_default(),
+        bt_address: msg.bt_address.unwrap_or_default(),
+        bt_name: msg.version_or_bt_name.unwrap_or_default(),
+    }
+}
+
+pub fn decode_protocol_version(body: &[u8]) -> (i32, i32) {
+    wire::ProtocolVersion::decode(body)
+        .map(|v| (v.major, v.minor))
+        .unwrap_or_default()
+}
+
+pub fn protocol_version(major: i32, minor: i32) -> Vec<u8> {
+    wire::ProtocolVersion { major, minor }.encode_to_vec()
+}
+
+pub fn decode_protocol_version_match_status(body: &[u8]) -> Option<i32> {
+    decode_varint_field(body, 1).filter(|&s| s >= 0)
+}
+
+/// `MSG_CMD_HU_STATISTIC_INFO`: who the car thinks it is talking to.
+#[derive(Debug, Default, Clone)]
+pub struct StatisticInfo<'a> {
+    pub cuid: &'a str,
+    pub version_name: &'a str,
+    pub version_code: i32,
+    pub channel: &'a str,
+    pub connect_count: i32,
+    pub connect_success_count: i32,
+    pub connect_time: i32,
+}
+
+pub fn statistic_info(info: &StatisticInfo<'_>) -> Vec<u8> {
+    wire::StatisticsInfo {
+        cuid: info.cuid.to_owned(),
+        version_name: info.version_name.to_owned(),
+        version_code: info.version_code,
+        channel: info.channel.to_owned(),
+        connect_count: info.connect_count,
+        connect_success_count: info.connect_success_count,
+        connect_time: info.connect_time,
+        crash_log: None,
+    }
+    .encode_to_vec()
+}
+
+pub fn decode_statistic_info(body: &[u8]) -> wire::StatisticsInfo {
+    wire::StatisticsInfo::decode(body).unwrap_or_default()
+}
+
+pub fn authen_request(value: &str) -> Vec<u8> {
+    wire::AuthenRequest {
+        random_value: value.to_owned(),
+    }
+    .encode_to_vec()
+}
+
+pub use decode_authen_request as decode_authen_response;
+
+pub fn feature_configs(configs: &[(&str, i32)]) -> Vec<u8> {
+    wire::FeatureConfigList {
+        count: configs.len() as i32,
+        entries: configs
+            .iter()
+            .map(|&(key, value)| wire::FeatureConfig {
+                key: Some(key.to_owned()),
+                value: Some(value),
+            })
+            .collect(),
+        hu_bt_audio_support: None,
+        hu_bt_name: None,
+        hu_bt_mac: None,
+    }
+    .encode_to_vec()
+}
+
+pub fn feature_configs_with_bt(
+    configs: &[(&str, i32)],
+    bt_audio_support: bool,
+    bt_name: &str,
+    bt_mac: &str,
+) -> Vec<u8> {
+    wire::FeatureConfigList {
+        count: configs.len() as i32,
+        entries: configs
+            .iter()
+            .map(|&(key, value)| wire::FeatureConfig {
+                key: Some(key.to_owned()),
+                value: Some(value),
+            })
+            .collect(),
+        hu_bt_audio_support: Some(bt_audio_support),
+        hu_bt_name: nonempty(bt_name),
+        hu_bt_mac: nonempty(bt_mac),
+    }
+    .encode_to_vec()
+}
+
+pub fn decode_feature_configs(body: &[u8]) -> Vec<(String, i32)> {
+    let Ok(list) = wire::FeatureConfigList::decode(body) else {
+        return Vec::new();
+    };
+    list.entries
+        .into_iter()
+        .filter_map(|e| Some((e.key?, e.value?)))
+        .collect()
+}
+
+/// Decoded `CarlifeFeatureConfigList` including optional head-unit Bluetooth fields.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FeatureConfigList {
+    pub features: Vec<(String, i32)>,
+    pub hu_bt_audio_support: Option<bool>,
+    pub hu_bt_name: Option<String>,
+    pub hu_bt_mac: Option<String>,
+}
+
+pub fn decode_feature_config_list(body: &[u8]) -> FeatureConfigList {
+    let Ok(list) = wire::FeatureConfigList::decode(body) else {
+        return FeatureConfigList::default();
+    };
+    FeatureConfigList {
+        features: list
+            .entries
+            .into_iter()
+            .filter_map(|e| Some((e.key?, e.value?)))
+            .collect(),
+        hu_bt_audio_support: list.hu_bt_audio_support,
+        hu_bt_name: list.hu_bt_name,
+        hu_bt_mac: list.hu_bt_mac,
+    }
+}
+
+/// `MSG_CMD_HU_RSA_PUBLIC_KEY` and `MSG_CMD_MD_AES_SEED` both carry a single
+/// Base64 string in field 1.
+pub fn crypto_payload(encoded: &str) -> Vec<u8> {
+    authen_request(encoded)
+}
+
+/// Decode field 1 Base64 string from `MSG_CMD_HU_RSA_PUBLIC_KEY` or `MSG_CMD_MD_AES_SEED`.
+pub fn decode_crypto_payload(body: &[u8]) -> Option<&str> {
+    decode_authen_request(body).filter(|s| !s.is_empty())
+}
+
+/// `MSG_CMD_HU_THEME_CHANGE` — `CarlifeThemeChange { required int32 themeModes = 1; }`.
+/// `0` is light mode, `1` is night mode.
+pub fn theme_change(night: bool) -> Vec<u8> {
+    encode_varint_field(1, i32::from(night))
+}
+
+/// `MSG_CMD_HU_THEME_CHANGE`: returns `Some(true)` for night, `Some(false)` for light.
+pub fn decode_theme_change(body: &[u8]) -> Option<bool> {
+    match decode_varint_field(body, 1)? {
+        0 => Some(false),
+        1 => Some(true),
+        _ => None,
+    }
+}
+
+/// `MSG_CMD_CARLIFE_DATA_SUBSCRIBE` / `START` / `STOP` (`CarlifeSubscribeMobileCarLifeInfoList`).
+pub fn data_subscribe(modules: &[i32]) -> Vec<u8> {
+    crate::subscription::encode_entries(modules.iter().map(|&module| crate::Subscription {
+        module,
+        supported: None,
+        frequency: None,
+    }))
+}
+
+pub fn decode_data_subscribe(body: &[u8]) -> Vec<i32> {
+    let Ok(list) = wire::SubscriptionList::decode(body) else {
+        return Vec::new();
+    };
+    list.entries.into_iter().filter_map(|e| e.module).collect()
+}
+
+/// Decode `MSG_CMD_CARLIFE_DATA_SUBSCRIBE_DONE` (`moduleID`, optional `supportFlag`).
+pub fn decode_data_subscribe_support(body: &[u8]) -> Vec<(i32, Option<bool>)> {
+    let Ok(list) = wire::SubscriptionList::decode(body) else {
+        return Vec::new();
+    };
+    list.entries
+        .into_iter()
+        .filter_map(|e| Some((e.module?, e.supported)))
+        .collect()
+}
+
+/// Decode `MSG_CMD_MODULE_STATUS` / `MSG_VR_MODULE_STATUS` (`CarlifeModuleStatusList` or single `CarlifeModuleStatus`).
+pub fn decode_module_statuses(body: &[u8]) -> Vec<(i32, i32)> {
+    if let Ok(list) = wire::ModuleStatusList::decode(body) {
+        let out: Vec<_> = list
+            .entries
+            .into_iter()
+            .filter_map(|e| Some((e.module?, e.state?)))
+            .collect();
+        if !out.is_empty() {
+            return out;
+        }
+    }
+    if let Some(one) = ModuleControl::decode(body) {
+        return vec![(one.module, one.state)];
+    }
+    Vec::new()
+}
+
+/// Decode `(sample_rate, channel_config, sample_format)` from `MEDIA_INIT` / `NAVI_TTS_INIT` / `VR_INIT`.
+pub fn decode_audio_init(body: &[u8]) -> Option<(i32, i32, i32)> {
+    let init = wire::AudioInit::decode(body).ok()?;
+    Some((init.sample_rate, init.channels, init.bits_per_sample))
+}
+
+/// One entry in the car's answer to `MSG_CMD_CAR_DATA_SUBSCRIBE`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VehicleInfo {
+    pub module: i32,
+    pub flag: i32,
+    pub frequency: i32,
+}
+
+pub fn decode_vehicle_infos(body: &[u8]) -> Vec<VehicleInfo> {
+    let Ok(list) = wire::VehicleInfoList::decode(body) else {
+        return Vec::new();
+    };
+    list.entries
+        .into_iter()
+        .map(|e| VehicleInfo {
+            module: e.module,
+            flag: e.flag.unwrap_or_default(),
+            frequency: e.frequency.unwrap_or_default(),
+        })
+        .collect()
+}
+
+/// `MSG_CMD_CAR_VELOCITY`: the car's own speed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CarSpeed {
+    pub speed: i32,
+    pub timestamp_ms: u64,
+}
+
+pub fn decode_car_speed(body: &[u8]) -> CarSpeed {
+    let msg = wire::Speed::decode(body).unwrap_or_default();
+    CarSpeed {
+        speed: msg.speed.unwrap_or_default(),
+        timestamp_ms: msg.timestamp_ms.unwrap_or_default(),
+    }
+}
+
+pub fn decode_car_gps(body: &[u8]) -> CarGps {
+    wire::Gps::decode(body)
+        .map(CarGps::from)
+        .unwrap_or_default()
+}
+
+pub fn decode_touch_action(body: &[u8]) -> Option<TouchAction> {
+    let msg = wire::TouchAction::decode(body).ok()?;
+    Some(TouchAction {
+        action: msg.action?,
+        x: msg.x?,
+        y: msg.y?,
+    })
+}
+
+pub fn decode_hard_key(body: &[u8]) -> Option<i32> {
+    wire::HardKey::decode(body).ok()?.keycode
+}
+
+/// Decoded `CarlifeMediaInfo` entry from `MSG_CMD_MEDIA_INFO`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MediaInfo {
+    pub source: Option<String>,
+    pub song: Option<String>,
+    pub artist: Option<String>,
+    pub album: Option<String>,
+    pub album_art: Option<Vec<u8>>,
+    pub duration: Option<i32>,
+    pub playlist_count: Option<i32>,
+    pub song_id: Option<String>,
+    pub mode: Option<i32>,
+}
+
+impl From<wire::MediaInfo> for MediaInfo {
+    fn from(m: wire::MediaInfo) -> Self {
+        Self {
+            source: Some(m.source),
+            song: Some(m.song),
+            artist: Some(m.artist),
+            album: Some(m.album),
+            album_art: Some(m.album_art),
+            duration: Some(m.duration),
+            playlist_count: Some(m.playlist_num),
+            song_id: Some(m.song_id),
+            mode: Some(m.mode),
+        }
+    }
+}
+
+/// Decode `MSG_CMD_MEDIA_INFO` from either a direct `CarlifeMediaInfo` or a
+/// wrapped `CarlifeMediaInfoList` (`cnt` + repeated `mediaInfo`).
+pub fn decode_media_info(body: &[u8]) -> Option<Vec<MediaInfo>> {
+    if let Ok(list) = wire::MediaInfoList::decode(body) {
+        return Some(list.entries.into_iter().map(MediaInfo::from).collect());
+    }
+    wire::MediaInfo::decode(body)
+        .ok()
+        .map(|entry| vec![MediaInfo::from(entry)])
+}
+
+/// `MSG_CMD_TIME_SYNC` (`CarlifeConnectTimeSync`).
+pub fn time_sync(timestamp_s: i32) -> Vec<u8> {
+    encode_varint_field(1, timestamp_s)
+}
+
+pub fn decode_time_sync(body: &[u8]) -> Option<i32> {
+    decode_varint_field(body, 1)
+}
+
+/// `MSG_CMD_ERROR_CODE` (`CarlifeErrorCode`).
+pub fn error_code(code: &str) -> Vec<u8> {
+    wire::ErrorCode {
+        error_code: nonempty(code),
+    }
+    .encode_to_vec()
+}
+
+/// `MSG_CMD_CAR_DATA_GEAR` (`CarlifeGearInfo`).
+pub fn gear_info(gear: i32) -> Vec<u8> {
+    wire::GearInfo { gear: Some(gear) }.encode_to_vec()
+}
+
+pub fn decode_gear_info(body: &[u8]) -> Option<i32> {
+    decode_gear(body)
+}
+
+/// `MSG_CMD_CAR_OIL` (`CarlifeOil`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct OilInfo {
+    pub level: i32,
+    pub range: i32,
+    pub low_fuel_warning: bool,
+}
+
+pub fn oil_info(info: OilInfo) -> Vec<u8> {
+    wire::Oil {
+        level: Some(info.level),
+        range: Some(info.range),
+        low_fuel_warning: Some(info.low_fuel_warning),
+    }
+    .encode_to_vec()
+}
+
+pub fn decode_oil_info(body: &[u8]) -> Option<OilInfo> {
+    let msg = wire::Oil::decode(body).ok()?;
+    if msg.level.is_none() && msg.range.is_none() && msg.low_fuel_warning.is_none() {
+        return None;
+    }
+    Some(OilInfo {
+        level: msg.level.unwrap_or_default(),
+        range: msg.range.unwrap_or_default(),
+        low_fuel_warning: msg.low_fuel_warning.unwrap_or_default(),
+    })
+}
+
+/// `MSG_CMD_HU_BT_OOB_INFO` / `MSG_CMD_MD_BT_OOB_INFO` (`CarlifeBTPairInfo`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BtPairInfo {
+    pub address: String,
+    pub pass_key: String,
+    pub name: String,
+    pub status: i32,
+    pub uuid: String,
+}
+
+pub fn bt_pair_info(info: &BtPairInfo) -> Vec<u8> {
+    wire::BtPairInfo {
+        address: info.address.clone(),
+        pass_key: nonempty(&info.pass_key),
+        hash: None,
+        randomizer: None,
+        uuid: info.uuid.clone(),
+        name: info.name.clone(),
+        status: info.status,
+    }
+    .encode_to_vec()
+}
+
+pub fn decode_bt_pair_info(body: &[u8]) -> BtPairInfo {
+    let msg = wire::BtPairInfo::decode(body).unwrap_or_default();
+    BtPairInfo {
+        address: msg.address,
+        pass_key: msg.pass_key.unwrap_or_default(),
+        name: msg.name,
+        status: msg.status,
+        uuid: msg.uuid,
+    }
+}
+
+/// `MSG_CMD_NAVI_ASSITANTGUIDE_INFO` (`CarlifeNaviAssitantGuideInfo`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct NaviAssistantInfo {
+    pub action: i32,
+    pub assistant_type: i32,
+    pub traffic_sign_type: i32,
+    pub total_distance: i32,
+    pub remain_distance: i32,
+    pub camera_speed: i32,
+}
+
+pub fn decode_navi_assistant_info(body: &[u8]) -> Option<NaviAssistantInfo> {
+    let msg = wire::AssistantGuide::decode(body).ok()?;
+    Some(NaviAssistantInfo {
+        action: msg.action,
+        assistant_type: msg.assistant_type,
+        traffic_sign_type: msg.traffic_sign_type,
+        total_distance: msg.total_distance,
+        remain_distance: msg.remaining_distance,
+        camera_speed: msg.camera_speed,
+    })
+}
+
+/// `MSG_CMD_MEDIA_PROGRESS_BAR` (`CarlifeMediaProgressBar`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MediaProgressBar {
+    pub progress_ms: i32,
+    pub lyric: Option<String>,
+}
+
+pub fn decode_media_progress_bar(body: &[u8]) -> Option<MediaProgressBar> {
+    let msg = wire::MediaProgressBar::decode(body).ok()?;
+    Some(MediaProgressBar {
+        progress_ms: msg.elapsed_ms,
+        lyric: msg.lyric,
+    })
+}
+
+#[cfg(test)]
+mod hu_tests {
+    use super::*;
+
+    #[test]
+    fn supplemental_proto_messages_round_trip() {
+        let asked = data_subscribe(&[0, 1]);
+        assert_eq!(decode_data_subscribe(&asked), vec![0, 1]);
+        let done = data_subscribe_done(&[(0, true), (2, false)]);
+        assert_eq!(
+            decode_data_subscribe_support(&done),
+            vec![(0, Some(true)), (2, Some(false))]
+        );
+        let statuses = module_statuses(&[(2, 1), (4, 0)]);
+        assert_eq!(decode_module_statuses(&statuses), vec![(2, 1), (4, 0)]);
+        assert_eq!(
+            decode_audio_init(&media_init(16_000, 1)),
+            Some((16_000, 1, 16))
+        );
+
+        let fcl = feature_configs_with_bt(
+            &[("CONNECT_TYPE", 2), ("I_FRAME_INTERVAL", 300)],
+            false,
+            "CarLife_HU",
+            "00:11:22:33:44:55",
+        );
+        assert_eq!(
+            decode_feature_config_list(&fcl),
+            FeatureConfigList {
+                features: vec![("CONNECT_TYPE".into(), 2), ("I_FRAME_INTERVAL".into(), 300)],
+                hu_bt_audio_support: Some(false),
+                hu_bt_name: Some("CarLife_HU".into()),
+                hu_bt_mac: Some("00:11:22:33:44:55".into()),
+            }
+        );
+
+        assert_eq!(
+            decode_time_sync(&time_sync(1_700_000_000)),
+            Some(1_700_000_000)
+        );
+        assert_eq!(
+            decode_error_code(&error_code("E_TIMEOUT")).as_deref(),
+            Some("E_TIMEOUT")
+        );
+        assert_eq!(decode_gear_info(&gear_info(3)), Some(3));
+
+        let oil = OilInfo {
+            level: 45,
+            range: 320,
+            low_fuel_warning: true,
+        };
+        assert_eq!(decode_oil_info(&oil_info(oil)), Some(oil));
+
+        let bt = BtPairInfo {
+            address: "11:22:33:44:55:66".into(),
+            pass_key: "0000".into(),
+            name: "CarLife".into(),
+            status: 1,
+            uuid: "0000110e".into(),
+        };
+        assert_eq!(decode_bt_pair_info(&bt_pair_info(&bt)), bt);
+    }
 }

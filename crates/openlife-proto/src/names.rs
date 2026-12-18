@@ -33,22 +33,22 @@ fn name(service_type: u32) -> &'static str {
         // The command channel, car to phone.
         HU_PROTOCOL_VERSION => "MSG_CMD_HU_PROTOCOL_VERSION",
         HU_INFO => "MSG_CMD_HU_INFO",
-        0x0001_8005 => "MSG_CMD_HU_BT_PAIR_INFO",
+        HU_BT_PAIR_INFO => "MSG_CMD_HU_BT_PAIR_INFO",
         HU_VIDEO_ENCODER_INIT => "MSG_CMD_VIDEO_ENCODER_INIT",
         HU_VIDEO_ENCODER_START => "MSG_CMD_VIDEO_ENCODER_START",
         HU_VIDEO_ENCODER_PAUSE => "MSG_CMD_VIDEO_ENCODER_PAUSE",
         HU_VIDEO_ENCODER_RESET => "MSG_CMD_VIDEO_ENCODER_RESET",
         HU_VIDEO_ENCODER_FRAME_RATE_CHANGE => "MSG_CMD_VIDEO_ENCODER_FRAME_RATE_CHANGE",
-        0x0001_800E => "MSG_CMD_PAUSE_MEDIA",
+        HU_PAUSE_MEDIA => "MSG_CMD_PAUSE_MEDIA",
         HU_CAR_VELOCITY => "MSG_CMD_CAR_VELOCITY",
         HU_CAR_GPS => "MSG_CMD_CAR_GPS",
         HU_CAR_GYROSCOPE => "MSG_CMD_CAR_GYROSCOPE",
         HU_CAR_ACCELERATION => "MSG_CMD_CAR_ACCELERATION",
         HU_CAR_OIL => "MSG_CMD_CAR_OIL",
-        0x0001_801D => "MSG_CMD_LAUNCH_MODE_NORMAL",
-        0x0001_801E => "MSG_CMD_LAUNCH_MODE_PHONE",
-        0x0001_801F => "MSG_CMD_LAUNCH_MODE_MAP",
-        0x0001_8020 => "MSG_CMD_LAUNCH_MODE_MUSIC",
+        HU_LAUNCH_MODE_NORMAL => "MSG_CMD_LAUNCH_MODE_NORMAL",
+        HU_LAUNCH_MODE_PHONE => "MSG_CMD_LAUNCH_MODE_PHONE",
+        HU_LAUNCH_MODE_MAP => "MSG_CMD_LAUNCH_MODE_MAP",
+        HU_LAUNCH_MODE_MUSIC => "MSG_CMD_LAUNCH_MODE_MUSIC",
         HU_GO_TO_FOREGROUND => "MSG_CMD_GO_TO_FOREGROUND",
         HU_STATISTIC_INFO => "MSG_CMD_STATISTIC_INFO",
         HU_MODULE_CONTROL => "MSG_CMD_MODULE_CONTROL",
@@ -59,20 +59,35 @@ fn name(service_type: u32) -> &'static str {
         HU_DATA_SUBSCRIBE_STOP => "MSG_CMD_CARLIFE_DATA_SUBSCRIBE_STOP",
         HU_AUTHEN_REQUEST => "MSG_CMD_HU_AUTHEN_REQUEST",
         HU_AUTHEN_RESULT => "MSG_CMD_HU_AUTHEN_RESULT",
+        HU_MD_AUTH_RESULT_ACK => "MSG_CMD_HU_MD_AUTH_RESULT_ACK",
         HU_FEATURE_CONFIG_RESPONSE => "MSG_CMD_HU_FEATURE_CONFIG_RESPONSE",
         HU_ERROR_CODE => "MSG_CMD_ERROR_CODE",
-        0x0001_8056 => "MSG_CMD_VIDEO_ENCODER_JPEG",
+        HU_VIDEO_ENCODER_JPEG => "MSG_CMD_VIDEO_ENCODER_JPEG",
+        HU_CONNECT_STATISTIC => "MSG_CMD_HU_CONNECT_STATISTIC",
+        HU_RSA_PUBLIC_KEY => "MSG_CMD_HU_RSA_PUBLIC_KEY",
+        HU_AES_ACK => "MSG_CMD_HU_AES_ACK",
+        HU_MIC_RECORD_PREPARE_DONE => "MSG_CMD_MIC_RECORD_PREPARE_DONE",
+        HU_MIC_SOUND_EFFECT_DONE => "MSG_CMD_MIC_SOUND_EFFECT_DONE",
+        HU_STATE_CHANGE_DONE => "MSG_CMD_HU_STATE_CHANGE_DONE",
+        HU_THEME_CHANGE => "MSG_CMD_HU_THEME_CHANGE",
         HU_VEHICLE_FOREGROUND => "MSG_CMD_VEHICLE_FOREGROUND",
         // The command channel, phone to car.
         MATCH_STATUS => "MSG_CMD_PROTOCOL_VERSION_MATCH_STATUS",
         MD_INFO => "MSG_CMD_MD_INFO",
+        MD_BT_OOB_INFO => "MSG_CMD_MD_BT_OOB_INFO",
         VIDEO_ENCODER_INIT_DONE => "MSG_CMD_VIDEO_ENCODER_INIT_DONE",
         VIDEO_ENCODER_FRAME_RATE_CHANGE_DONE => "MSG_CMD_VIDEO_ENCODER_FRAME_RATE_CHANGE_DONE",
+        TELE_STATE_CHANGE_INCOMING => "MSG_CMD_TELE_STATE_CHANGE_INCOMING",
+        TELE_STATE_CHANGE_OUTGOING => "MSG_CMD_TELE_STATE_CHANGE_OUTGOING",
+        TELE_STATE_CHANGE_IDLE => "MSG_CMD_TELE_STATE_CHANGE_IDLE",
+        TELE_STATE_CHANGE_INCALLING => "MSG_CMD_TELE_STATE_CHANGE_INCALLING",
         SCREEN_ON => "MSG_CMD_SCREEN_ON",
-        0x0001_0019 => "MSG_CMD_SCREEN_OFF",
+        SCREEN_OFF => "MSG_CMD_SCREEN_OFF",
+        SCREEN_USERPRESENT => "MSG_CMD_SCREEN_USERPRESENT",
         FOREGROUND => "MSG_CMD_FOREGROUND",
-        0x0001_001C => "MSG_CMD_BACKGROUND",
+        BACKGROUND => "MSG_CMD_BACKGROUND",
         GO_TO_DESKTOP => "MSG_CMD_GO_TO_DESKTOP",
+        MIC_RECORD_WAKEUP_START => "MSG_CMD_MIC_RECORD_WAKEUP_START",
         MIC_RECORD_END => "MSG_CMD_MIC_RECORD_END",
         MIC_RECOG_START => "MSG_CMD_MIC_RECORD_RECOG_START",
         MODULE_STATUS => "MSG_CMD_MODULE_STATUS",
@@ -80,13 +95,36 @@ fn name(service_type: u32) -> &'static str {
         NEXT_TURN => "MSG_CMD_NAVI_NEXT_TURN_INFO",
         CAR_DATA_SUBSCRIBE => "MSG_CMD_CAR_DATA_SUBSCRIBE",
         CAR_DATA_SUBSCRIBE_START => "MSG_CMD_CAR_DATA_SUBSCRIBE_START",
+        CAR_DATA_SUBSCRIBE_STOP => "MSG_CMD_CAR_DATA_SUBSCRIBE_STOP",
         MEDIA_INFO => "MSG_CMD_MEDIA_INFO",
         MEDIA_PROGRESS_BAR => "MSG_CMD_MEDIA_PROGRESS_BAR",
+        CONNECT_EXCEPTION => "MSG_CMD_CONNECT_EXCEPTION",
+        REQUEST_GO_TO_FOREGROUND => "MSG_CMD_REQUEST_GO_TO_FOREGROUND",
+        UI_ACTION_SOUND => "MSG_CMD_UI_ACTION_SOUND",
+        NAVI_INFO => "MSG_CMD_NAVI_INFO",
         DATA_SUBSCRIBE_DONE => "MSG_CMD_CARLIFE_DATA_SUBSCRIBE_DONE",
         MD_AUTHEN_RESPONSE => "MSG_CMD_MD_AUTHEN_RESPONSE",
         MD_AUTHEN_RESULT => "MSG_CMD_MD_AUTHEN_RESULT",
         GO_TO_FOREGROUND_RESPONSE => "MSG_CMD_GO_TO_FOREGROUND_RESPONSE",
         FEATURE_CONFIG_REQUEST => "MSG_CMD_MD_FEATURE_CONFIG_REQUEST",
+        VIDEO_ENCODER_JPEG_ACK => "MSG_CMD_VIDEO_ENCODER_JPEG_ACK",
+        MD_EXIT => "MSG_CMD_MD_EXIT",
+        TOUCH_PAD_DOWN => "MSG_TOUCH_PAD_DOWN",
+        TOUCH_PAD_MOVE => "MSG_TOUCH_PAD_MOVE",
+        TOUCH_PAD_UP => "MSG_TOUCH_PAD_UP",
+        TOUCH_PAD_PINCH => "MSG_TOUCH_PAD_PINCH",
+        FOCUS_CHANGE => "MSG_CMD_FOCUS_CHANGE",
+        TIME_SYNC => "MSG_CMD_TIME_SYNC",
+        HU_VOICE_CONTROL => "MSG_CMD_HU_VOICE_CONTROL",
+        DEVICE_VERSION_INFO => "MSG_CMD_DEVICE_VERSION_INFO",
+        MD_RSA_KEY_REQUEST => "MSG_CMD_MD_RSA_KEY_REQUEST",
+        MD_AES_SEED => "MSG_CMD_MD_AES_SEED",
+        MD_ENCRYPT_READY => "MSG_CMD_MD_ENCRYPT_READY",
+        MD_VEHICLE_CONTROL => "MSG_CMD_MD_VEHICLE_CONTROL",
+        FOCUS_AREA_STATUS => "MSG_CMD_FOCUS_AREA_STATUS",
+        MIC_RECORD_PREPARE_START => "MSG_CMD_MIC_RECORD_PREPARE_START",
+        MIC_SOUND_EFFECT_START => "MSG_CMD_MIC_SOUND_EFFECT_START",
+        MD_STATE_CHANGE_INFO => "MSG_CMD_MD_STATE_CHANGE_INFO",
         // The video channel.
         VIDEO_DATA => "MSG_VIDEO_DATA",
         VIDEO_HEARTBEAT => "MSG_VIDEO_HEARTBEAT",
@@ -95,19 +133,26 @@ fn name(service_type: u32) -> &'static str {
         MEDIA_STOP => "MSG_MEDIA_STOP",
         MEDIA_PAUSE => "MSG_MEDIA_PAUSE",
         MEDIA_RESUME_PLAY => "MSG_MEDIA_RESUME_PLAY",
-        0x0003_0005 => "MSG_MEDIA_SEEK_TO",
+        MEDIA_SEEK_TO => "MSG_MEDIA_SEEK_TO",
         MEDIA_DATA => "MSG_MEDIA_DATA",
+        MEDIA_DATA_ENCODE => "MSG_MEDIA_DATA_ENCODE",
         // The navigation prompt channel.
         NAVI_TTS_INIT => "MSG_NAVI_TTS_INIT",
         NAVI_TTS_END => "MSG_NAVI_TTS_END",
         NAVI_TTS_DATA => "MSG_NAVI_TTS_DATA",
+        NAVI_TTS_INTERRUPT => "MSG_NAV_TTS_INTERRUPT",
+        NAVI_TTS_FEED_END => "MSG_NAV_TTS_FEED_END",
+        NAVI_TTS_DONE => "MSG_NAV_TTS_DONE",
         // The voice channel: speech down, the microphone back up. The names are
         // the phone app's own, which is what a head unit's log prints for them.
         VR_INIT => "MSG_VR_AUDIO_INIT",
         VR_DATA => "MSG_VR_AUDIO_DATA",
         VR_STOP => "MSG_VR_AUDIO_STOP",
         VR_MODULE_STATUS => "MSG_VR_MODULE_STATUS",
+        VR_AUDIO_INTERRUPT => "MSG_VR_AUDIO_INTERRUPT",
+        VR_AUDIO_FEED_END => "MSG_VR_AUDIO_FEED_END",
         VR_MIC_DATA => "MSG_VR_MIC_DATA",
+        VR_AUDIO_DONE => "MSG_VR_AUDIO_DONE",
         // The input channel.
         TOUCH_ACTION => "MSG_TOUCH_ACTION",
         TOUCH_ACTION_DOWN => "MSG_TOUCH_ACTION_DOWN",
@@ -122,6 +167,7 @@ fn name(service_type: u32) -> &'static str {
         TOUCH_OTHER_POINTER_UP => "MSG_TOUCH_OTHER_POINTER_UP",
         TOUCH_MULTI => "MSG_TOUCH_MULTI",
         TOUCH_HARD_KEY => "MSG_TOUCH_CAR_HARD_KEY_CODE",
+        TOUCH_UI_ACTION_SOUND => "MSG_TOUCH_UI_ACTION_SOUND",
         _ => "UNKNOWN",
     }
 }
@@ -226,6 +272,7 @@ mod tests {
     use super::{
         car_data, carlife_data, coordinate_system, keycode, module, module_state, ServiceType,
     };
+    use crate::service::*;
 
     #[test]
     fn a_service_type_is_the_number_and_the_name_the_protocol_gives_it() {
@@ -240,6 +287,94 @@ mod tests {
         assert_eq!(
             ServiceType(0x0003_0001).to_string(),
             "0x00030001(MSG_MEDIA_INIT)"
+        );
+        assert_eq!(
+            ServiceType(CAR_DATA_SUBSCRIBE_STOP).to_string(),
+            "0x00010034(MSG_CMD_CAR_DATA_SUBSCRIBE_STOP)"
+        );
+        assert_eq!(
+            ServiceType(NAVI_ASSISTANT_INFO).to_string(),
+            "0x00010047(MSG_CMD_NAVI_ASSISTANT_GUIDE_INFO)"
+        );
+        assert_eq!(
+            ServiceType(MD_EXIT).to_string(),
+            "0x00010059(MSG_CMD_MD_EXIT)"
+        );
+        assert_eq!(
+            ServiceType(MD_RSA_KEY_REQUEST).to_string(),
+            "0x0001006a(MSG_CMD_MD_RSA_KEY_REQUEST)"
+        );
+        assert_eq!(
+            ServiceType(HU_RSA_PUBLIC_KEY).to_string(),
+            "0x0001806b(MSG_CMD_HU_RSA_PUBLIC_KEY)"
+        );
+        assert_eq!(
+            ServiceType(MD_AES_SEED).to_string(),
+            "0x0001006c(MSG_CMD_MD_AES_SEED)"
+        );
+        assert_eq!(
+            ServiceType(HU_AES_ACK).to_string(),
+            "0x0001806d(MSG_CMD_HU_AES_ACK)"
+        );
+        assert_eq!(
+            ServiceType(MD_ENCRYPT_READY).to_string(),
+            "0x0001006e(MSG_CMD_MD_ENCRYPT_READY)"
+        );
+        assert_eq!(
+            ServiceType(HU_MD_AUTH_RESULT_ACK).to_string(),
+            "0x0001804c(MSG_CMD_HU_MD_AUTH_RESULT_ACK)"
+        );
+        assert_eq!(
+            ServiceType(HU_THEME_CHANGE).to_string(),
+            "0x00018078(MSG_CMD_HU_THEME_CHANGE)"
+        );
+        assert_eq!(
+            ServiceType(HU_BT_PAIR_INFO).to_string(),
+            "0x00018005(MSG_CMD_HU_BT_PAIR_INFO)"
+        );
+        assert_eq!(
+            ServiceType(HU_PAUSE_MEDIA).to_string(),
+            "0x0001800e(MSG_CMD_PAUSE_MEDIA)"
+        );
+        assert_eq!(
+            ServiceType(HU_LAUNCH_MODE_NORMAL).to_string(),
+            "0x0001801d(MSG_CMD_LAUNCH_MODE_NORMAL)"
+        );
+        assert_eq!(
+            ServiceType(HU_LAUNCH_MODE_PHONE).to_string(),
+            "0x0001801e(MSG_CMD_LAUNCH_MODE_PHONE)"
+        );
+        assert_eq!(
+            ServiceType(HU_LAUNCH_MODE_MAP).to_string(),
+            "0x0001801f(MSG_CMD_LAUNCH_MODE_MAP)"
+        );
+        assert_eq!(
+            ServiceType(HU_LAUNCH_MODE_MUSIC).to_string(),
+            "0x00018020(MSG_CMD_LAUNCH_MODE_MUSIC)"
+        );
+        assert_eq!(
+            ServiceType(HU_GEAR_INFO).to_string(),
+            "0x00010029(MSG_CMD_GEAR_INFO)"
+        );
+        assert_eq!(
+            ServiceType(HU_CAR_DATA_GEAR).to_string(),
+            "0x00018029(MSG_CMD_GEAR_INFO)"
+        );
+        assert_eq!(
+            ServiceType(HU_VIDEO_ENCODER_JPEG).to_string(),
+            "0x00018056(MSG_CMD_VIDEO_ENCODER_JPEG)"
+        );
+        assert_eq!(
+            ServiceType(SCREEN_OFF).to_string(),
+            "0x00010019(MSG_CMD_SCREEN_OFF)"
+        );
+        assert_eq!(
+            ServiceType(BACKGROUND).to_string(),
+            "0x0001001c(MSG_CMD_BACKGROUND)"
+        );
+        assert_eq!(
+            ServiceType(MEDIA_SEEK_TO).to_string(),
+            "0x00030005(MSG_MEDIA_SEEK_TO)"
         );
     }
 

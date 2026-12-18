@@ -1,0 +1,557 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<link rel="icon" href="data:,">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>OpenLife · 车机测试</title>
+<style>
+  :root { color-scheme:dark; background:#101418; color:#abb8c4; font:14px system-ui,sans-serif }
+  body { margin:auto; max-width:1600px; padding:clamp(10px,2vw,24px) }
+  header, footer, label { display:flex; align-items:center; flex-wrap:wrap; gap:10px }
+  h1 { color:#f2f6fa; margin:0 auto 0 0; font-size:18px; letter-spacing:.03em }
+  button, select { font:inherit; background:#202830; color:#eef5fa; border:1px solid #384450; border-radius:8px; padding:8px 12px; cursor:pointer }
+  button { background:#70e4c5; color:#072a23; border-color:transparent; font-weight:600; min-width:80px }
+  button.sec { background:#202830; color:#eef5fa; border:1px solid #384450; font-weight:500; min-width:auto; padding:6px 10px }
+  button:disabled { opacity:.45; cursor:not-allowed; filter:none }
+  button:hover:not(:disabled), select:hover { filter:brightness(1.15) }
+  .workspace { display:grid; grid-template-columns:minmax(0,1fr) 360px; gap:16px; margin:16px 0; align-items:start }
+  main { position:relative; display:grid; grid-template-columns:minmax(0,1fr); place-items:center; background:#050709; border-radius:12px; overflow:hidden }
+  canvas { width:100%; height:auto; max-height:calc(100dvh - 180px); max-width:calc((100dvh - 180px) * var(--ratio, 1.77778)); touch-action:none; user-select:none }
+  aside.panel { display:flex; flex-direction:column; gap:12px }
+  .card { background:#161c22; border:1px solid #2b3540; border-radius:10px; padding:12px; display:flex; flex-direction:column; gap:8px }
+  .card-head { display:flex; align-items:center; justify-content:space-between; gap:8px; font-size:12px; font-weight:600; color:#70e4c5; text-transform:uppercase; letter-spacing:.04em }
+  .hud-box, .media-box { display:flex; gap:10px; align-items:center; min-height:48px }
+  .hud-icon, .media-art { width:48px; height:48px; border-radius:8px; background:#0c1014; border:1px solid #2b3540; display:grid; place-items:center; overflow:hidden; flex:none; color:#77828d; font-size:12px; font-weight:600 }
+  .hud-icon img, .media-art img { width:100%; height:100%; object-fit:contain }
+  .meta-col { min-width:0; flex:1; display:flex; flex-direction:column; gap:3px }
+  .meta-title { color:#f2f6fa; font-weight:600; white-space:nowrap; overflow:hidden; text-overflow:ellipsis }
+  .meta-sub { font-size:12px; color:#8b97a4; white-space:nowrap; overflow:hidden; text-overflow:ellipsis }
+  .assist-pill { font-size:12px; color:#ffd166; background:#292110; border:1px solid #4d3d18; border-radius:6px; padding:4px 8px }
+  .row { display:flex; align-items:center; gap:8px; flex-wrap:wrap }
+  .row input[type=range] { flex:1; min-width:110px }
+  .log-list { height:210px; overflow:auto; font:12px/1.45 ui-monospace,SFMono-Regular,Menlo,monospace; background:#0c1014; border:1px solid #2b3540; border-radius:6px; padding:6px 8px; display:flex; flex-direction:column; gap:3px }
+  .log-rx { color:#79c0ff }
+  .log-tx { color:#70e4c5 }
+  .log-mod { color:#7ee787 }
+  .log-warn { color:#d29922 }
+  .log-err { color:#ff7b72 }
+  #hint { position:absolute; text-align:center; padding:1em; pointer-events:none; overflow-wrap:anywhere }
+  #state { margin-right:auto }
+  #state::before { content:''; display:inline-block; width:8px; height:8px; background:#77828d; border-radius:50%; margin-right:8px }
+  #state.live::before { background:#70e4c5 }
+  #fps { font-variant-numeric:tabular-nums }
+  input { accent-color:#70e4c5 }
+  @media(max-width:1040px) { .workspace { grid-template-columns:minmax(0,1fr) } }
+  @media(max-width:680px) { h1 { width:100% } label { gap:4px } select, button { padding:8px } }
+</style>
+<header>
+  <h1>OpenLife · 车机测试</h1>
+  <label>连接<select id="transport"><option value="usb-aoa">USB AOA (即插即用)</option><option value="usb">USB (已就绪设备)</option><option value="discover">局域网发现 (UDP 7999)</option><option value="tcp">TCP 直连 IP</option></select></label>
+  <input id="host" type="text" placeholder="手机 IP (如 192.168.1.20)" style="background:#202830;color:#eef5fa;border:1px solid #384450;border-radius:8px;padding:8px 10px;width:150px" hidden>
+  <label>样本<select id="sample"><option value="generic">通用 · 20029999 (1280×720)</option><option value="honda-20772104">本田 · 20772104 (1024×768)</option></select></label>
+  <label>版本<select id="version"><option value="auto" selected>自动协商 (4.1 → 3.0 → 3.2 → 4.2)</option><option value="2.0">2.0 · 明文</option><option value="3.0">3.0 · 标准</option><option value="3.0-plain">3.0 · 无挑战明文</option><option value="3.2">3.2 · 明文</option><option value="4.1">4.1 · RSA+AES 加密</option><option value="4.2">4.2 · 明文</option></select></label>
+  <label>触控<select id="mode"><option value="action3">Action3 · 十指</option><option value="action">Action · 双指</option><option value="legacy">Legacy · 双指</option><option value="gesture">手势</option></select></label>
+  <button id="connect">连接</button>
+</header>
+<div class="workspace">
+  <main>
+    <canvas id="screen" width="1280" height="720" aria-label="车机投屏"></canvas>
+    <div id="hint" role="status">点击「连接」开始投屏</div>
+  </main>
+  <aside class="panel">
+    <section class="card">
+      <div class="card-head"><span>HUD 导航诱导</span><span id="hud-dist" class="meta-sub">空闲</span></div>
+      <div class="hud-box">
+        <div class="hud-icon" id="hud-icon">HUD</div>
+        <div class="meta-col">
+          <div class="meta-title" id="hud-road">等待导航诱导…</div>
+          <div class="meta-sub" id="hud-time">订阅 TBT 后可显示转向与路名</div>
+        </div>
+      </div>
+      <div class="assist-pill" id="hud-assist" hidden></div>
+    </section>
+    <section class="card">
+      <div class="card-head"><span>当前媒体</span><span id="media-time" class="meta-sub">—</span></div>
+      <div class="media-box">
+        <div class="media-art" id="media-art">♪</div>
+        <div class="meta-col">
+          <div class="meta-title" id="media-song">无媒体信息</div>
+          <div class="meta-sub" id="media-artist">—</div>
+        </div>
+      </div>
+      <div class="meta-sub" id="media-lyric"></div>
+    </section>
+    <section class="card">
+      <div class="card-head"><span>车况注入 (Ch7)</span><span id="speed-val" class="meta-sub">0 km/h</span></div>
+      <div class="row">
+        <input id="speed" class="ctrl" type="range" min="0" max="180" value="0" disabled>
+      </div>
+      <div class="row">
+        <button class="sec ctrl gear" data-gear="1" disabled>P</button>
+        <button class="sec ctrl gear" data-gear="2" disabled>R</button>
+        <button class="sec ctrl gear" data-gear="3" disabled>N</button>
+        <button class="sec ctrl gear" data-gear="4" disabled>D</button>
+        <button class="sec ctrl" id="gps-sim" disabled>模拟GPS</button>
+      </div>
+    </section>
+    <section class="card">
+      <div class="card-head">
+        <span>实时协议监视</span>
+        <label style="gap:4px;font-weight:400;text-transform:none"><input id="filter-freq" type="checkbox" checked>过滤高频</label>
+        <button class="sec" id="clear-logs" style="padding:2px 8px;font-size:11px">清空</button>
+      </div>
+      <div class="log-list" id="log-list"></div>
+    </section>
+  </aside>
+</div>
+<footer>
+  <span id="state">未连接</span>
+  <span id="mobile"></span>
+  <span id="audio">音频空闲</span>
+  <span id="fps">— FPS</span>
+  <button class="sec ctrl" data-key="14" disabled>返回</button>
+  <button class="sec ctrl" data-key="1" disabled>主页</button>
+  <button class="sec ctrl" data-key="7" disabled>上一曲</button>
+  <button class="sec ctrl" data-key="6" disabled>下一曲</button>
+  <button class="sec ctrl" data-key="33" disabled>语音键</button>
+  <button class="sec ctrl tbt" data-tbt="query" disabled>查询TBT</button>
+  <button class="sec ctrl tbt" data-tbt="start" disabled>订阅TBT</button>
+  <button class="sec ctrl tbt" data-tbt="stop" disabled>停TBT</button>
+  <button class="sec ctrl" id="mic-test" disabled>测试麦1s</button>
+  <button class="sec ctrl" id="mic-live" disabled>实时麦</button>
+  <button class="sec" id="export-timeline">导出时间线</button>
+  <button class="sec" id="pause" disabled>暂停</button>
+  <label><input id="sound" type="checkbox" checked>音频</label>
+</footer>
+<script>
+'use strict';
+const $ = id => document.getElementById(id);
+const canvas = $('screen'), ctx = canvas.getContext('2d'), version = $('version'), sample = $('sample'), transport = $('transport'), host = $('host');
+const initial = '__DEFAULT_VERSION__';
+if ([...version.options].some(o => o.value === initial)) version.value = initial;
+const initialTransport = '__DEFAULT_TRANSPORT__';
+if ([...transport.options].some(o => o.value === initialTransport)) transport.value = initialTransport;
+const initialHost = '__DEFAULT_HOST__';
+if (initialHost && initialHost !== '__DEFAULT_' + 'HOST__') host.value = initialHost;
+function syncTransportUi() { host.hidden = transport.value !== 'tcp'; }
+syncTransportUi();
+transport.onchange = () => { syncTransportUi(); if (socket) connect(); };
+let socket, audio, decoder, gain, timer, frames, codec, sps, pps, playing, paused;
+let micStream, micNode, micSource, micGain, micAudioCtx, micTestTimer;
+const tracks = new Map();
+const ctrls = [...document.querySelectorAll('.ctrl')];
+function setCtrls(enabled) {
+  for (const b of ctrls) b.disabled = !enabled;
+  $('pause').disabled = !enabled;
+  if (!enabled) { paused = false; $('pause').textContent = '暂停'; }
+}
+function appendLog(text, cls = 'log-rx') {
+  const list = $('log-list');
+  const line = document.createElement('div');
+  line.className = cls;
+  const t = new Date().toLocaleTimeString('zh-CN', { hour12: false });
+  line.textContent = `[${t}] ${text}`;
+  list.appendChild(line);
+  while (list.children.length > 200) list.firstElementChild.remove();
+  list.scrollTop = list.scrollHeight;
+}
+$('clear-logs').onclick = () => { $('log-list').textContent = ''; };
+function renderControl(ctrl) {
+  if (ctrl.hud) {
+    const h = ctrl.hud;
+    if (h.action === 3) {
+      $('hud-icon').textContent = 'HUD';
+      $('hud-road').textContent = '导航诱导已结束';
+      $('hud-dist').textContent = '空闲';
+      $('hud-time').textContent = '';
+    } else {
+      if (h.iconBase64) {
+        const img = document.createElement('img');
+        img.src = `data:image/png;base64,${h.iconBase64}`;
+        $('hud-icon').replaceChildren(img);
+      } else {
+        $('hud-icon').textContent = h.nextTurn != null ? `T${h.nextTurn}` : 'HUD';
+      }
+      $('hud-road').textContent = h.roadName || '前方路口';
+      $('hud-dist').textContent = h.remainingDistance != null ? `${h.remainingDistance}m` : '—';
+      const parts = [];
+      if (h.totalDistance != null) parts.push(`总距 ${h.totalDistance}m`);
+      if (h.timeSeconds != null) parts.push(`约 ${h.timeSeconds}s`);
+      $('hud-time').textContent = parts.join(' · ') || `动作 ${h.action}`;
+    }
+  }
+  if (ctrl.assist) {
+    const a = ctrl.assist;
+    const box = $('hud-assist');
+    if (a.action === 3) {
+      box.hidden = true;
+    } else {
+      box.hidden = false;
+      box.textContent = `电子狗 type=${a.assistantType} · 剩 ${a.remainDistance}m` + (a.cameraSpeed ? ` · 限速 ${a.cameraSpeed}km/h` : '');
+    }
+  }
+  if (ctrl.media) {
+    const m = ctrl.media;
+    $('media-song').textContent = m.song || '未知曲目';
+    $('media-artist').textContent = [m.artist, m.album].filter(Boolean).join(' · ') || '—';
+    const sec = m.duration > 86400 ? Math.floor(m.duration / 1000) : m.duration;
+    $('media-time').textContent = m.duration ? `0:00 / ${Math.floor(sec/60)}:${String(sec%60).padStart(2,'0')}` : '—';
+    if (m.albumArtBase64) {
+      const img = document.createElement('img');
+      img.src = `data:image/jpeg;base64,${m.albumArtBase64}`;
+      $('media-art').replaceChildren(img);
+    } else {
+      $('media-art').textContent = '♪';
+    }
+  }
+  if (ctrl.progress) {
+    const s = Math.max(0, Math.floor((ctrl.progress.progressMs || 0) / 1000));
+    $('media-time').textContent = `${Math.floor(s/60)}:${String(s%60).padStart(2,'0')}`;
+    if (ctrl.progress.lyric) $('media-lyric').textContent = ctrl.progress.lyric;
+  }
+}
+$('speed').oninput = () => {
+  const speed = Number($('speed').value);
+  $('speed-val').textContent = `${speed} km/h`;
+  if (socket?.readyState === WebSocket.OPEN) {
+    socket.send(JSON.stringify({ kind: 'vehicle', speed }));
+  }
+};
+for (const b of document.querySelectorAll('.gear')) {
+  b.onclick = () => {
+    const gear = Number(b.dataset.gear);
+    if (socket?.readyState === WebSocket.OPEN) {
+      socket.send(JSON.stringify({ kind: 'vehicle', gear }));
+    }
+  };
+}
+$('gps-sim').onclick = () => {
+  if (socket?.readyState === WebSocket.OPEN) {
+    socket.send(JSON.stringify({ kind: 'vehicle', lat: 31.230416, lon: 121.473701 }));
+  }
+};
+for (const b of ctrls) {
+  if (!b.dataset.key) continue;
+  b.onclick = () => {
+    if (socket?.readyState === WebSocket.OPEN) {
+      socket.send(JSON.stringify({kind:'key', code:Number(b.dataset.key)}));
+    }
+  };
+}
+$('pause').onclick = () => {
+  if (socket?.readyState !== WebSocket.OPEN) return;
+  paused = !paused;
+  socket.send(JSON.stringify({kind:'control', action:paused ? 'pause' : 'resume'}));
+  $('pause').textContent = paused ? '恢复' : '暂停';
+};
+
+function video(data) {
+  let key = false, slice = false, hasSps = false, hasPps = false;
+  for (let i = 2; i + 1 < data.length; i++) {
+    if (data[i] !== 1 || data[i-1] || data[i-2]) continue;
+    const type = data[i+1] & 31;
+    if (type === 5) key = true;
+    if (type === 1) slice = true;
+    if (type !== 7 && type !== 8) continue;
+    // Parameter sets may arrive in separate messages before the first IDR.
+    let end = i + 2;
+    while (end + 2 < data.length && (data[end] || data[end+1] || data[end+2] !== 1)) end++;
+    if (end + 2 >= data.length) end = data.length;
+    else if (end > i + 2 && data[end - 1] === 0) end--;
+    const nal = data.slice(i-2, end);
+    if (type === 7) { sps = nal; hasSps = true; }
+    else { pps = nal; hasPps = true; }
+  }
+  if (key && sps && pps) {
+    const next = 'avc1.' + [...sps.slice(4,7)].map(b => b.toString(16).padStart(2,'0')).join('');
+    if (codec !== next) {
+      decoder.configure({codec:next, optimizeForLatency:true});
+      codec = next;
+    }
+    if (!hasSps || !hasPps) {
+      const frame = new Uint8Array(sps.length + pps.length + data.length);
+      frame.set(sps); frame.set(pps, sps.length); frame.set(data, sps.length + pps.length);
+      data = frame;
+    }
+  }
+  if (codec && (key || slice)) {
+    if (!key && decoder.decodeQueueSize > 4) return;
+    decoder.decode(new EncodedVideoChunk({
+      type:key ? 'key' : 'delta', timestamp:Math.round(performance.now()*1000), data
+    }));
+  }
+}
+
+function pcm(channel, view) {
+  const rate = view.getUint32(1), count = view.getUint8(5);
+  let track = tracks.get(channel);
+  if (!rate) {
+    if (track) for (const source of track.sources) source.stop();
+    tracks.delete(channel);
+    return;
+  }
+  const length = (view.byteLength - 6) / (2 * count);
+  if (!Number.isInteger(length) || length <= 0) throw Error('PCM 数据长度无效');
+  if (!track) {
+    track = {end:0, sources:new Set()};
+    tracks.set(channel, track);
+  }
+  const buffer = audio.createBuffer(count, length, rate);
+  for (let c = 0; c < count; c++) {
+    const samples = buffer.getChannelData(c);
+    for (let i = 0; i < length; i++) samples[i] = view.getInt16(6 + 2*(i*count+c), true)/32768;
+  }
+  const source = audio.createBufferSource();
+  source.buffer = buffer;
+  source.connect(gain);
+  track.sources.add(source);
+  source.onended = () => track.sources.delete(source);
+  if (track.end <= audio.currentTime || track.end > audio.currentTime + 0.5) track.end = audio.currentTime + 0.04;
+  source.start(track.end);
+  track.end += buffer.duration;
+}
+$('sound').onchange = () => { if (gain) gain.gain.value = Number($('sound').checked); };
+
+let mode = $('mode').value, press, tap;
+const fingers = new Map();
+function send(action, points = [...fingers.values()]) {
+  if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify({mode, action, points}));
+}
+function release(id) {
+  if (mode !== 'gesture') send(fingers.size === 1 ? 1 : 6 | ([...fingers.keys()].indexOf(id) << 8));
+  fingers.delete(id);
+  if (canvas.hasPointerCapture(id)) canvas.releasePointerCapture(id);
+}
+function cancel() {
+  if (fingers.size && (mode === 'action' || mode === 'action3')) {
+    send(3);
+    for (const id of fingers.keys()) {
+      fingers.delete(id);
+      if (canvas.hasPointerCapture(id)) canvas.releasePointerCapture(id);
+    }
+  } else for (const id of fingers.keys()) release(id);
+  clearTimeout(press?.timer); clearTimeout(tap?.timer);
+  press = tap = null;
+}
+$('mode').onchange = () => { cancel(); mode = $('mode').value; };
+window.addEventListener('blur', cancel);
+canvas.oncontextmenu = e => e.preventDefault();
+canvas.onpointercancel = cancel;
+canvas.onlostpointercapture = e => { if (fingers.has(e.pointerId)) cancel(); };
+function point(e, id) {
+  const r = canvas.getBoundingClientRect();
+  const scale = (v, size) => Math.max(0, Math.min(size-1, Math.floor(v*size)));
+  return [id, scale((e.clientX-r.left)/r.width, canvas.width), scale((e.clientY-r.top)/r.height, canvas.height)];
+}
+function near(e, start) { return Math.hypot(e.clientX-start.clientX, e.clientY-start.clientY) < 12; }
+canvas.onpointerdown = e => {
+  const limit = mode === 'gesture' ? 1 : mode === 'action3' ? 10 : 2;
+  if (!playing || e.button !== 0 || fingers.size >= limit) return;
+  canvas.setPointerCapture(e.pointerId);
+  let id = 0;
+  while ([...fingers.values()].some(p => p[0] === id)) id++;
+  fingers.set(e.pointerId, point(e, id));
+  if (mode !== 'gesture') return send(fingers.size === 1 ? 0 : 5 | ((fingers.size-1) << 8));
+  press = {start:e, timer:setTimeout(() => { send(7); press = null; }, 550)};
+};
+canvas.onpointermove = canvas.onpointerup = e => {
+  const old = fingers.get(e.pointerId);
+  if (!old) return;
+  const p = point(e, old[0]);
+  fingers.set(e.pointerId, p);
+  if (press && !near(e, press.start)) { clearTimeout(press.timer); press = null; }
+  if (e.type === 'pointermove') {
+    if (mode !== 'gesture') send(2);
+    return;
+  }
+  if (press) {
+    clearTimeout(press.timer); press = null;
+    if (tap) {
+      clearTimeout(tap.timer);
+      const previous = tap;
+      tap = null;
+      if (near(e, previous.start)) { send(6); release(e.pointerId); return; }
+      send(5, [previous.point]);
+    }
+    tap = {start:e, point:p, timer:setTimeout(() => { send(5, [p]); tap = null; }, 300)};
+  }
+  release(e.pointerId);
+};
+
+function stopMic() {
+  clearInterval(micTestTimer); micTestTimer = null;
+  micNode?.disconnect(); micNode = null;
+  micSource?.disconnect(); micSource = null;
+  micGain?.disconnect(); micGain = null;
+  micAudioCtx?.close().catch(() => {}); micAudioCtx = null;
+  micStream?.getTracks().forEach(t => t.stop()); micStream = null;
+  $('mic-live').textContent = '实时麦';
+}
+for (const b of document.querySelectorAll('.tbt')) {
+  b.onclick = () => {
+    if (socket?.readyState === WebSocket.OPEN) {
+      socket.send(JSON.stringify({kind:'tbt', action:b.dataset.tbt}));
+    }
+  };
+}
+$('mic-test').onclick = () => {
+  if (socket?.readyState !== WebSocket.OPEN) return;
+  clearInterval(micTestTimer);
+  let sent = 0;
+  // 50 packets * 20ms @ 16kHz mono 16-bit PCM = 640 bytes/pkt (1kHz low-amplitude tone)
+  const pkt = new Uint8Array(1 + 640);
+  pkt[0] = 5;
+  const view = new DataView(pkt.buffer, 1);
+  for (let i = 0; i < 320; i++) view.setInt16(i * 2, Math.round(Math.sin(2 * Math.PI * 1000 * i / 16000) * 1200), true);
+  micTestTimer = setInterval(() => {
+    if (socket?.readyState !== WebSocket.OPEN || sent >= 50) {
+      clearInterval(micTestTimer); micTestTimer = null;
+      return;
+    }
+    socket.send(pkt);
+    sent++;
+  }, 20);
+};
+$('mic-live').onclick = async () => {
+  if (micStream) { stopMic(); return; }
+  if (socket?.readyState !== WebSocket.OPEN || !navigator.mediaDevices?.getUserMedia) return;
+  try {
+    micStream = await navigator.mediaDevices.getUserMedia({audio:{channelCount:1, echoCancellation:true, noiseSuppression:true}});
+    const ctxIn = audio || (micAudioCtx = new AudioContext());
+    micSource = ctxIn.createMediaStreamSource(micStream);
+    micNode = ctxIn.createScriptProcessor(1024, 1, 1);
+    micGain = ctxIn.createGain();
+    micGain.gain.value = 0;
+    const ratio = ctxIn.sampleRate / 16000;
+    micNode.onaudioprocess = ev => {
+      if (socket?.readyState !== WebSocket.OPEN) return;
+      const input = ev.inputBuffer.getChannelData(0);
+      const outLen = Math.floor(input.length / ratio);
+      if (outLen <= 0) return;
+      const pkt = new Uint8Array(1 + outLen * 2);
+      pkt[0] = 5;
+      const view = new DataView(pkt.buffer, 1);
+      for (let i = 0; i < outLen; i++) {
+        const s = Math.max(-1, Math.min(1, input[Math.floor(i * ratio)]));
+        view.setInt16(i * 2, Math.round(s * 32767), true);
+      }
+      socket.send(pkt);
+    };
+    micSource.connect(micNode);
+    micNode.connect(micGain);
+    micGain.connect(ctxIn.destination);
+    $('mic-live').textContent = '停止麦';
+  } catch (err) {
+    console.error('麦克风采集失败', err);
+    stopMic();
+  }
+};
+$('export-timeline').onclick = async () => {
+  const res = await fetch('/timeline');
+  if (!res.ok) return;
+  const blob = await res.blob();
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `carlife-timeline-${sample.value}-${Date.now()}.json`;
+  a.click();
+  URL.revokeObjectURL(url);
+};
+function disconnect(message = '已断开连接') {
+  cancel();
+  stopMic();
+  playing = false; version.disabled = false; sample.disabled = false; transport.disabled = false; host.disabled = false;
+  socket?.close(); socket = null;
+  if (decoder && decoder.state !== 'closed') decoder.close();
+  codec = sps = pps = gain = null;
+  audio?.close().catch(error => console.error('关闭音频失败', error)); audio = null;
+  tracks.clear(); clearInterval(timer);
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  $('hint').textContent = message;
+  $('state').className = '';
+  $('state').textContent = '未连接';
+  $('mobile').textContent = '';
+  $('audio').textContent = '音频空闲';
+  $('connect').textContent = '连接';
+  $('fps').textContent = '— FPS';
+  $('hud-icon').textContent = 'HUD'; $('hud-road').textContent = '等待导航诱导…'; $('hud-dist').textContent = '空闲'; $('hud-time').textContent = '订阅 TBT 后可显示转向与路名';
+  $('hud-assist').hidden = true;
+  $('media-art').textContent = '♪'; $('media-song').textContent = '无媒体信息'; $('media-artist').textContent = '—'; $('media-time').textContent = '—'; $('media-lyric').textContent = '';
+  $('speed').value = 0; $('speed-val').textContent = '0 km/h';
+  setCtrls(false);
+}
+function connect() {
+  disconnect('等待车机画面…');
+  let ws = null;
+  function fail(error) {
+    console.error('车机连接或播放失败', error);
+    appendLog(`✗ ${error.message}`, 'log-err');
+    if (ws === socket) disconnect(error.message);
+  }
+  try {
+    if (!window.VideoDecoder) throw Error('需要支持 WebCodecs 的浏览器，请通过 localhost 打开');
+    ws = socket = new WebSocket(`ws://${location.host}/ws?version=${encodeURIComponent(version.value)}&sample=${encodeURIComponent(sample.value)}&transport=${encodeURIComponent(transport.value)}&host=${encodeURIComponent(host.value)}`);
+    ws.binaryType = 'arraybuffer';
+    $('connect').textContent = '断开';
+    version.disabled = true; sample.disabled = true; transport.disabled = true; host.disabled = true;
+    $('state').textContent = '连接中…';
+    audio = new AudioContext();
+    audio.resume().catch(fail);
+    gain = audio.createGain(); gain.connect(audio.destination); $('sound').onchange();
+    decoder = new VideoDecoder({error:fail, output(frame) {
+      try {
+        if (ws !== socket) return;
+        ctx.drawImage(frame, 0, 0, canvas.width, canvas.height);
+        playing = true; frames++;
+        $('hint').textContent = '';
+      } catch (error) { fail(error); } finally { frame.close(); }
+    }});
+    ws.onclose = event => { if (ws === socket) disconnect(event.reason || '连接已关闭'); };
+    ws.onerror = () => fail(Error('无法连接车机服务'));
+    ws.onmessage = ({data}) => {
+      if (ws !== socket) return;
+      try {
+        if (typeof data === 'string') {
+          const msg = JSON.parse(data);
+          if (msg.error) throw Error(msg.error);
+          if (msg.log !== undefined) {
+            if (!msg.log.frequent || !$('filter-freq').checked) {
+              appendLog(msg.log.text, msg.log.cls || 'log-rx');
+            }
+            return;
+          }
+          if (msg.audio !== undefined) { $('audio').textContent = msg.audio; return; }
+          if (msg.control !== undefined) { renderControl(msg.control); return; }
+          version.disabled = false;
+          const [w,h,fps] = msg.ready;
+          appendLog(`[+] 启动视频解码接收 (分辨率: ${w}x${h} @ ${fps}fps)`, 'log-mod');
+          canvas.width = w; canvas.height = h;
+          canvas.style.setProperty('--ratio', w/h);
+          $('state').textContent = `已连接 · ${w} × ${h} · 目标 ${fps} FPS`;
+          $('state').className = 'live';
+          const m = msg.mobile || {};
+          const label = [m.brand, m.model, m.carlifeVersion].filter(Boolean).join(' ');
+          $('mobile').textContent = label ? `· ${label}` : '';
+          setCtrls(true);
+          frames = 0;
+          let last = performance.now();
+          clearInterval(timer);
+          timer = setInterval(() => {
+            const now = performance.now();
+            $('fps').textContent = `${Math.round(frames*1000/(now-last))} FPS`;
+            frames = 0; last = now;
+          }, 1000);
+        } else {
+          const view = new DataView(data), channel = view.getUint8(0);
+          if (channel === 2) video(new Uint8Array(data, 1));
+          else if (channel >= 3 && channel <= 5) pcm(channel, view);
+        }
+      } catch (error) { fail(error); }
+    };
+  } catch (error) { fail(error); }
+}
+$('connect').onclick = () => socket ? disconnect() : connect();
+sample.onchange = version.onchange = () => { if (socket) connect(); };
+window.addEventListener('pagehide', () => disconnect());
+</script>
+</html>

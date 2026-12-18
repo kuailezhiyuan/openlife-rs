@@ -17,6 +17,12 @@
 //! it has configured and left silent is put back on the bus on a beat until a
 //! session is up — see `RETRY`.
 
+mod aio;
+mod configfs;
+mod descriptors;
+
+pub use descriptors::Identity;
+
 use std::fs;
 use std::io;
 use std::os::unix::io::{AsRawFd, RawFd};
@@ -29,9 +35,10 @@ use anyhow::{anyhow, Result};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::sync::mpsc;
 
-use super::aio::{Context as AioContext, IoEvent};
-use super::usb::{Endpoints, Usb};
-use crate::{arrivals::Arrivals, desc};
+use crate::arrivals::Arrivals;
+use aio::{Context as AioContext, IoEvent};
+use configfs::{Endpoints, Usb};
+use descriptors as desc;
 
 /// How long to let the answer to `start accessory` land before the device is
 /// taken away. The transfer is closed by `complete`, and the host takes its
@@ -546,5 +553,5 @@ impl AsyncWrite for Bulk {
 }
 
 #[cfg(test)]
-#[path = "../tests/gadget/mod.rs"]
+#[path = "../tests/unit/functionfs.rs"]
 mod tests;
