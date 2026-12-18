@@ -1,8 +1,7 @@
 //! A system-configured accessory. Never configures a gadget, UDC or ADB.
-use crate::{
-    arrivals::Arrivals,
-    worker::{Interrupt, Worker},
-};
+mod worker;
+
+use crate::arrivals::Arrivals;
 use openlife_proto::{
     frame::{self, Chunk},
     transport::{Receiver, Sender, Transport},
@@ -13,6 +12,7 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
 };
 use tokio::sync::{mpsc, oneshot};
+use worker::{Interrupt, Worker};
 
 const REQUEST: usize = 16 * 1024;
 

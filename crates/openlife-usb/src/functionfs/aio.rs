@@ -157,5 +157,5 @@ fn checked(rc: libc::c_long) -> io::Result<libc::c_long> {
 }
 
 #[cfg(test)]
-#[path = "../tests/aio/mod.rs"]
+#[path = "../../tests/unit/aio.rs"]
 mod tests;

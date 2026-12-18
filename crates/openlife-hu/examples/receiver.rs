@@ -23,27 +23,22 @@ async fn discover(socket: UdpSocket) -> io::Result<IpAddr> {
 async fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     if args.first().is_some_and(|arg| arg == "--usb") {
-        #[cfg(not(feature = "usb"))]
-        bail!("build receiver with --features usb");
-        #[cfg(feature = "usb")]
-        {
-            let serial = match &args[1..] {
-                [] => None,
-                [serial] if !serial.is_empty() => Some(serial.as_str()),
-                _ => bail!("usage: receiver --usb [SERIAL]"),
-            };
-            let connection = openlife_hu::usb::connect(serial).await?;
-            eprintln!("USB accessory connected");
-            return receive(
-                connection,
-                Config {
-                    version: (2, 0),
-                    resume_usb: true,
-                    ..Config::default()
-                },
-            )
-            .await;
-        }
+        let serial = match &args[1..] {
+            [] => None,
+            [serial] if !serial.is_empty() => Some(serial.as_str()),
+            _ => bail!("usage: receiver --usb [SERIAL]"),
+        };
+        let connection = openlife_usb::host::connect(serial).await?;
+        eprintln!("USB accessory connected");
+        return receive(
+            connection,
+            Config {
+                version: (2, 0),
+                resume_usb: true,
+                ..Config::default()
+            },
+        )
+        .await;
     }
     let host = match args.as_slice() {
         [flag, ip] if flag == "--host" => ip.parse()?,

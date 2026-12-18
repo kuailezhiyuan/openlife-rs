@@ -30,7 +30,7 @@ async fn split_header_coalesced_frames_and_disconnect() {
         assert_eq!(buf.len(), 65536);
         let part = parts
             .next()
-            .ok_or_else(|| io::Error::other(rusb::Error::NoDevice))??;
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "disconnected"))??;
         buf[..part.len()].copy_from_slice(&part);
         Ok(part.len())
     };
@@ -41,13 +41,8 @@ async fn split_header_coalesced_frames_and_disconnect() {
         assert_eq!(received.body, chunk.body);
     }
     assert_eq!(
-        rx.recv()
-            .await
-            .unwrap_err()
-            .get_ref()
-            .unwrap()
-            .downcast_ref::<rusb::Error>(),
-        Some(&rusb::Error::NoDevice)
+        rx.recv().await.unwrap_err().kind(),
+        io::ErrorKind::NotConnected
     );
 }
 
@@ -72,7 +67,7 @@ async fn confirms_all_short_writes_and_stops_after_failure() {
         Ok(n)
     };
     let (_rx, mut tx) = aoa_transport(
-        |_: &mut [u8]| Err(io::Error::other(rusb::Error::NoDevice)),
+        |_: &mut [u8]| Err(io::Error::new(io::ErrorKind::NotConnected, "disconnected")),
         write,
         false,
     )
@@ -106,7 +101,7 @@ async fn sends_aoa_exit_frame_on_graceful_drop() {
         Ok(bytes.len())
     };
     let (_rx, mut tx) = aoa_transport(
-        |_: &mut [u8]| Err(io::Error::other(rusb::Error::NoDevice)),
+        |_: &mut [u8]| Err(io::Error::new(io::ErrorKind::NotConnected, "disconnected")),
         write,
         true,
     )
@@ -130,7 +125,7 @@ async fn writes_outer_header_separately_from_small_body() {
         Ok(bytes.len())
     };
     let (_rx, mut tx) = aoa_transport(
-        |_: &mut [u8]| Err(io::Error::other(rusb::Error::NoDevice)),
+        |_: &mut [u8]| Err(io::Error::new(io::ErrorKind::NotConnected, "disconnected")),
         write,
         false,
     )

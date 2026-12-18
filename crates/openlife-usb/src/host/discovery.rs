@@ -1,4 +1,4 @@
-use super::aoa::{is_accessory, is_candidate};
+use crate::aoa::{is_accessory, is_candidate, ACCESSORY_INTERFACE_CLASS};
 use anyhow::{bail, ensure, Context, Result};
 
 /// Hardware-independent descriptor snapshot used for device selection and tests.
@@ -23,10 +23,6 @@ pub(super) fn is_peripheral_interface_classes(classes: &[u8]) -> bool {
                 0x01 | 0x02 | 0x03 | 0x07 | 0x08 | 0x09 | 0x0a | 0x0e | 0xe0
             )
         })
-}
-
-fn is_peripheral_only(device: &UsbDeviceCandidate) -> bool {
-    is_peripheral_interface_classes(&device.interface_classes)
 }
 
 fn describe_candidates(devices: &[UsbDeviceCandidate], indices: &[usize]) -> String {
@@ -76,7 +72,8 @@ pub fn select_device(devices: &[UsbDeviceCandidate], filter: &UsbFilter) -> Resu
                 continue;
             }
         } else if !is_accessory(dev.vid, dev.pid)
-            && (is_peripheral_only(dev) || dev.aoa_supported == Some(false))
+            && (is_peripheral_interface_classes(&dev.interface_classes)
+                || dev.aoa_supported == Some(false))
         {
             continue;
         }
@@ -87,39 +84,36 @@ pub fn select_device(devices: &[UsbDeviceCandidate], filter: &UsbFilter) -> Resu
         }
     }
 
-    let chosen = if !accessory_matches.is_empty() {
+    if !accessory_matches.is_empty() {
         ensure!(
             accessory_matches.len() == 1,
             "multiple USB accessories match ({}), specify a unique serial",
             describe_candidates(devices, &accessory_matches)
         );
-        DeviceMatch {
+        return Ok(DeviceMatch {
             index: accessory_matches[0],
             needs_aoa_switch: false,
-        }
-    } else if !switch_matches.is_empty() {
+        });
+    }
+    if !switch_matches.is_empty() {
         ensure!(
             switch_matches.len() == 1,
             "multiple USB devices match for AOA switch ({}), specify a unique serial",
             describe_candidates(devices, &switch_matches)
         );
-        DeviceMatch {
+        return Ok(DeviceMatch {
             index: switch_matches[0],
             needs_aoa_switch: true,
-        }
-    } else {
-        bail!("no matching USB accessory (specify a serial or enable AOA switch)");
-    };
-
-    Ok(chosen)
+        });
+    }
+    bail!("no matching USB accessory (specify a serial or enable AOA switch)")
 }
 
 /// Match a re-enumerated AOA accessory after `AOA START`.
 ///
 /// If `expected_serial` is given, an exact serial match is preferred. If
 /// `allow_serial_fallback` is true and no exact match exists yet, a unique
-/// `18d1:2d00/2d01` accessory is accepted (some phones drop or alter their
-/// serial string after entering AOA mode).
+/// `18d1:2d00`..=`2d05` accessory is accepted.
 pub fn match_reenumerated_accessory(
     devices: &[UsbDeviceCandidate],
     expected_serial: Option<&str>,
@@ -183,7 +177,7 @@ pub struct SelectedInterface {
 pub fn select_accessory_interface(interfaces: &[InterfaceCandidate]) -> Result<SelectedInterface> {
     let mut selected = None;
     for alt in interfaces {
-        if (alt.class_code, alt.sub_class_code, alt.protocol_code) != (0xff, 0xff, 0) {
+        if [alt.class_code, alt.sub_class_code, alt.protocol_code] != ACCESSORY_INTERFACE_CLASS {
             continue;
         }
         ensure!(selected.is_none(), "ambiguous accessory interfaces");

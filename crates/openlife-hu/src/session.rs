@@ -177,12 +177,7 @@ pub async fn run<T: Transport>(
                     retry_sleep.as_mut().reset(retry_at);
                     if !pause_sent {
                         pause_sent = true;
-                        #[cfg(feature = "usb")]
-                        tracing::debug!("No USB version reply after 1.5s, retrying with PAUSE then VERSION");
                         session.writes.send(HU_VIDEO_ENCODER_PAUSE, &[], After::Sent)?;
-                    } else {
-                        #[cfg(feature = "usb")]
-                        tracing::debug!("Waiting for phone USB accessory permission / VERSION reply, retrying VERSION");
                     }
                     session.version()?;
                 }

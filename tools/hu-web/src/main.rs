@@ -13,7 +13,6 @@ use axum::{
 };
 use openlife_hu::{
     probe::{DialectSelection, ProbeAction, ProbeEvidence, ProbeProgress, RoundEnd},
-    usb::{connect_with, connect_with_retry, ReconnectPolicy, UsbConfig, UsbLog, UsbLogLevel},
     BtFeatureConfig, Command, Config, Event, HandshakeDialect, TraceDirection, TraceEntry,
 };
 use openlife_proto::{
@@ -23,6 +22,9 @@ use openlife_proto::{
     transport::Transport,
     vehicle::{Gps, Speed, VehicleData},
     InputEvent, NextTurn, PackedTouch, Point, PointAction, Pointer, TouchAction,
+};
+use openlife_usb::host::{
+    connect_with, connect_with_retry, ReconnectPolicy, UsbConfig, UsbLog, UsbLogLevel,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};

@@ -2,8 +2,6 @@
 pub mod probe;
 mod session;
 pub use session::run;
-#[cfg(feature = "usb")]
-pub mod usb;
 
 use openlife_proto::{
     proto, DeviceInfo, InputEvent, Message, StatisticInfo, VehicleData, VideoEncoderInfo,

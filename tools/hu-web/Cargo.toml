@@ -9,9 +9,10 @@ publish = false
 [dependencies]
 anyhow = "1"
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "ws", "query"] }
-openlife-hu = { path = "../../crates/openlife-hu", features = ["usb"] }
+openlife-hu = { path = "../../crates/openlife-hu" }
 openlife-proto = { path = "../../crates/openlife-proto" }
 openlife-tcp = { path = "../../crates/openlife-tcp" }
+openlife-usb = { path = "../../crates/openlife-usb", default-features = false, features = ["host"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["rt", "macros", "net", "sync", "time"] }

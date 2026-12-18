@@ -19,9 +19,11 @@ const HAS_HS_DESC: u32 = 2;
 /// reach this program, which is the whole reason the endpoint is useful.
 const ALL_CTRL_RECIP: u32 = 64;
 
+use crate::aoa::{ACCESSORY_INTERFACE_CLASS, AOA_PIDS, AOA_VID};
+
 /// The interface's own form: class `ff`/`ff`/`00`, which is what both a head
 /// unit and the reference implementation look for.
-const INTERFACE_CLASS: [u8; 3] = [0xff, 0xff, 0x00];
+const INTERFACE_CLASS: [u8; 3] = ACCESSORY_INTERFACE_CLASS;
 
 /// Placeholder endpoint addresses. FunctionFS hands both to the controller's own
 /// allocator (`usb_ep_autoconfig`), which rewrites them and keeps the direction,
@@ -193,8 +195,8 @@ pub fn version_reply() -> [u8; 2] {
 /// accessory` request; this device is the accessory from the moment it is on the
 /// bus, so a head unit that decides by numbers finds what it is looking for on
 /// the first enumeration rather than on the second.
-const ACCESSORY_VID: u16 = 0x18d1;
-const ACCESSORY_PID: u16 = 0x2d00;
+const ACCESSORY_VID: u16 = AOA_VID;
+const ACCESSORY_PID: u16 = *AOA_PIDS.start();
 
 /// What a host reads before it reads anything else: the numbers and the three
 /// strings of a USB device descriptor. The interface it also reads comes from
@@ -234,5 +236,5 @@ impl Identity {
 }
 
 #[cfg(test)]
-#[path = "../tests/desc/mod.rs"]
+#[path = "../../tests/unit/descriptors.rs"]
 mod tests;

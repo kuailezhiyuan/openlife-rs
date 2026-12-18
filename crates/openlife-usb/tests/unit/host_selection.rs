@@ -1,9 +1,9 @@
-use super::aoa::{is_candidate, request_accessory_with, AoaControl, AoaIdentity};
 use super::discovery::{
     match_reenumerated_accessory, pair, select_accessory_interface, select_device, DeviceMatch,
     InterfaceCandidate, SelectedInterface, UsbDeviceCandidate, UsbFilter,
 };
 use super::reconnect::{connect_with_retry, ReconnectPolicy};
+use crate::aoa::{is_candidate, request_accessory_with, AoaControl, AoaIdentity};
 use anyhow::{bail, Result};
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicUsize, Ordering};

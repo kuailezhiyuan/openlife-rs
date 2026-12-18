@@ -1,18 +1,22 @@
-//! USB host for Android phones (AOA), OpenLife gadgets, and composite accessories.
-mod aoa;
-mod bulk;
+//! Cross-platform USB host for Android phones (AOA), OpenLife gadgets, and composite accessories.
+
 mod discovery;
 mod reconnect;
+mod transport;
 
-pub use aoa::{AoaIdentity, EXIT_FRAME};
-pub use bulk::aoa_transport;
+pub use crate::aoa::{AoaIdentity, EXIT_FRAME};
 pub use reconnect::{connect_with_retry, ReconnectPolicy};
+pub use transport::aoa_transport;
 
+use crate::aoa::{self, AoaControl};
 use anyhow::{ensure, Context, Result};
-use aoa::AoaControl;
 use discovery::{InterfaceCandidate, UsbDeviceCandidate, UsbFilter};
+use nusb::{
+    descriptors::TransferType,
+    transfer::{Bulk, ControlIn, ControlOut, ControlType, In, Out, Recipient, TransferError},
+    Device, ErrorKind, MaybeFuture,
+};
 use openlife_proto::transport::Transport;
-use rusb::{DeviceHandle, GlobalContext, TransferType};
 use std::{
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -22,7 +26,6 @@ use std::{
 };
 use tokio::sync::mpsc;
 
-type Handle = DeviceHandle<GlobalContext>;
 const CONTROL: Duration = Duration::from_secs(2);
 const PROBE_CONTROL: Duration = Duration::from_millis(500);
 
@@ -130,17 +133,25 @@ pub async fn connect(serial: Option<&str>) -> Result<impl Transport> {
     connect_with(UsbConfig::from_serial(serial)).await
 }
 
+struct OpenedAccessory {
+    device: Device,
+    interface: nusb::Interface,
+    ep_in: nusb::Endpoint<Bulk, In>,
+    ep_out: nusb::Endpoint<Bulk, Out>,
+    exit_on_close: bool,
+    reset_on_close: bool,
+}
+
 /// Open a USB CarLife accessory using explicit discovery and AOA settings.
 pub async fn connect_with(config: UsbConfig) -> Result<impl Transport> {
-    let (handle, interface, input, output, exit_on_close, reset_on_close) =
-        tokio::task::spawn_blocking(move || open(&config)).await??;
-    Ok(bulk::transport(
-        handle,
-        interface,
-        input,
-        output,
-        exit_on_close,
-        reset_on_close,
+    let opened = tokio::task::spawn_blocking(move || open(&config)).await??;
+    Ok(transport::nusb_transport(
+        opened.device,
+        opened.interface,
+        opened.ep_in,
+        opened.ep_out,
+        opened.exit_on_close,
+        opened.reset_on_close,
     ))
 }
 
@@ -167,170 +178,173 @@ fn sleep_cancellable(config: &UsbConfig, duration: Duration) -> Result<()> {
     }
 }
 
-struct RusbAoa<'a>(&'a Handle);
+struct NusbAoa<'a>(&'a Device);
 
-impl RusbAoa<'_> {
+impl NusbAoa<'_> {
     fn get_protocol_with_timeout(&self, timeout: Duration) -> Result<u16> {
-        let mut version = [0; 2];
-        let n = self
+        let ctl = ControlIn {
+            control_type: ControlType::Vendor,
+            recipient: Recipient::Device,
+            request: 51,
+            value: 0,
+            index: 0,
+            length: 2,
+        };
+        #[cfg(not(target_os = "windows"))]
+        let data = self
             .0
-            .read_control(0xc0, 51, 0, 0, &mut version, timeout)
+            .control_in(ctl, timeout)
+            .wait()
             .context("AOA GET_PROTOCOL")?;
-        ensure!(n == 2, "short AOA GET_PROTOCOL response");
-        Ok(u16::from_le_bytes(version))
+        #[cfg(target_os = "windows")]
+        let data = self
+            .0
+            .claim_interface(0)
+            .wait()?
+            .control_in(ctl, timeout)
+            .wait()
+            .context("AOA GET_PROTOCOL")?;
+        ensure!(data.len() >= 2, "short AOA GET_PROTOCOL response");
+        Ok(u16::from_le_bytes([data[0], data[1]]))
+    }
+
+    fn control_out_vendor(&self, req: u8, index: u16, data: &[u8]) -> Result<()> {
+        let ctl = ControlOut {
+            control_type: ControlType::Vendor,
+            recipient: Recipient::Device,
+            request: req,
+            value: 0,
+            index,
+            data,
+        };
+        #[cfg(not(target_os = "windows"))]
+        self.0.control_out(ctl, CONTROL).wait()?;
+        #[cfg(target_os = "windows")]
+        self.0
+            .claim_interface(0)
+            .wait()?
+            .control_out(ctl, CONTROL)
+            .wait()?;
+        Ok(())
     }
 }
 
-impl AoaControl for RusbAoa<'_> {
+impl AoaControl for NusbAoa<'_> {
     fn get_protocol(&self) -> Result<u16> {
         self.get_protocol_with_timeout(CONTROL)
     }
 
     fn send_string(&self, index: u16, value: &str) -> Result<()> {
         let payload = format!("{value}\0");
-        let n = self
-            .0
-            .write_control(0x40, 52, 0, index, payload.as_bytes(), CONTROL)
-            .with_context(|| format!("AOA SEND_STRING {index}"))?;
-        ensure!(n == payload.len(), "short AOA string write at {index}");
-        Ok(())
+        self.control_out_vendor(52, index, payload.as_bytes())
+            .with_context(|| format!("AOA SEND_STRING {index}"))
     }
 
     fn start_accessory(&self) -> Result<()> {
-        self.0
-            .write_control(0x40, 53, 0, 0, &[], CONTROL)
-            .context("AOA START")?;
-        Ok(())
+        self.control_out_vendor(53, 0, &[]).context("AOA START")
     }
 }
 
 struct ScannedDevice {
     info: UsbDeviceCandidate,
-    handle: Handle,
+    device: Device,
     aoa_version: Option<u16>,
+}
+
+fn device_bus_num(dev_info: &nusb::DeviceInfo) -> u8 {
+    #[cfg(target_os = "linux")]
+    {
+        dev_info.busnum()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        dev_info.bus_id().parse::<u8>().unwrap_or(0)
+    }
 }
 
 fn scan_candidates(allow_switch: bool, probe_aoa: bool) -> Result<(Vec<ScannedDevice>, usize)> {
     let mut out = Vec::new();
     let mut busy_accessory: Option<anyhow::Error> = None;
-    let devices = rusb::devices()?;
+    let devices: Vec<_> = nusb::list_devices().wait()?.collect();
     let total_devices = devices.len();
-    for device in devices.iter() {
-        let desc = match device.device_descriptor() {
-            Ok(d) => d,
-            Err(e) => {
-                tracing::debug!("skipping USB device with unreadable descriptor: {e}");
-                continue;
-            }
-        };
-        if !aoa::is_candidate(
-            desc.vendor_id(),
-            desc.product_id(),
-            desc.class_code(),
-            allow_switch,
-        ) {
+    for dev_info in devices {
+        let vid = dev_info.vendor_id();
+        let pid = dev_info.product_id();
+        let class = dev_info.class();
+        if !aoa::is_candidate(vid, pid, class, allow_switch) {
             continue;
         }
-        let is_aoa = aoa::is_accessory(desc.vendor_id(), desc.product_id());
-        let interface_classes: Vec<u8> = device
-            .active_config_descriptor()
-            .or_else(|_| device.config_descriptor(0))
-            .map(|cfg| {
-                cfg.interfaces()
-                    .flat_map(|iface| iface.descriptors().map(|alt| alt.class_code()))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let is_aoa = aoa::is_accessory(vid, pid);
+        let interface_classes: Vec<u8> = dev_info.interfaces().map(|i| i.class()).collect();
         if !is_aoa && discovery::is_peripheral_interface_classes(&interface_classes) {
             continue;
         }
-        let handle = match device.open() {
-            Ok(h) => h,
-            Err(e @ (rusb::Error::Access | rusb::Error::NotSupported))
-                if is_aoa || allow_switch =>
+        let device = match dev_info.open().wait() {
+            Ok(d) => d,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    ErrorKind::PermissionDenied | ErrorKind::Busy | ErrorKind::Unsupported
+                ) && (is_aoa || allow_switch) =>
             {
                 if busy_accessory.is_none() {
                     busy_accessory = Some(anyhow::Error::new(e).context(format!(
-                        "USB device {:04x}:{:04x} is busy or inaccessible (close adb or other holders)",
-                        desc.vendor_id(),
-                        desc.product_id()
+                        "USB device {vid:04x}:{pid:04x} is busy or inaccessible (close adb or other holders)"
                     )));
                 }
                 continue;
             }
-            Err(e @ (rusb::Error::Access | rusb::Error::NotSupported | rusb::Error::NoDevice)) => {
-                tracing::debug!(
-                    "skipping unopenable USB {:04x}:{:04x}: {e}",
-                    desc.vendor_id(),
-                    desc.product_id()
-                );
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    ErrorKind::PermissionDenied
+                        | ErrorKind::Busy
+                        | ErrorKind::Unsupported
+                        | ErrorKind::Disconnected
+                        | ErrorKind::NotFound
+                ) =>
+            {
+                tracing::debug!("skipping unopenable USB {vid:04x}:{pid:04x}: {e}");
                 continue;
             }
             Err(e) => return Err(e).context("open USB device"),
         };
         let mut probed_version = None;
         let aoa_supported = if !is_aoa && probe_aoa {
-            match RusbAoa(&handle).get_protocol_with_timeout(PROBE_CONTROL) {
+            match NusbAoa(&device).get_protocol_with_timeout(PROBE_CONTROL) {
                 Ok(v) => {
                     probed_version = (v >= 1).then_some(v);
-                    let supported = v >= 1;
-                    if !supported {
+                    if v < 1 {
                         tracing::debug!(
-                            "skipping non-AOA USB device {:04x}:{:04x} (version={v})",
-                            desc.vendor_id(),
-                            desc.product_id()
+                            "skipping non-AOA USB device {vid:04x}:{pid:04x} (version={v})"
                         );
                     }
-                    Some(supported)
-                }
-                Err(e)
-                    if matches!(
-                        e.downcast_ref::<rusb::Error>(),
-                        Some(rusb::Error::Access | rusb::Error::Busy)
-                    ) =>
-                {
-                    if busy_accessory.is_none() {
-                        busy_accessory = Some(e.context(format!(
-                            "USB device {:04x}:{:04x} is busy during AOA probe (close adb or other holders)",
-                            desc.vendor_id(),
-                            desc.product_id()
-                        )));
-                    }
-                    continue;
+                    Some(v >= 1)
                 }
                 Err(e) => {
-                    tracing::debug!(
-                        "skipping non-AOA USB device {:04x}:{:04x}: {e}",
-                        desc.vendor_id(),
-                        desc.product_id()
-                    );
+                    tracing::debug!("skipping non-AOA USB device {vid:04x}:{pid:04x}: {e}");
                     Some(false)
                 }
             }
         } else {
             None
         };
-        let serial = if desc.serial_number_string_index().is_some() {
-            handle
-                .read_languages(CONTROL)
-                .ok()
-                .and_then(|langs| langs.first().copied())
-                .and_then(|lang| handle.read_serial_number_string(lang, &desc, CONTROL).ok())
-        } else {
-            None
-        };
+        let serial = dev_info
+            .serial_number()
+            .map(str::to_owned)
+            .or_else(|| dev_info.get_serial_number_string().wait().ok().flatten());
         out.push(ScannedDevice {
             info: UsbDeviceCandidate {
-                vid: desc.vendor_id(),
-                pid: desc.product_id(),
-                device_class: desc.class_code(),
-                bus: device.bus_number(),
-                address: device.address(),
+                vid,
+                pid,
+                device_class: class,
+                bus: device_bus_num(&dev_info),
+                address: dev_info.device_address(),
                 serial,
                 interface_classes,
                 aoa_supported,
             },
-            handle,
+            device,
             aoa_version: probed_version,
         });
     }
@@ -361,11 +375,9 @@ fn select_scanned(config: &UsbConfig) -> Result<(ScannedDevice, bool, usize)> {
 fn wait_for_reenumerated_descriptor(config: &UsbConfig, deadline: Instant) -> Result<(u16, u16)> {
     loop {
         ensure_not_cancelled(config)?;
-        for device in rusb::devices()?.iter() {
-            if let Ok(desc) = device.device_descriptor() {
-                if aoa::is_accessory(desc.vendor_id(), desc.product_id()) {
-                    return Ok((desc.vendor_id(), desc.product_id()));
-                }
+        for dev_info in nusb::list_devices().wait()? {
+            if aoa::is_accessory(dev_info.vendor_id(), dev_info.product_id()) {
+                return Ok((dev_info.vendor_id(), dev_info.product_id()));
             }
         }
         ensure!(
@@ -406,7 +418,7 @@ fn wait_for_reenumerated_accessory(
     }
 }
 
-fn open(config: &UsbConfig) -> Result<(Handle, u8, u8, u8, bool, bool)> {
+fn open(config: &UsbConfig) -> Result<OpenedAccessory> {
     ensure_not_cancelled(config)?;
     let log = config.log.as_ref();
     emit_log(
@@ -434,7 +446,7 @@ fn open(config: &UsbConfig) -> Result<(Handle, u8, u8, u8, bool, bool)> {
                 chosen.info.vid, chosen.info.pid
             ),
         );
-        if let Err(err) = chosen.handle.reset() {
+        if let Err(err) = chosen.device.reset().wait() {
             tracing::debug!("stale AOA USB reset failed: {err}");
         }
         drop(chosen);
@@ -442,7 +454,7 @@ fn open(config: &UsbConfig) -> Result<(Handle, u8, u8, u8, bool, bool)> {
         (chosen, needs_switch, _) = select_scanned(config)?;
     }
 
-    let handle = if needs_switch {
+    let device = if needs_switch {
         let ver_note = chosen
             .aoa_version
             .map(|v| format!(" AOA_Version={v}"))
@@ -463,7 +475,7 @@ fn open(config: &UsbConfig) -> Result<(Handle, u8, u8, u8, bool, bool)> {
                 config.identity.manufacturer, config.identity.model
             ),
         );
-        aoa::request_accessory_with(&RusbAoa(&chosen.handle), &config.identity)?;
+        aoa::request_accessory_with(&NusbAoa(&chosen.device), &config.identity)?;
         drop(chosen);
         emit_log(
             log,
@@ -492,7 +504,7 @@ fn open(config: &UsbConfig) -> Result<(Handle, u8, u8, u8, bool, bool)> {
             Instant::now() + config.aoa_timeout.max(Duration::from_secs(3)),
             true,
         )?
-        .handle
+        .device
     } else {
         emit_log(
             log,
@@ -502,48 +514,55 @@ fn open(config: &UsbConfig) -> Result<(Handle, u8, u8, u8, bool, bool)> {
                 chosen.info.vid, chosen.info.pid
             ),
         );
-        chosen.handle
+        chosen.device
     };
 
-    let _ = handle.set_auto_detach_kernel_driver(true);
-    let usb_config = handle
-        .device()
-        .active_config_descriptor()
-        .or_else(|_| handle.device().config_descriptor(0))?;
-    if handle.active_configuration().ok() != Some(usb_config.number()) {
-        if let Err(err) = handle.set_active_configuration(usb_config.number()) {
-            tracing::debug!(
-                "USB set_active_configuration({}) failed: {err}",
-                usb_config.number()
-            );
-        }
-    }
-    let mut interfaces = Vec::new();
-    for interface in usb_config.interfaces() {
-        for alt in interface.descriptors() {
-            let bulk_endpoints = alt
-                .endpoint_descriptors()
-                .filter(|ep| ep.transfer_type() == TransferType::Bulk)
-                .map(|ep| ep.address())
-                .collect();
-            interfaces.push(InterfaceCandidate {
+    let interfaces = {
+        let usb_config = match device.active_configuration() {
+            Ok(cfg) => cfg,
+            Err(_) => {
+                let cfg_val = device
+                    .configurations()
+                    .next()
+                    .map(|c| c.configuration_value())
+                    .context("USB device has no configuration descriptors")?;
+                if let Err(err) = device.set_configuration(cfg_val).wait() {
+                    tracing::debug!("USB set_configuration({cfg_val}) failed: {err}");
+                }
+                device
+                    .active_configuration()
+                    .ok()
+                    .or_else(|| device.configurations().next())
+                    .context("missing USB configuration descriptor")?
+            }
+        };
+        usb_config
+            .interface_alt_settings()
+            .map(|alt| InterfaceCandidate {
                 interface_number: alt.interface_number(),
-                alternate_setting: alt.setting_number(),
-                class_code: alt.class_code(),
-                sub_class_code: alt.sub_class_code(),
-                protocol_code: alt.protocol_code(),
-                bulk_endpoints,
-            });
-        }
-    }
+                alternate_setting: alt.alternate_setting(),
+                class_code: alt.class(),
+                sub_class_code: alt.subclass(),
+                protocol_code: alt.protocol(),
+                bulk_endpoints: alt
+                    .endpoints()
+                    .filter(|ep| ep.transfer_type() == TransferType::Bulk)
+                    .map(|ep| ep.address())
+                    .collect(),
+            })
+            .collect::<Vec<_>>()
+    };
     let selected = discovery::select_accessory_interface(&interfaces)?;
 
     let deadline = Instant::now() + config.claim_timeout;
-    loop {
+    let interface = loop {
         ensure_not_cancelled(config)?;
-        match handle.claim_interface(selected.interface_number) {
-            Ok(()) => break,
-            Err(e @ rusb::Error::Busy) if Instant::now() < deadline => {
+        match device
+            .detach_and_claim_interface(selected.interface_number)
+            .wait()
+        {
+            Ok(iface) => break iface,
+            Err(e) if e.kind() == ErrorKind::Busy && Instant::now() < deadline => {
                 tracing::debug!(
                     "waiting for previous USB interface {} to close: {e}",
                     selected.interface_number
@@ -552,23 +571,42 @@ fn open(config: &UsbConfig) -> Result<(Handle, u8, u8, u8, bool, bool)> {
             }
             Err(e) => return Err(e).context("claim USB accessory interface"),
         }
-    }
+    };
     if selected.alternate_setting != 0 {
-        handle.set_alternate_setting(selected.interface_number, selected.alternate_setting)?;
+        interface
+            .set_alt_setting(selected.alternate_setting)
+            .wait()?;
     }
+    let mut ep_in = interface
+        .endpoint::<Bulk, In>(selected.input_endpoint)
+        .context("open USB bulk IN endpoint")?;
+    let ep_out = interface
+        .endpoint::<Bulk, Out>(selected.output_endpoint)
+        .context("open USB bulk OUT endpoint")?;
     if !needs_switch {
         // A prior host can exit mid-frame while an accessory or composite gadget stays up.
-        let mut buf = vec![0; 65536];
+        let mut buf = ep_in.allocate(64 * 1024);
         let deadline = Instant::now() + config.drain_timeout;
         loop {
             ensure_not_cancelled(config)?;
-            match handle.read_bulk(selected.input_endpoint, &mut buf, Duration::from_millis(40)) {
-                Ok(n) => tracing::debug!("discarded {n} stale USB bytes before VERSION"),
-                Err(e @ rusb::Error::Timeout) => {
-                    tracing::trace!("USB input idle before VERSION: {e}");
-                    break;
+            buf.clear();
+            buf.set_requested_len(64 * 1024);
+            let completion = ep_in.transfer_blocking(buf, Duration::from_millis(40));
+            buf = completion.buffer;
+            if completion.actual_len > 0 {
+                tracing::debug!(
+                    "discarded {} stale USB bytes before VERSION",
+                    completion.actual_len
+                );
+            } else {
+                match completion.status {
+                    Ok(()) => {}
+                    Err(TransferError::Cancelled) => {
+                        tracing::trace!("USB input idle before VERSION");
+                        break;
+                    }
+                    Err(e) => return Err(e).context("drain previous USB session"),
                 }
-                Err(e) => return Err(e).context("drain previous USB session"),
             }
             ensure!(
                 Instant::now() < deadline,
@@ -584,16 +622,16 @@ fn open(config: &UsbConfig) -> Result<(Handle, u8, u8, u8, bool, bool)> {
             selected.input_endpoint, selected.output_endpoint
         ),
     );
-    Ok((
-        handle,
-        selected.interface_number,
-        selected.input_endpoint,
-        selected.output_endpoint,
-        config.exit_on_close,
-        config.reset_on_close || config.allow_aoa_switch,
-    ))
+    Ok(OpenedAccessory {
+        device,
+        interface,
+        ep_in,
+        ep_out,
+        exit_on_close: config.exit_on_close,
+        reset_on_close: config.reset_on_close || config.allow_aoa_switch,
+    })
 }
 
 #[cfg(test)]
-#[path = "../tests/usb/selection.rs"]
+#[path = "../tests/unit/host_selection.rs"]
 mod tests;
