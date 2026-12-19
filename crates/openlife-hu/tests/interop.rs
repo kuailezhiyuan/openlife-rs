@@ -437,7 +437,29 @@ async fn tcp_native_prompt_and_timed_microphone_share_one_handshake() {
             let data = rx.recv().await.unwrap().unwrap();
             assert_eq!((data.channel, data.body), (mic.channel, mic.body));
             native.release().await.unwrap();
-            wait_control(&mut received, MIC_RECORD_END).await;
+            // Independent TCP lanes need not arrive in local confirmation order.
+            let mut reset = vec![
+                MIC_RECORD_END,
+                VR_STOP,
+                NAVI_TTS_END,
+                MEDIA_STOP,
+                VR_MODULE_STATUS,
+                MODULE_STATUS,
+            ];
+            while !reset.is_empty() {
+                let msg = match received.recv().await.unwrap() {
+                    Event::Audio(m) | Event::Control(m) => m,
+                    event => panic!("unexpected event during reset: {event:?}"),
+                };
+                if msg.service_type == MODULE_STATUS {
+                    assert_eq!(msg.body, proto::modules_at_rest());
+                }
+                let index = reset
+                    .iter()
+                    .position(|s| *s == msg.service_type)
+                    .expect("one of each reset frame");
+                reset.swap_remove(index);
+            }
             drop(commands);
         };
         let (mobile, car, ()) =

@@ -5,7 +5,11 @@ use super::writes::Pending;
 use super::Session;
 use crate::{frame, proto, service::*, Chunk};
 use openlife_proto::transport::{Receiver, Sender, WriteCompletion};
-use std::{fmt, io, sync::Arc, time::Duration};
+use std::{
+    fmt, io,
+    sync::{Arc, Weak},
+    time::Duration,
+};
 use tokio::sync::{mpsc, oneshot, OwnedRwLockWriteGuard, RwLock};
 
 pub(super) const WRITE_LIMIT: Duration = Duration::from_secs(3);
@@ -52,10 +56,12 @@ impl NativeSession {
         (&mut self.rx, &mut self.tx)
     }
 
-    /// Cancel queued frames and wait for the in-flight write and cleanup.
+    /// Cancel queued frames, finish the in-flight write, then reset all audio
+    /// lanes and report idle modules. The host owns the return to its waiting
+    /// screen. Video negotiation and the car connection stay in place.
     /// Use send_confirmed for final frames that must reach the local writer.
     pub async fn release(self) -> Result<(), NativeError> {
-        let disconnected = self.tx.0.is_closed();
+        let disconnected = self.tx.queue.is_closed();
         drop((self.rx, self.tx));
         self.released.await.unwrap_or(Err(if disconnected {
             NativeError::Closed
@@ -88,29 +94,48 @@ impl SessionHandle {
     }
 }
 
+// Only Tx holds a strong reference. END invalidates even buffered samples
+// and a pending START. A later recording gets a fresh token.
+type Incoming = (Chunk, Option<Weak<()>>);
+
 #[derive(Debug)]
-struct Rx(mpsc::Receiver<Chunk>);
+struct Rx(mpsc::Receiver<Incoming>);
 
 impl Receiver for Rx {
     async fn recv(&mut self) -> io::Result<Option<Chunk>> {
-        Ok(self.0.recv().await)
+        while let Some((chunk, recording)) = self.0.recv().await {
+            if recording.is_none_or(|mic| mic.strong_count() != 0 && !self.0.is_closed()) {
+                return Ok(Some(chunk));
+            }
+        }
+        Ok(None)
     }
 }
 
 #[derive(Debug)]
-struct Tx(mpsc::Sender<Write>);
+struct Tx {
+    queue: mpsc::Sender<Write>,
+    recording: Option<Arc<()>>,
+}
 
 pub(super) struct Write {
     chunk: Chunk,
-    confirmed: Option<oneshot::Sender<()>>,
+    service: u32,
+    after: Written,
 }
+
+pub(super) type Written = (Weak<()>, Option<oneshot::Sender<()>>);
 
 fn closed() -> io::Error {
     io::Error::new(io::ErrorKind::BrokenPipe, "native session closed")
 }
 
 impl Tx {
-    async fn submit(&self, chunk: Chunk, confirmed: Option<oneshot::Sender<()>>) -> io::Result<()> {
+    async fn submit(
+        &mut self,
+        chunk: Chunk,
+        confirmed: Option<oneshot::Sender<()>>,
+    ) -> io::Result<()> {
         frame::validate_inner(chunk.channel, &chunk.body)?;
         let service = frame::decode_ref(chunk.channel, &chunk.body)
             .unwrap()
@@ -146,10 +171,24 @@ impl Tx {
                 "not a mobile runtime frame",
             ));
         }
-        self.0
-            .send(Write { chunk, confirmed })
-            .await
-            .map_err(|_| closed())
+        // No await between changing microphone access and committing the frame.
+        let permit = self.queue.reserve().await.map_err(|_| closed())?;
+        if service == MIC_RECORD_END {
+            self.recording = None;
+        } else if matches!(service, MIC_RECOG_START | MIC_RECORD_WAKEUP_START) {
+            self.recording.get_or_insert_default();
+        }
+        let mic = self
+            .recording
+            .as_ref()
+            .map(Arc::downgrade)
+            .unwrap_or_default();
+        permit.send(Write {
+            chunk,
+            service,
+            after: (mic, confirmed),
+        });
+        Ok(())
     }
 }
 
@@ -169,106 +208,64 @@ impl Sender for Tx {
     }
 }
 
-// Only track effects that need a matching end on an unexpected disconnect.
-#[derive(Default, Clone, Copy)]
-pub(super) struct Active {
-    mic: bool,
-    music: bool,
-    tts: bool,
-    vr: bool,
-    vr_status: bool,
-    modules: [bool; 4],
-}
-
-impl Active {
-    fn record(&mut self, service: u32, body: &[u8]) {
-        match service {
-            MIC_RECOG_START | MIC_RECORD_WAKEUP_START => self.mic = true,
-            MIC_RECORD_END => self.mic = false,
-            MEDIA_INIT | MEDIA_RESUME_PLAY => self.music = true,
-            MEDIA_STOP => self.music = false,
-            NAVI_TTS_INIT => self.tts = true,
-            NAVI_TTS_END => self.tts = false,
-            VR_INIT => self.vr = true,
-            VR_STOP => self.vr = false,
-            MODULE_STATUS | VR_MODULE_STATUS => {
-                for (module, state) in proto::decode_module_statuses(body) {
-                    let running = state != proto::MODULE_IDLE
-                        && !(module == proto::NAVI_MODULE && state == proto::NAVI_STOP);
-                    if service == VR_MODULE_STATUS {
-                        if module == proto::VR_MODULE {
-                            self.vr_status = running;
-                        }
-                    } else if (proto::PHONE_MODULE..=proto::VR_MODULE).contains(&module) {
-                        self.modules[module as usize - 1] = running;
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-
-    // Use the same single pending write as normal traffic. Each completion
-    // clears one effect, leaving the car reader and video clock runnable.
-    fn next_stop(&self) -> Option<Write> {
-        let stop = |service, body: &[u8]| Write {
-            chunk: super::outgoing(service, 0, body).unwrap(),
-            confirmed: None,
-        };
-        for (active, service) in [
-            (self.mic, MIC_RECORD_END),
-            (self.vr, VR_STOP),
-            (self.tts, NAVI_TTS_END),
-            (self.music, MEDIA_STOP),
-        ] {
-            if active {
-                return Some(stop(service, &[]));
-            }
-        }
-        if self.vr_status {
-            return Some(stop(
-                VR_MODULE_STATUS,
-                &proto::module_status(proto::VR_MODULE, proto::MODULE_IDLE),
-            ));
-        }
-        let idle: Vec<_> = (proto::PHONE_MODULE..=proto::VR_MODULE)
-            .zip(self.modules)
-            .filter_map(|(id, active)| active.then_some((id, proto::MODULE_IDLE)))
-            .collect();
-        (!idle.is_empty()).then(|| stop(MODULE_STATUS, &proto::module_statuses(&idle)))
-    }
-}
+// Always leave the same baseline, including after an interrupted experiment.
+// Each step runs through the normal confirmed writer before the next one.
+const RESET: &[u32] = &[
+    MIC_RECORD_END,
+    VR_STOP,
+    NAVI_TTS_END,
+    MEDIA_STOP,
+    VR_MODULE_STATUS,
+    MODULE_STATUS,
+];
 
 pub(super) struct Native {
     guard: OwnedRwLockWriteGuard<()>,
-    inbound: mpsc::Sender<Chunk>,
+    // Dropped on overflow to revoke queued microphone samples immediately.
+    inbound: Option<mpsc::Sender<Incoming>>,
     outbound: mpsc::Receiver<Write>,
     released: oneshot::Sender<Result<(), NativeError>>,
-    pub active: Active,
-    overflow: bool,
+    recording: Weak<()>,
+    reset: std::slice::Iter<'static, u32>,
 }
 
 impl Native {
+    pub fn written(&mut self, (recording, confirmed): Written) {
+        self.recording = recording;
+        if let Some(reply) = confirmed {
+            if reply.send(()).is_err() {
+                tracing::debug!("carlife.native.confirmation_cancelled");
+            }
+        }
+    }
+
     pub fn deliver(&mut self, chunk: Chunk) {
-        if self.closing() {
+        let Some(inbound) = &self.inbound else { return };
+        if inbound.is_closed() {
             return;
         }
-        if chunk.channel == frame::VR
-            && !self.active.mic
+        let recording = if chunk.channel == frame::VR
             && frame::decode_ref(chunk.channel, &chunk.body)
                 .is_some_and(|m| m.service_type == VR_MIC_DATA)
         {
-            return;
-        }
-        if let Err(error) = self.inbound.try_send(chunk) {
+            if self.recording.strong_count() == 0 {
+                return;
+            }
+            Some(self.recording.clone())
+        } else {
+            None
+        };
+        if let Err(error) = inbound.try_send((chunk, recording)) {
             tracing::warn!(%error, "carlife.native.delivery_failed");
-            self.overflow = matches!(error, mpsc::error::TrySendError::Full(_));
+            if matches!(error, mpsc::error::TrySendError::Full(_)) {
+                self.inbound = None;
+            }
             self.outbound.close();
         }
     }
 
     pub fn closing(&self) -> bool {
-        self.overflow || self.inbound.is_closed()
+        self.inbound.as_ref().is_none_or(mpsc::Sender::is_closed)
     }
 
     pub async fn next(slot: &mut Option<Self>) -> Option<Write> {
@@ -345,46 +342,33 @@ impl<W: Sender> Session<'_, W> {
         let (released, done) = oneshot::channel();
         let session = NativeSession {
             rx: Rx(rx),
-            tx: Tx(tx),
+            tx: Tx {
+                queue: tx,
+                recording: None,
+            },
             released: done,
         };
         if request.grant.send(Ok(session)).is_ok() {
             self.mic_retired = self.mic_used;
             self.native = Some(Native {
                 guard: request.guard,
-                inbound,
+                inbound: Some(inbound),
                 outbound,
                 released,
-                active: Active::default(),
-                overflow: false,
+                recording: Weak::new(),
+                reset: RESET.iter(),
             });
         } else {
             tracing::debug!("carlife.native.request_cancelled");
         }
     }
 
-    pub(super) async fn native_write(&mut self, write: Write) -> anyhow::Result<Pending<Active>> {
-        let Write { chunk, confirmed } = write;
-        let msg = frame::decode_ref(chunk.channel, &chunk.body).unwrap();
-        let service = msg.service_type;
-        if matches!(service, MIC_RECOG_START | MIC_RECORD_WAKEUP_START) {
+    pub(super) async fn native_write(&mut self, write: Write) -> anyhow::Result<Pending<Written>> {
+        if matches!(write.service, MIC_RECOG_START | MIC_RECORD_WAKEUP_START) {
             self.begin_capture()?;
         }
-        // Publish the new state only after the entire local write. In
-        // particular, early MIC data must not open a new recording.
-        let mut after = self.native.as_ref().unwrap().active;
-        after.record(service, msg.body);
-        let completion = self.writer.start_confirmed(chunk).await?;
-        let confirmed = Box::pin(async move {
-            completion.await?;
-            if let Some(reply) = confirmed {
-                if reply.send(()).is_err() {
-                    tracing::debug!(service, "carlife.native.confirmation_cancelled");
-                }
-            }
-            Ok(())
-        });
-        Ok(Pending::new(service, confirmed, after))
+        let completion = self.writer.start_confirmed(write.chunk).await?;
+        Ok(Pending::new(write.service, completion, write.after))
     }
 
     // Ch5 carries no source identifier. A partial frame from an earlier
@@ -398,15 +382,23 @@ impl<W: Sender> Session<'_, W> {
         Ok(())
     }
 
-    pub(super) async fn clean_native(&mut self) -> anyhow::Result<Option<Pending<Active>>> {
-        if let Some(stop) = self.native.as_ref().unwrap().active.next_stop() {
-            return self.native_write(stop).await.map(Some);
+    pub(super) async fn clean_native(&mut self) -> anyhow::Result<Option<Pending<Written>>> {
+        if let Some(&service) = self.native.as_mut().unwrap().reset.next() {
+            let body = match service {
+                VR_MODULE_STATUS => proto::module_status(proto::VR_MODULE, proto::MODULE_IDLE),
+                MODULE_STATUS => proto::modules_at_rest(),
+                _ => Vec::new(),
+            };
+            return self
+                .start_write(service, 0, &body, Written::default())
+                .await
+                .map(Some);
         }
         let native = self.native.take().unwrap();
         self.mic_retired = self.mic_used;
         self.discard_managed();
         drop(native.guard);
-        let result = if native.overflow {
+        let result = if native.inbound.is_none() {
             Err(NativeError::Overflow)
         } else {
             Ok(())

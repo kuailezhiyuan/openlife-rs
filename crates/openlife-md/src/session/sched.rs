@@ -185,6 +185,7 @@ pub(crate) async fn serve(
         }
         let write_pending = preparing.is_some() || writing.is_some();
         let managed = preparing.is_none() && session.native.is_none();
+        let pending_deadline = write_pending.then_some(write_deadline);
         let prompt_idle = session.prompt_deadline();
         let modules_due = session.modules_due.as_ref().map(|(at, _)| *at);
         let plugin_deadline = session.behavior.next_deadline().map(Instant::from_std);
@@ -212,7 +213,7 @@ pub(crate) async fn serve(
                 anyhow::bail!("native session write timed out");
             }
             written = Pending::finish(&mut writing) => {
-                session.native.as_mut().unwrap().active = written?;
+                session.native.as_mut().unwrap().written(written?);
             }
             changed = session.streaming.changed() => {
                 changed.context("screen stream publisher disconnected")?;
@@ -245,19 +246,7 @@ pub(crate) async fn serve(
             ) => match input {
                 Either::Left(Some(Ok(chunk))) => {
                     sched.on_incoming(guards.due);
-                    if managed {
-                        session.handle(chunk).await?;
-                    } else {
-                        // A full TCP command lane must not stall a handoff or
-                        // keep an in-flight native write from timing out.
-                        let deadline = if write_pending {
-                            write_deadline
-                        } else {
-                            Instant::now() + WRITE_LIMIT
-                        };
-                        tokio::time::timeout_at(deadline, session.handle(chunk))
-                            .await.context("handle car frame during native session")??;
-                    }
+                    car_io(managed, pending_deadline, session.handle(chunk)).await?;
                 }
                 Either::Left(Some(Err(e))) => return Err(e.into()),
                 Either::Left(None) => return Ok(()),
@@ -312,7 +301,7 @@ pub(crate) async fn serve(
             // A tap on the phone's icon for us. The phone shows that icon in
             // place of the car's own interface, so the car is told to show it.
             _ = ports.home.notified() => {
-                session.send(GO_TO_DESKTOP, &[]).await?;
+                car_io(managed, pending_deadline, session.send(GO_TO_DESKTOP, &[])).await?;
             },
             // Only a tick moves the schedule forward, so a busy stream of
             // messages cannot starve the video channel.
@@ -321,7 +310,7 @@ pub(crate) async fn serve(
                 let now = Instant::now();
                 if let Some(target) = session.video_deadline() {
                     if target <= now {
-                        session.tick().await?;
+                        car_io(managed, pending_deadline, session.tick()).await?;
                         session.next_tick = Instant::now() + HEARTBEAT;
                     } else {
                         video_armed = Some(target);
@@ -391,7 +380,8 @@ pub(crate) async fn serve(
                     }
                     if outlet.video_generation() == generation {
                         sched.prefer_music = true;
-                        session.writes.idr = session.send_video(frame).await?.map(|write| Pending::idr(write, generation));
+                        session.writes.idr = car_io(managed, pending_deadline, session.send_video(frame))
+                            .await?.map(|write| Pending::idr(write, generation));
                     }
                 }
             },
@@ -399,6 +389,23 @@ pub(crate) async fn serve(
             _ = std::future::ready(()), if guards.yield_input => {}
         }
     }
+}
+
+// A serial writer can block inside a select branch, including on heartbeats.
+// Share an outstanding write's deadline, or start a fresh one on submission.
+// A timeout may leave a partial frame on the wire, so retire the connection.
+async fn car_io<T>(
+    managed: bool,
+    pending: Option<Instant>,
+    operation: impl std::future::Future<Output = Result<T>>,
+) -> Result<T> {
+    if managed {
+        return operation.await;
+    }
+    let deadline = pending.unwrap_or_else(|| Instant::now() + WRITE_LIMIT);
+    tokio::time::timeout_at(deadline, operation)
+        .await
+        .context("native car I/O timed out")?
 }
 
 const INPUT_QUOTA: usize = 8;
