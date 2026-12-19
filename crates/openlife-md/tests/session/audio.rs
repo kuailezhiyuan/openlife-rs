@@ -1,6 +1,7 @@
 mod assistant;
 mod calls;
 mod independent;
+mod native;
 
 use super::*;
 use crate::{

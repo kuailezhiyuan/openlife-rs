@@ -77,6 +77,14 @@ impl Pending<usize> {
 }
 
 impl<T> Pending<T> {
+    pub fn new(service: u32, completion: WriteCompletion, after: T) -> Self {
+        Self {
+            service,
+            completion,
+            after,
+        }
+    }
+
     // Keep the waiter in its slot if another select branch wins.
     pub async fn finish(slot: &mut Option<Self>) -> Result<T> {
         let Some(write) = slot else {
@@ -108,11 +116,7 @@ impl<W: Sender> Session<'_, W> {
             })
             .await
             .with_context(|| format!("submit write {service:#010x}"))?;
-        Ok(Pending {
-            service,
-            completion,
-            after,
-        })
+        Ok(Pending::new(service, completion, after))
     }
 
     /// Run the synchronous decision first, then complete its actions in order.
@@ -139,6 +143,7 @@ impl<W: Sender> Session<'_, W> {
         for action in actions {
             match action {
                 SessionAction::RequestKeyframe => self.press_keyframe().await?,
+                _ if self.native.is_some() => continue,
                 SessionAction::ResendNowPlaying => self.write_media().await?,
                 SessionAction::EmitTtsInit if independent_prompt => {
                     self.emit_tts_init();

@@ -25,6 +25,7 @@ pub use session::behavior::{
 };
 pub use session::call::{CallCommand, CallMode};
 pub use session::handshake::{HandshakeEvent, HandshakeStep};
+pub use session::native::{NativeError, NativeSession};
 pub use session::panel::{Contact, PanelInput, TouchEvent, TouchPhase};
 pub use session::video::VideoRecovery;
 pub use session::voice::AssistantCommand;

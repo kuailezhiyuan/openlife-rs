@@ -303,6 +303,98 @@ async fn preserves_audio_before_ready() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn audio_and_controls_keep_receive_order_and_event_kind_across_ready() {
+    let mut peer = Peer::start().await;
+    let sequence = [
+        (MODULE_STATUS, false),
+        (MEDIA_INIT, true),
+        (MEDIA_SEEK_TO, false),
+        (MEDIA_DATA_ENCODE, false),
+        (MEDIA_INFO, false),
+        (MEDIA_PROGRESS_BAR, false),
+        (NAVI_TTS_DATA, true),
+        (NAVI_TTS_INTERRUPT, false),
+        (NAVI_TTS_FEED_END, false),
+        (MIC_RECORD_PREPARE_START, false),
+        (MIC_SOUND_EFFECT_START, false),
+        (MIC_RECORD_WAKEUP_START, false),
+        (MIC_RECOG_START, false),
+        (VR_MODULE_STATUS, false),
+        (VR_DATA, true),
+        (VR_AUDIO_INTERRUPT, false),
+        (VR_AUDIO_FEED_END, false),
+        (MIC_RECORD_END, false),
+    ];
+    for ready in [false, true] {
+        if ready {
+            peer.play().await;
+        }
+        for (service, _) in sequence {
+            peer.send(service, &service.to_be_bytes()).await;
+        }
+        for (service, audio) in sequence {
+            let msg = match peer.events.recv().await.unwrap() {
+                Event::Audio(msg) if audio => msg,
+                Event::Control(msg) if !audio => msg,
+                event => panic!("expected {service:#x}, got {event:?}"),
+            };
+            assert_eq!(msg.service_type, service);
+            assert_eq!(
+                msg.timestamp_ms,
+                (service >> 16 != frame::CMD).then_some(42)
+            );
+            assert_eq!(msg.body, service.to_be_bytes());
+        }
+    }
+    drop(peer.commands);
+    peer.task.await.unwrap().unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn raw_frames_use_actual_channel_and_preserve_timestamps() {
+    let mut peer = Peer::start().await;
+    peer.play().await;
+    for (channel, service, body) in [
+        (frame::VR, VR_MIC_DATA, &[1, 2, 3, 4][..]),
+        (frame::TTS, NAVI_TTS_DONE, &[]),
+        (frame::VR, VR_AUDIO_DONE, &[]),
+        (frame::CMD, HU_MODULE_CONTROL, &[8, 1]),
+        // A command service number on the dedicated vehicle lane.
+        (frame::VEHICLE, HU_CAR_DATA_GEAR, &[8, 4]),
+    ] {
+        let body = frame::encode(channel, service, 0xfedc_ba98, body);
+        peer.commands
+            .send(Command::RawFrame(Chunk {
+                channel,
+                body: body.clone(),
+            }))
+            .await
+            .unwrap();
+        let chunk = frame::read_chunk(&mut peer.io).await.unwrap().unwrap();
+        assert_eq!(chunk.channel, channel);
+        assert_eq!(chunk.body, body);
+    }
+    drop(peer.commands);
+    peer.task.await.unwrap().unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn rejects_raw_frame_with_trailing_bytes() {
+    let mut peer = Peer::start().await;
+    peer.play().await;
+    let mut body = frame::encode(frame::VR, VR_MIC_DATA, 42, &[1, 2]);
+    body.push(3);
+    peer.commands
+        .send(Command::RawFrame(Chunk {
+            channel: frame::VR,
+            body,
+        }))
+        .await
+        .unwrap();
+    peer.fails("invalid HU raw frame").await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn requires_mobile_authentication_result() {
     let mut peer = Peer::start().await;
     let answer = peer.challenge().await;
@@ -1168,6 +1260,20 @@ async fn decrypted_trace_captures_rx_and_tx_on_encrypted_41() {
         .await;
     peer.expect(HU_VIDEO_ENCODER_START).await;
     peer.events.recv().await;
+    let mic = [1, 2, 3, 4];
+    peer.commands
+        .send(Command::RawFrame(Chunk {
+            channel: frame::VR,
+            body: frame::encode(frame::VR, VR_MIC_DATA, 1234, &mic),
+        }))
+        .await
+        .unwrap();
+    let chunk = frame::read_chunk(&mut peer.io).await.unwrap().unwrap();
+    assert_eq!(chunk.channel, frame::VR);
+    assert_eq!(
+        chunk.body,
+        frame::encode(frame::VR, VR_MIC_DATA, 1234, &cipher.encrypt(&mic))
+    );
     drop(peer.commands);
     peer.task.await.unwrap().unwrap();
 
@@ -1185,6 +1291,13 @@ async fn decrypted_trace_captures_rx_and_tx_on_encrypted_41() {
         .any(|e| e.direction == openlife_hu::TraceDirection::Rx
             && e.service_type == VIDEO_ENCODER_INIT_DONE
             && e.body == expected_video));
+    assert!(entries
+        .iter()
+        .any(|e| e.direction == openlife_hu::TraceDirection::Tx
+            && e.channel == frame::VR
+            && e.service_type == VR_MIC_DATA
+            && e.timestamp_ms == Some(1234)
+            && e.body == mic));
 }
 
 #[tokio::test]

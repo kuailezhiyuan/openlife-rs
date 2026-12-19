@@ -36,6 +36,7 @@ const FRAME: &[u8] = include_bytes!("fixtures/green.h264");
 struct Phone {
     keys: mpsc::UnboundedSender<Press>,
     sessions: Mutex<Vec<bool>>,
+    handle: Mutex<Option<openlife_md::SessionHandle>>,
     startup: Option<Arc<openlife_md::outlet::Sink>>,
 }
 
@@ -46,6 +47,7 @@ impl Phone {
             Arc::new(Self {
                 keys,
                 sessions: Mutex::default(),
+                handle: Mutex::default(),
                 startup: None,
             }),
             pressed,
@@ -78,6 +80,10 @@ impl Location for Phone {
     fn fix(&self, _: &str) {}
 }
 impl Delegate for Phone {
+    fn connected(&self, handle: openlife_md::SessionHandle) {
+        *self.handle.lock().unwrap() = Some(handle);
+    }
+
     fn session(&self, up: bool) {
         self.sessions.lock().unwrap().push(up);
         if let (true, Some(sink)) = (up, &self.startup) {
@@ -377,4 +383,77 @@ async fn startup_audio(md: impl Transport, hu: impl Transport) {
     assert!(ready);
     assert_eq!(&audio[..3], &[MEDIA_INIT, MEDIA_STOP, MEDIA_INIT]);
     assert_eq!(&audio[3..], &[MEDIA_DATA; 7]);
+}
+
+#[tokio::test]
+async fn tcp_native_prompt_and_timed_microphone_share_one_handshake() {
+    use openlife_proto::{
+        frame,
+        transport::{Receiver, Sender},
+        Chunk,
+    };
+    timeout(LIMIT, async {
+        let (md, hu) = tcp_pair().await;
+        let (phone, _keys) = Phone::new();
+        let ports = phone.ports(Arc::new(Outlet::new()));
+        let machine = Machine::default();
+        let (commands, rx) = mpsc::channel(1);
+        let (events, mut received) = mpsc::unbounded_channel();
+        let head_unit = openlife_hu::run(hu, Config::default(), rx, move |event| {
+            events.send(event).unwrap()
+        });
+        let driver = async {
+            wait_control(&mut received, MODULE_STATUS).await;
+            let handle = phone.handle.lock().unwrap().clone().unwrap();
+            let mut native = handle.acquire_native().await.unwrap();
+            let (rx, tx) = native.io();
+            tx.send_confirmed(Chunk {
+                channel: frame::TTS,
+                body: frame::encode(frame::TTS, NAVI_TTS_DATA, 514, &[3, 4]),
+            })
+            .await
+            .unwrap();
+            loop {
+                if let Event::Audio(m) = received.recv().await.unwrap() {
+                    assert_eq!(
+                        (m.service_type, m.timestamp_ms, m.body),
+                        (NAVI_TTS_DATA, Some(514), vec![3, 4])
+                    );
+                    break;
+                }
+            }
+            tx.send_confirmed(Chunk {
+                channel: frame::CMD,
+                body: frame::encode(frame::CMD, MIC_RECOG_START, 0, &[]),
+            })
+            .await
+            .unwrap();
+            wait_control(&mut received, MIC_RECOG_START).await;
+            let mic = Chunk {
+                channel: frame::VR,
+                body: frame::encode(frame::VR, VR_MIC_DATA, 291, &[9, 8]),
+            };
+            commands.send(Command::RawFrame(mic.clone())).await.unwrap();
+            let data = rx.recv().await.unwrap().unwrap();
+            assert_eq!((data.channel, data.body), (mic.channel, mic.body));
+            native.release().await.unwrap();
+            wait_control(&mut received, MIC_RECORD_END).await;
+            drop(commands);
+        };
+        let (mobile, car, ()) =
+            tokio::join!(run_transport(md, &machine, None, &ports), head_unit, driver);
+        mobile.unwrap();
+        car.unwrap();
+        assert_eq!(*phone.sessions.lock().unwrap(), [true, false]);
+    })
+    .await
+    .unwrap();
+}
+
+async fn wait_control(events: &mut mpsc::UnboundedReceiver<Event>, service: u32) {
+    loop {
+        if matches!(events.recv().await.unwrap(), Event::Control(m) if m.service_type == service) {
+            return;
+        }
+    }
 }

@@ -16,3 +16,17 @@ pub(super) fn is_audio(service: u32) -> bool {
             | VR_STOP
     )
 }
+
+pub(super) fn is_audio_control(service: u32) -> bool {
+    matches!(
+        service,
+        MIC_RECORD_WAKEUP_START
+            | MIC_RECOG_START
+            | MIC_RECORD_END
+            | MIC_RECORD_PREPARE_START
+            | MIC_SOUND_EFFECT_START
+            | MODULE_STATUS
+            | MEDIA_INFO
+            | MEDIA_PROGRESS_BAR
+    )
+}

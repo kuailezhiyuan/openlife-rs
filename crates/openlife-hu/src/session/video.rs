@@ -69,6 +69,19 @@ impl<F: FnMut(Event)> Session<F> {
             Command::Raw { service_type, body } => {
                 self.writes.send(service_type, &body, After::Sent)
             }
+            Command::RawFrame(chunk) => {
+                frame::validate_inner(chunk.channel, &chunk.body)
+                    .context("invalid HU raw frame")?;
+                let msg =
+                    frame::decode_ref(chunk.channel, &chunk.body).expect("validated inner frame");
+                self.writes.send_on_channel(
+                    chunk.channel,
+                    msg.service_type,
+                    msg.timestamp_ms.unwrap_or(0),
+                    msg.body,
+                    After::Sent,
+                )
+            }
         }
     }
 

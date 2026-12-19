@@ -318,15 +318,26 @@ pub enum HostCommand {
 #[derive(Debug, Clone)]
 pub struct SessionHandle {
     tx: mpsc::Sender<HostCommand>,
+    pub(super) owner: Arc<tokio::sync::RwLock<()>>,
+    pub(super) acquire: mpsc::Sender<super::native::Request>,
     navi: Arc<Mutex<super::NaviLane>>,
 }
 
 impl SessionHandle {
     pub(super) fn channel(
         navi: Arc<Mutex<super::NaviLane>>,
+        acquire: mpsc::Sender<super::native::Request>,
     ) -> (Self, mpsc::Receiver<HostCommand>) {
         let (tx, rx) = mpsc::channel(8);
-        (Self { tx, navi }, rx)
+        (
+            Self {
+                tx,
+                navi,
+                acquire,
+                owner: Arc::default(),
+            },
+            rx,
+        )
     }
 
     // A Start waiting behind a module write must precede navigation on the
@@ -354,6 +365,9 @@ impl SessionHandle {
         let Ok(permit) = self.tx.reserve().await else {
             return Err(mpsc::error::SendError(command));
         };
+        let Ok(_owner) = self.owner.try_read() else {
+            return Err(mpsc::error::SendError(command));
+        };
         self.enqueue(permit, command);
         Ok(())
     }
@@ -363,6 +377,9 @@ impl SessionHandle {
         command: HostCommand,
     ) -> Result<(), mpsc::error::TrySendError<HostCommand>> {
         use mpsc::error::TrySendError::*;
+        let Ok(_owner) = self.owner.try_read() else {
+            return Err(Full(command));
+        };
         match self.tx.try_reserve() {
             Ok(permit) => {
                 self.enqueue(permit, command);
