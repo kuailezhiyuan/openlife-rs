@@ -158,6 +158,13 @@ impl<W: Sender> Session<'_, W> {
 
     /// One message from the car.
     pub(super) async fn handle(&mut self, chunk: frame::Chunk) -> Result<()> {
+        if let Some(native) = &mut self.native {
+            if matches!(chunk.channel, frame::MEDIA | frame::TTS | frame::VR) {
+                frame::validate_inner(chunk.channel, &chunk.body)?;
+                native.deliver(chunk);
+                return Ok(());
+            }
+        }
         if !matches!(chunk.channel, frame::CMD | frame::VEHICLE) {
             self.other_channel(chunk).await;
             return Ok(());
@@ -180,6 +187,24 @@ impl<W: Sender> Session<'_, W> {
             return Ok(());
         }
 
+        if let Some(native) = &mut self.native {
+            match message.service_type {
+                HU_MODULE_CONTROL
+                | HU_PAUSE_MEDIA
+                | HU_MIC_RECORD_PREPARE_DONE
+                | HU_MIC_SOUND_EFFECT_DONE
+                | HU_STATE_CHANGE_DONE
+                | HU_LAUNCH_MODE_NORMAL
+                | HU_LAUNCH_MODE_PHONE
+                | HU_LAUNCH_MODE_MAP
+                | HU_LAUNCH_MODE_MUSIC => {
+                    native.deliver(chunk);
+                    return Ok(());
+                }
+                HU_FEATURE_CONFIG_RESPONSE | HU_ERROR_CODE => native.deliver(chunk.clone()),
+                _ => {}
+            }
+        }
         let report_vehicle = |data: Option<VehicleData>| {
             if let Some(data) = data {
                 self.ports.delegate.event(Event::Vehicle {

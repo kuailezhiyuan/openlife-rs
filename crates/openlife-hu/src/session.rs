@@ -229,6 +229,13 @@ impl<F: FnMut(Event)> Session<F> {
         }
         match msg.service_type {
             service if audio::is_audio(service) => (self.emit)(Event::Audio(msg)),
+            // Preserve the Audio/Control split even when these frames precede Ready.
+            service
+                if matches!(chunk.channel, frame::MEDIA | frame::TTS | frame::VR)
+                    || audio::is_audio_control(service) =>
+            {
+                (self.emit)(Event::Control(msg))
+            }
             VIDEO_ENCODER_INIT_DONE => self.start(&msg.body)?,
             VIDEO_DATA | VIDEO_HEARTBEAT
                 if matches!(

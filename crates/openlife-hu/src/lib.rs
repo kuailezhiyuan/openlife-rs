@@ -4,7 +4,7 @@ mod session;
 pub use session::run;
 
 use openlife_proto::{
-    proto, DeviceInfo, InputEvent, Message, StatisticInfo, VehicleData, VideoEncoderInfo,
+    proto, Chunk, DeviceInfo, InputEvent, Message, StatisticInfo, VehicleData, VideoEncoderInfo,
 };
 use std::{borrow::Cow, sync::Arc, time::Duration};
 use tokio::sync::mpsc;
@@ -170,6 +170,9 @@ pub enum Command {
         service_type: u32,
         body: Vec<u8>,
     },
+    /// Send one complete plaintext inner frame on its actual channel, preserving
+    /// the timestamp. The session validates and encrypts it as negotiated.
+    RawFrame(Chunk),
 }
 
 #[derive(Debug)]
@@ -185,6 +188,8 @@ pub enum Event {
     /// Native MEDIA, TTS and VR messages including format and playback controls.
     /// Independent audio lanes can deliver frames before the handshake.
     Audio(Message),
-    /// Unhandled runtime command or vehicle messages received after `Ready`.
+    /// Other runtime messages. Audio-lane messages outside [`Event::Audio`]
+    /// (e.g. interrupts and feed ends), microphone commands, module status and
+    /// media metadata can arrive before [`Event::Ready`].
     Control(Message),
 }

@@ -55,6 +55,7 @@ pub(super) enum AudioStep {
     VrStop,
     MediaInit,
     MediaStop,
+    MusicIdle,
     MediaData {
         timestamp_ms: u32,
         data: Vec<u8>,
@@ -85,6 +86,10 @@ pub(super) enum AudioStep {
 }
 
 impl Audio {
+    pub fn call_active(&self) -> bool {
+        self.muted_call || self.in_call()
+    }
+
     pub fn in_call(&self) -> bool {
         matches!(self.state, AudioState::Call(_))
     }
@@ -110,7 +115,7 @@ impl Audio {
     }
 }
 
-fn discard<T>(rx: &mut Option<mpsc::Receiver<T>>) {
+pub(super) fn discard<T>(rx: &mut Option<mpsc::Receiver<T>>) {
     if let Some(rx) = rx {
         for _ in 0..rx.len() {
             rx.try_recv().expect("session is the only receiver");
@@ -361,6 +366,10 @@ impl<W: Sender> Session<'_, W> {
                 }
                 MediaData { timestamp_ms, data } => {
                     self.audio_write(MEDIA_DATA, timestamp_ms, &data).await?
+                }
+                MusicIdle => {
+                    let idle = proto::module_status(proto::MUSIC_MODULE, proto::MUSIC_IDLE);
+                    self.audio_write(MODULE_STATUS, 0, &idle).await?;
                 }
                 MediaStop => self.audio_write(MEDIA_STOP, 0, &[]).await?,
                 command @ (MicStart | MicEnd) => {

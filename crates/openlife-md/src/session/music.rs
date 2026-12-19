@@ -250,6 +250,7 @@ impl<W: Sender> Session<'_, W> {
             names::module(proto::MUSIC_MODULE),
             names::module_state(proto::MUSIC_MODULE, state)
         );
+        self.music_running = state == proto::MUSIC_RUNNING;
         let body = proto::module_status(proto::MUSIC_MODULE, state);
         self.send(MODULE_STATUS, &body).await
     }

@@ -34,6 +34,7 @@ mod gps;
 pub(crate) mod handshake;
 mod inbound;
 mod music;
+pub(crate) mod native;
 pub(crate) mod panel;
 mod sched;
 mod subscriptions;
@@ -236,6 +237,7 @@ enum Encoder {
 
 struct Session<'a, W: Sender> {
     behavior: Box<dyn SessionBehavior>,
+    native: Option<native::Native>,
     host_rx: mpsc::Receiver<HostCommand>,
     writes: Writes,
     audio: Audio,
@@ -296,6 +298,7 @@ struct Session<'a, W: Sender> {
     /// The HU has received music PCM, or still owns a player whose format
     /// was retired by Bluetooth. Either case needs STOP before call playback.
     media_streaming: bool,
+    music_running: bool,
     /// The same identity is used for MD_INFO and every MD5 challenge.
     identity: proto::MobileIdentity,
     /// Only RSA challenges need a signer.
