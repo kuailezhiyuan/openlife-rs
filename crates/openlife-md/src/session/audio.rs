@@ -374,9 +374,6 @@ impl<W: Sender> Session<'_, W> {
                 MediaStop => self.audio_write(MEDIA_STOP, 0, &[]).await?,
                 command @ (MicStart | MicEnd) => {
                     let on = command == MicStart;
-                    if on {
-                        self.begin_capture()?;
-                    }
                     self.audio.queue.push_front(Recording(on));
                     self.audio_write(if on { MIC_RECOG_START } else { MIC_RECORD_END }, 0, &[])
                         .await?;

@@ -110,8 +110,6 @@ pub(crate) async fn serve(
         progress_sent: None,
         media_streaming: false,
         music_running: false,
-        mic_used: false,
-        mic_retired: false,
         identity: ports.delegate.mobile_identity(settings),
         modules_due: None,
         auth,

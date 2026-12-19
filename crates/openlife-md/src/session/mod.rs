@@ -276,8 +276,6 @@ struct Session<'a, W: Sender> {
     prompt: Prompt,
     /// Owner of the last confirmed MIC_START, until MIC_END completes.
     recording: Option<voice::MicOwner>,
-    mic_used: bool,
-    mic_retired: bool,
     notified_state: SessionState,
     /// Last VR module status, independent of capture.
     vr_module: i32,

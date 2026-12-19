@@ -340,8 +340,8 @@ async fn mic_end_discards_queued_and_in_flight_audio_before_confirmation() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn old_microphone_fragment_cannot_be_delivered_to_another_owner() {
-    let result = Host::default()
+async fn native_recorders_share_one_connection_and_drop_samples_before_restart() {
+    Host::default()
         .connect(65536, |mut car, handle, _| async move {
             ready(&mut car).await;
             let mut first = claim(&handle, &mut car).await;
@@ -363,16 +363,59 @@ async fn old_microphone_fragment_cannot_be_delivered_to_another_owner() {
             expect_reset(&mut car).await;
             let mut second = claim(&handle, &mut car).await;
             let (rx, tx) = second.io();
-            assert!(tx
-                .send_confirmed(raw(MIC_RECOG_START, 0, &[]))
+            // Finish the old frame before the new owner requests capture.
+            car.pipe.write_all(&old.body[4..]).await.unwrap();
+            car.send(HU_PAUSE_MEDIA, &[]).await;
+            assert_eq!(rx.recv().await.unwrap().unwrap().channel, frame::CMD);
+
+            tx.send_confirmed(raw(MIC_RECOG_START, 0, &[]))
                 .await
-                .is_err());
-            assert!(rx.recv().await.unwrap().is_none());
-            handle.closed().await;
+                .unwrap();
+            car.expect(MIC_RECOG_START).await;
+            mic_block(&mut car, &[7, 8]).await;
+            assert_eq!(
+                rx.recv().await.unwrap().unwrap().body,
+                raw(VR_MIC_DATA, 0, &[7, 8]).body
+            );
+            second.release().await.unwrap();
+            expect_reset(&mut car).await;
         })
         .await
-        .unwrap_err();
-    assert!(result.to_string().contains("reconnect before recording"));
+        .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn managed_and_native_capture_can_resume_after_each_other() {
+    Host::default()
+        .connect(65536, |mut car, handle, mic| async move {
+            ready(&mut car).await;
+            handle.send(HostCommand::Microphone(true)).await.unwrap();
+            car.expect(MODULE_STATUS).await;
+            car.expect(MIC_RECOG_START).await;
+            let mut native = claim(&handle, &mut car).await;
+            car.expect(MIC_RECORD_END).await;
+            car.expect(MODULE_STATUS).await;
+            let (rx, tx) = native.io();
+            tx.send_confirmed(raw(MIC_RECORD_WAKEUP_START, 0, &[]))
+                .await
+                .unwrap();
+            car.expect(MIC_RECORD_WAKEUP_START).await;
+            mic_block(&mut car, &[1, 2]).await;
+            assert_eq!(
+                rx.recv().await.unwrap().unwrap().body,
+                raw(VR_MIC_DATA, 0, &[1, 2]).body
+            );
+            native.release().await.unwrap();
+            expect_reset(&mut car).await;
+            handle.send(HostCommand::Microphone(true)).await.unwrap();
+            car.expect(MODULE_STATUS).await;
+            car.expect(MIC_RECOG_START).await;
+            mic_block(&mut car, &[3, 4]).await;
+            assert_eq!(mic.next_block().await, [3, 4]);
+            assert!(handle.closed().now_or_never().is_none());
+        })
+        .await
+        .unwrap();
 }
 
 #[tokio::test(start_paused = true)]

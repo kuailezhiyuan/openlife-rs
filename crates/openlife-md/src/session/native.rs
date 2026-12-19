@@ -40,8 +40,9 @@ impl std::error::Error for NativeError {}
 /// An exclusive, temporary connection to the car's runtime channels.
 /// Stop managed audio producers before acquiring. Keep using the regular
 /// video outlet and input callbacks. Dropping this value also requests cleanup.
-/// After a source has used the microphone, reconnect before another owner
-/// starts recording. Otherwise MD ends the connection to isolate late Ch5 data.
+/// After reset the next owner can record on the same connection. Ch5 has
+/// no source ID, so late samples arriving after a new START confirmation
+/// cannot be distinguished from the new recording.
 #[derive(Debug)]
 pub struct NativeSession {
     rx: Rx,
@@ -349,7 +350,6 @@ impl<W: Sender> Session<'_, W> {
             released: done,
         };
         if request.grant.send(Ok(session)).is_ok() {
-            self.mic_retired = self.mic_used;
             self.native = Some(Native {
                 guard: request.guard,
                 inbound: Some(inbound),
@@ -364,22 +364,8 @@ impl<W: Sender> Session<'_, W> {
     }
 
     pub(super) async fn native_write(&mut self, write: Write) -> anyhow::Result<Pending<Written>> {
-        if matches!(write.service, MIC_RECOG_START | MIC_RECORD_WAKEUP_START) {
-            self.begin_capture()?;
-        }
         let completion = self.writer.start_confirmed(write.chunk).await?;
         Ok(Pending::new(write.service, completion, write.after))
-    }
-
-    // Ch5 carries no source identifier. A partial frame from an earlier
-    // recorder can complete after a later START, even after a confirmed END.
-    pub(super) fn begin_capture(&mut self) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            !self.mic_retired,
-            "microphone owner changed, reconnect before recording"
-        );
-        self.mic_used = true;
-        Ok(())
     }
 
     pub(super) async fn clean_native(&mut self) -> anyhow::Result<Option<Pending<Written>>> {
@@ -395,7 +381,6 @@ impl<W: Sender> Session<'_, W> {
                 .map(Some);
         }
         let native = self.native.take().unwrap();
-        self.mic_retired = self.mic_used;
         self.discard_managed();
         drop(native.guard);
         let result = if native.inbound.is_none() {
