@@ -11,19 +11,8 @@ pub fn outer_head(channel: u32, length: usize) -> [u8; OUTER_HEAD] {
     head
 }
 
-/// Reads one chunk, waiting for all of it.
-///
-/// `Ok(None)` means the far end went away between chunks, which is the only
-/// clean way this ends; a short read inside a chunk is an error, because there
-/// is no way to tell a truncated message from a desynchronised pipe.
-pub async fn read_chunk<R: AsyncRead + Unpin>(reader: &mut R) -> io::Result<Option<Chunk>> {
-    let mut head = [0u8; OUTER_HEAD];
-    match fill(reader, &mut head).await? {
-        0 => return Ok(None),
-        n if n < OUTER_HEAD => return Err(io::Error::from(io::ErrorKind::UnexpectedEof)),
-        _ => {}
-    }
-
+/// Validates and unpacks the 8-byte USB envelope `(channel, payload_len)`.
+pub fn parse_outer_head(head: &[u8; OUTER_HEAD]) -> io::Result<(u32, usize)> {
     let channel = u32::from_be_bytes([head[0], head[1], head[2], head[3]]);
     let length = u32::from_be_bytes([head[4], head[5], head[6], head[7]]) as usize;
     let head_len = head_len(channel);
@@ -37,6 +26,23 @@ pub async fn read_chunk<R: AsyncRead + Unpin>(reader: &mut R) -> io::Result<Opti
             format!("channel {channel:#x} with a length of {length}"),
         ));
     }
+    Ok((channel, length))
+}
+
+/// Reads one chunk, waiting for all of it.
+///
+/// `Ok(None)` means the far end went away between chunks, which is the only
+/// clean way this ends; a short read inside a chunk is an error, because there
+/// is no way to tell a truncated message from a desynchronised pipe.
+pub async fn read_chunk<R: AsyncRead + Unpin>(reader: &mut R) -> io::Result<Option<Chunk>> {
+    let mut head = [0u8; OUTER_HEAD];
+    match fill(reader, &mut head).await? {
+        0 => return Ok(None),
+        n if n < OUTER_HEAD => return Err(io::Error::from(io::ErrorKind::UnexpectedEof)),
+        _ => {}
+    }
+
+    let (channel, length) = parse_outer_head(&head)?;
 
     let mut body = vec![0u8; length];
     if fill(reader, &mut body).await? < length {

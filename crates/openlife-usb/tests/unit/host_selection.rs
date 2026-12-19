@@ -311,3 +311,82 @@ async fn connect_with_retry_recovers_and_stops_at_max_attempts() {
     assert!(err.to_string().contains("no device"));
     assert_eq!(fail_attempts.load(Ordering::SeqCst), 3);
 }
+
+#[test]
+fn peripheral_filter_allows_composite_vendor_devices_and_respects_no_switch() {
+    use super::discovery::is_peripheral_interface_classes;
+
+    assert!(is_peripheral_interface_classes(&[0x03]));
+    assert!(is_peripheral_interface_classes(&[0x01, 0x03, 0x08]));
+    assert!(!is_peripheral_interface_classes(&[]));
+    // Composite Android/box devices mixing HID/ADB/vendor (`0xff`) are NOT skipped.
+    assert!(!is_peripheral_interface_classes(&[0x03, 0xff]));
+
+    let mixed = vec![
+        dev_with_classes(0x1d6b, 0x0104, 0xef, Some("COMPOSITE"), &[0x03, 0xff]),
+        dev(0x18d1, 0x2d00, 0x00, Some("AOA")),
+    ];
+    assert_eq!(
+        select_device(
+            &mixed[..1],
+            &UsbFilter {
+                serial: None,
+                allow_aoa_switch: true,
+            },
+        )
+        .unwrap(),
+        DeviceMatch {
+            index: 0,
+            needs_aoa_switch: true,
+        }
+    );
+    assert!(select_device(
+        &mixed[..1],
+        &UsbFilter {
+            serial: None,
+            allow_aoa_switch: false,
+        },
+    )
+    .is_err());
+    assert_eq!(
+        select_device(
+            &mixed,
+            &UsbFilter {
+                serial: None,
+                allow_aoa_switch: false,
+            },
+        )
+        .unwrap(),
+        DeviceMatch {
+            index: 1,
+            needs_aoa_switch: false,
+        }
+    );
+}
+
+#[test]
+fn backoff_saturates_and_cancellation_stops_open() {
+    use super::open::ensure_not_cancelled;
+    use super::UsbConfig;
+    use std::sync::{atomic::AtomicBool, Arc};
+
+    let policy = ReconnectPolicy {
+        initial_backoff: Duration::from_secs(1),
+        max_backoff: Duration::from_secs(3),
+        max_attempts: None,
+    };
+    assert_eq!(
+        policy.next_backoff(Duration::MAX),
+        Duration::from_secs(3),
+        "saturating_mul prevents Duration overflow"
+    );
+
+    let flag = Arc::new(AtomicBool::new(false));
+    let config = UsbConfig {
+        cancel: Some(flag.clone()),
+        ..Default::default()
+    };
+    ensure_not_cancelled(&config).unwrap();
+    flag.store(true, Ordering::Release);
+    assert!(ensure_not_cancelled(&config).is_err());
+}
