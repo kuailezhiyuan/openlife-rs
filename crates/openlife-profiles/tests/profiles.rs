@@ -66,7 +66,11 @@ fn channel_updates_preserve_standard_actions_and_throttling() {
         assert_eq!(
             behavior.audio_profile(),
             AudioProfile {
-                assistant: AssistantMode::TtsHalfDuplex,
+                assistant: if honda {
+                    AssistantMode::VrHalfDuplex
+                } else {
+                    AssistantMode::TtsHalfDuplex
+                },
                 call: CallMode::DownlinkOnly,
             }
         );

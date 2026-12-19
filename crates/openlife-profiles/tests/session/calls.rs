@@ -82,11 +82,12 @@ async fn tts_call_keeps_ch4_open_across_silence_and_only_releases_its_own_navi()
 }
 
 #[tokio::test(start_paused = true)]
-async fn media_call_retires_siri_then_waits_for_real_capture_demand() {
+async fn media_call_retires_ch4_siri_then_waits_for_real_capture_demand() {
     replay_call(
         "20772104",
         CallMode::MediaMic,
-        |mut hu, session, _| async move {
+        |mut hu, session, host| async move {
+            host.audio.lock().unwrap().assistant = Some(openlife_md::AssistantMode::TtsHalfDuplex);
             session
                 .send(Assistant(AssistantCommand::Start { microphone: false }))
                 .await

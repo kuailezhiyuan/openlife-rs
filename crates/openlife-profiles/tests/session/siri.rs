@@ -209,9 +209,8 @@ async fn vr_finish(hu: &mut DuplexStream) {
 }
 
 #[tokio::test(start_paused = true)]
-async fn ch5_releases_capture_and_waits_for_pcm_before_reacquiring_vr() {
+async fn honda_default_ch5_releases_capture_and_waits_for_pcm_before_reacquiring_vr() {
     replay("20772104", |mut hu, session, host| async move {
-        host.audio.lock().unwrap().assistant = Some(openlife_md::AssistantMode::VrHalfDuplex);
         session
             .try_send(Assistant(Start { microphone: true }))
             .unwrap();
@@ -251,7 +250,6 @@ async fn ch5_releases_capture_and_waits_for_pcm_before_reacquiring_vr() {
 #[tokio::test(start_paused = true)]
 async fn ch5_direct_reply_skips_mic_end_and_stops_before_capture() {
     replay("20772104", |mut hu, session, host| async move {
-        host.audio.lock().unwrap().assistant = Some(openlife_md::AssistantMode::VrHalfDuplex);
         for intent in [
             Start { microphone: false },
             Reply,
@@ -286,11 +284,10 @@ async fn late_identification_preserves_the_default_ch4_turn_and_voice_debounce()
     replay_audio(false, |mut hu, session, host| async move {
         expect(&mut hu, MODULE_STATUS).await;
         send(&mut hu, TOUCH_HARD_KEY, &[8, 0x21]).await;
-        identify(&mut hu, "20772104").await;
-        send(&mut hu, HU_MODULE_CONTROL, &[8, 4, 16, 1]).await;
+
         sync_input(&mut hu).await;
-        assert_eq!(*host.presses.lock().unwrap(), [Command::Siri]);
-        for cmd in [Start { microphone: false }, Reply, sample(), End] {
+
+        for cmd in [Start { microphone: false }, Reply, sample()] {
             session.try_send(Assistant(cmd)).unwrap();
         }
         assert_eq!(
@@ -299,18 +296,29 @@ async fn late_identification_preserves_the_default_ch4_turn_and_voice_debounce()
         );
         expect(&mut hu, NAVI_TTS_INIT).await;
         expect(&mut hu, NAVI_TTS_DATA).await;
+        identify(&mut hu, "20772104").await;
+        send(&mut hu, HU_MODULE_CONTROL, &[8, 4, 16, 1]).await;
+        sync_input(&mut hu).await;
+        assert_eq!(*host.presses.lock().unwrap(), [Command::Siri]);
+        session.try_send(Assistant(End)).unwrap();
         expect(&mut hu, NAVI_TTS_END).await;
         assert_eq!(
             expect(&mut hu, MODULE_STATUS).await,
             proto::module_status(2, 0)
         );
+        for cmd in [Start { microphone: false }, Reply, sample(), End] {
+            session.try_send(Assistant(cmd)).unwrap();
+        }
+        vr_reply(&mut hu).await;
+        expect(&mut hu, VR_DATA).await;
+        vr_finish(&mut hu).await;
         sync_input(&mut hu).await;
     })
     .await;
 }
 
 #[tokio::test(start_paused = true)]
-async fn generic_assistant_and_calls_stay_independent() {
+async fn profile_default_assistant_and_calls_stay_independent() {
     use openlife_md::{CallCommand, CallMode, HostCommand::Call};
     for channel in ["20772104", "20772105"] {
         replay_call(
@@ -326,17 +334,23 @@ async fn generic_assistant_and_calls_stay_independent() {
                 ] {
                     session.try_send(Assistant(cmd)).unwrap();
                 }
-                assert_eq!(
-                    expect(&mut hu, MODULE_STATUS).await,
-                    proto::module_status(2, 1)
-                );
-                expect(&mut hu, NAVI_TTS_INIT).await;
-                expect(&mut hu, NAVI_TTS_DATA).await;
-                expect(&mut hu, NAVI_TTS_END).await;
-                assert_eq!(
-                    expect(&mut hu, MODULE_STATUS).await,
-                    proto::module_status(2, 0)
-                );
+                if channel == "20772104" {
+                    vr_reply(&mut hu).await;
+                    expect(&mut hu, VR_DATA).await;
+                    vr_finish(&mut hu).await;
+                } else {
+                    assert_eq!(
+                        expect(&mut hu, MODULE_STATUS).await,
+                        proto::module_status(2, 1)
+                    );
+                    expect(&mut hu, NAVI_TTS_INIT).await;
+                    expect(&mut hu, NAVI_TTS_DATA).await;
+                    expect(&mut hu, NAVI_TTS_END).await;
+                    assert_eq!(
+                        expect(&mut hu, MODULE_STATUS).await,
+                        proto::module_status(2, 0)
+                    );
+                }
                 start(&mut hu).await;
                 expect(&mut hu, MIC_RECORD_END).await;
                 status(&mut hu, 0).await;
@@ -365,7 +379,6 @@ async fn after_cancellation_late_reply_pcm_is_discarded_and_calls_remain_duplex(
         "20772104",
         CallMode::VrDuplex,
         |mut hu, session, host| async move {
-            host.audio.lock().unwrap().assistant = Some(openlife_md::AssistantMode::VrHalfDuplex);
             session
                 .try_send(Assistant(Start { microphone: false }))
                 .unwrap();
@@ -408,7 +421,6 @@ async fn after_cancellation_late_reply_pcm_is_discarded_and_calls_remain_duplex(
 #[tokio::test(start_paused = true)]
 async fn changing_assistant_mode_mid_reply_only_affects_the_next_turn() {
     replay("20772104", |mut hu, session, host| async move {
-        host.audio.lock().unwrap().assistant = Some(openlife_md::AssistantMode::VrHalfDuplex);
         session
             .send(Assistant(Start { microphone: false }))
             .await
@@ -448,6 +460,7 @@ async fn changing_assistant_mode_mid_reply_only_affects_the_next_turn() {
 async fn tts_reply_reopens_after_idle_and_releases_only_its_own_navi_before_capture() {
     for route in [false, true] {
         replay("20772104", |mut hu, session, host| async move {
+            host.audio.lock().unwrap().assistant = Some(openlife_md::AssistantMode::TtsHalfDuplex);
             let navi = |state| proto::module_status(proto::NAVI_MODULE, state);
             if route {
                 session
@@ -514,7 +527,8 @@ async fn tts_reply_reopens_after_idle_and_releases_only_its_own_navi_before_capt
 async fn tts_reselects_the_rate_after_idle_without_interrupting_hud_guidance() {
     use openlife_md::{HostCommand::Navigation, HostNavigation::*, TurnDetail};
 
-    replay("20772104", |mut hu, session, _| async move {
+    replay("20772104", |mut hu, session, host| async move {
+        host.audio.lock().unwrap().assistant = Some(openlife_md::AssistantMode::TtsHalfDuplex);
         let route = RouteId(1);
         let navi = |state| proto::module_status(proto::NAVI_MODULE, state);
         session.send(Navigation(RouteStarted(route))).await.unwrap();
@@ -579,7 +593,8 @@ async fn tts_reselects_the_rate_after_idle_without_interrupting_hud_guidance() {
 
 #[tokio::test(start_paused = true)]
 async fn honda_ch4_followup_reuses_navi_and_releases_before_listening() {
-    replay("20772104", |mut hu, session, _| async move {
+    replay("20772104", |mut hu, session, host| async move {
+        host.audio.lock().unwrap().assistant = Some(openlife_md::AssistantMode::TtsHalfDuplex);
         let issue = |cmd| session.try_send(Assistant(cmd)).unwrap();
         let data = || Data {
             timestamp_ms: 0,
