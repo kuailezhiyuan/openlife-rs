@@ -646,3 +646,27 @@ fn formats_trace_and_usb_logs_for_live_console() {
     };
     assert!(trace_log_json(&video_rx).is_none());
 }
+
+#[test]
+fn live_log_filters_touch_streams_but_keeps_discrete_controls() {
+    for (service_type, frequent) in [
+        (TOUCH_ACTION, true),
+        (TOUCH_ACTION_MOVE, true),
+        (TOUCH_MULTI, true),
+        (TOUCH_POINTER_DOWN, true),
+        (TOUCH_HARD_KEY, false),
+        (TOUCH_SINGLE_CLICK, false),
+        (TOUCH_LONG_PRESS, false),
+    ] {
+        let entry = TraceEntry {
+            direction: TraceDirection::Tx,
+            at_us: 100,
+            channel: 6,
+            service_type,
+            timestamp_ms: None,
+            body: vec![],
+        };
+        let (msg, _) = trace_log_json(&entry).unwrap();
+        assert_eq!(msg["log"]["frequent"], frequent, "{service_type:#x}");
+    }
+}

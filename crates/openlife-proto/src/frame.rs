@@ -23,7 +23,7 @@ use std::io;
 use tokio::io::{AsyncRead, AsyncReadExt};
 
 mod outer;
-pub use outer::{outer_head, read_chunk, write_chunk};
+pub use outer::{outer_head, parse_outer_head, read_chunk, write_chunk};
 
 /// Which of the multiplexed channels a chunk belongs to. They are all
 /// carried on one bulk pipe; this is the only thing that tells them apart.

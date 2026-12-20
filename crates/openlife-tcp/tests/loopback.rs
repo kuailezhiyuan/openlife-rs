@@ -355,3 +355,42 @@ async fn staged_connect_waits_for_delayed_video_and_secondary_ports() {
     let (_cmd, _rest) = server.await.unwrap();
     drop(conn);
 }
+
+#[tokio::test]
+async fn staged_connect_retries_delayed_cmd_and_media_ports() {
+    let mut deferred_addrs = [SocketAddr::new(LOCAL, 0); 7];
+    for slot in &mut deferred_addrs {
+        let probe = TcpListener::bind((LOCAL, 0)).await.unwrap();
+        *slot = probe.local_addr().unwrap();
+        drop(probe);
+    }
+
+    let server = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let cmd_listener = TcpListener::bind(deferred_addrs[0]).await.unwrap();
+        let (cmd_sock, _) = cmd_listener.accept().await.unwrap();
+
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let mut listeners = Vec::with_capacity(6);
+        for addr in &deferred_addrs[1..] {
+            listeners.push(TcpListener::bind(*addr).await.unwrap());
+        }
+        let mut accepted = Vec::with_capacity(6);
+        for listener in listeners {
+            let (sock, _) = listener.accept().await.unwrap();
+            accepted.push(sock);
+        }
+        (cmd_sock, accepted)
+    });
+
+    let conn = openlife_tcp::connect_staged(
+        deferred_addrs,
+        Duration::from_secs(2),
+        Duration::from_millis(10),
+    )
+    .await
+    .unwrap();
+
+    let (_cmd, _rest) = server.await.unwrap();
+    drop(conn);
+}
