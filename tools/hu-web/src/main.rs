@@ -702,26 +702,7 @@ async fn connect(
                     json!({ "log": { "text": tcp_text, "cls": "log-warn", "frequent": false } }),
                 )
                 .await;
-                let transport = drive_transport(
-                    ws,
-                    &mut ui_log_rx,
-                    None,
-                    openlife_tcp::connect(
-                        openlife_tcp::default_addresses(*ip),
-                        Duration::from_secs(5),
-                    ),
-                )
-                .await?;
-                match transport {
-                    None => {
-                        ws_closed = true;
-                        Ok(())
-                    }
-                    Some(Ok(transport)) => bridge(ws, transport, config, &mut ui_log_rx)
-                        .await
-                        .map_err(|err| (err, None)),
-                    Some(Err(err)) => Err((err.into(), Some(RoundEnd::Transport))),
-                }
+                connect_tcp(ws, &mut ui_log_rx, *ip, config, &mut ws_closed).await
             }
             Target::Discover { .. } => {
                 drop(usb_log_tx);
@@ -751,29 +732,29 @@ async fn connect(
                             json!({ "log": { "text": found_text, "cls": "log-mod", "frequent": false } }),
                         )
                         .await;
-                        let transport = drive_transport(
-                            ws,
-                            &mut ui_log_rx,
-                            None,
-                            openlife_tcp::connect(
-                                openlife_tcp::default_addresses(ip),
-                                Duration::from_secs(5),
-                            ),
-                        )
-                        .await?;
-                        match transport {
-                            None => {
-                                ws_closed = true;
-                                Ok(())
-                            }
-                            Some(Ok(transport)) => bridge(ws, transport, config, &mut ui_log_rx)
-                                .await
-                                .map_err(|err| (err, None)),
-                            Some(Err(err)) => Err((err.into(), Some(RoundEnd::Transport))),
-                        }
+                        connect_tcp(ws, &mut ui_log_rx, ip, config, &mut ws_closed).await
                     }
-                    Some(Ok(Err(err))) => Err((err.into(), Some(RoundEnd::Transport))),
-                    Some(Err(err)) => Err((err, Some(RoundEnd::Transport))),
+                    Some(Ok(Err(err))) => {
+                        let err: anyhow::Error = err.into();
+                        let err_text = format!("[-] UDP 7999 局域网发现失败: {err:#}");
+                        eprintln!("{err_text}");
+                        send_ui_log(
+                            ws,
+                            json!({ "log": { "text": err_text, "cls": "log-err", "frequent": false } }),
+                        )
+                        .await;
+                        Err((err, Some(RoundEnd::Transport)))
+                    }
+                    Some(Err(err)) => {
+                        let err_text = format!("[-] UDP 7999 局域网发现失败: {err:#}");
+                        eprintln!("{err_text}");
+                        send_ui_log(
+                            ws,
+                            json!({ "log": { "text": err_text, "cls": "log-err", "frequent": false } }),
+                        )
+                        .await;
+                        Err((err, Some(RoundEnd::Transport)))
+                    }
                 }
             }
         };
@@ -824,6 +805,59 @@ async fn connect(
                     return Err(err);
                 }
             }
+        }
+    }
+}
+
+async fn connect_tcp(
+    ws: &mut WebSocket,
+    ui_log_rx: &mut mpsc::UnboundedReceiver<Value>,
+    ip: IpAddr,
+    config: Config,
+    ws_closed: &mut bool,
+) -> std::result::Result<(), (anyhow::Error, Option<RoundEnd>)> {
+    let transport = match drive_transport(
+        ws,
+        ui_log_rx,
+        None,
+        openlife_tcp::connect_staged(
+            openlife_tcp::default_addresses(ip),
+            Duration::from_secs(5),
+            Duration::from_millis(100),
+        ),
+    )
+    .await
+    {
+        Ok(t) => t,
+        Err(err) => return Err((err, Some(RoundEnd::Transport))),
+    };
+    match transport {
+        None => {
+            *ws_closed = true;
+            Ok(())
+        }
+        Some(Ok(transport)) => {
+            let ready_text = format!("[+] TCP 7 通道已连接 ({ip})，启动协议握手状态机...");
+            eprintln!("{ready_text}");
+            send_ui_log(
+                ws,
+                json!({ "log": { "text": ready_text, "cls": "log-mod", "frequent": false } }),
+            )
+            .await;
+            bridge(ws, transport, config, ui_log_rx)
+                .await
+                .map_err(|err| (err, None))
+        }
+        Some(Err(err)) => {
+            let err: anyhow::Error = err.into();
+            let err_text = format!("[-] TCP 连接建立失败 ({ip}): {err:#}");
+            eprintln!("{err_text}");
+            send_ui_log(
+                ws,
+                json!({ "log": { "text": err_text, "cls": "log-err", "frequent": false } }),
+            )
+            .await;
+            Err((err, Some(RoundEnd::Transport)))
         }
     }
 }
@@ -902,6 +936,23 @@ fn usb_log_json(log: &UsbLog) -> (Value, String) {
     )
 }
 
+fn is_frequent_log(service: u32) -> bool {
+    matches!(
+        service,
+        MEDIA_PROGRESS_BAR
+            | VIDEO_HEARTBEAT
+            | TOUCH_ACTION
+            | TOUCH_ACTION_BEGIN
+            | TOUCH_ACTION_DOWN
+            | TOUCH_ACTION_MOVE
+            | TOUCH_ACTION_UP
+            | TOUCH_POINTER_DOWN
+            | TOUCH_POINTER_UP
+            | TOUCH_OTHER_POINTER_UP
+            | TOUCH_MULTI
+    )
+}
+
 fn trace_log_json(entry: &TraceEntry) -> Option<(Value, String)> {
     if matches!(
         entry.service_type,
@@ -920,7 +971,7 @@ fn trace_log_json(entry: &TraceEntry) -> Option<(Value, String)> {
         TraceDirection::Tx => "log-tx",
         TraceDirection::Rx => "log-rx",
     };
-    let frequent = entry.service_type == MEDIA_PROGRESS_BAR;
+    let frequent = is_frequent_log(entry.service_type);
 
     let text = match entry.service_type {
         HU_PROTOCOL_VERSION => {
@@ -1284,7 +1335,7 @@ fn encode_base64(bytes: &[u8]) -> String {
 fn control_event_json(msg: &openlife_proto::Message) -> Value {
     let service_id = format!("{:#010x}", msg.service_type);
     let service = timeline::service_label(msg.service_type);
-    let frequent = matches!(msg.service_type, MEDIA_PROGRESS_BAR | VIDEO_HEARTBEAT);
+    let frequent = is_frequent_log(msg.service_type);
 
     let mut summary = service.clone();
     let mut hud = None;

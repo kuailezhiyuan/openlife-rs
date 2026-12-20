@@ -145,9 +145,10 @@ async fn dial_with_retry(
     }
 }
 
-/// Connect `CMD` first, run `on_cmd` (for example to exchange protocol version),
-/// then dial `VIDEO` and the remaining five channels with retry on
-/// `ConnectionRefused` until `connect_timeout` expires.
+/// Connect `CMD` first (retrying `ConnectionRefused` while the peer starts
+/// listening), run `on_cmd` (for example to exchange protocol version), then dial
+/// `VIDEO` and the remaining five channels with retry on `ConnectionRefused`
+/// until `connect_timeout` expires.
 pub async fn connect_cmd_then<F, Fut>(
     addrs: [SocketAddr; 7],
     connect_timeout: Duration,
@@ -159,9 +160,7 @@ where
     Fut: std::future::Future<Output = io::Result<TcpStream>>,
 {
     timeout(connect_timeout, async {
-        let cmd = TcpStream::connect(addrs[0])
-            .await
-            .map_err(|e| channel_error("connect", 1, e))?;
+        let cmd = dial_with_retry(addrs[0], 1, retry_interval).await?;
         cmd.set_nodelay(true)?;
         let cmd = on_cmd(cmd).await?;
         let video = dial_with_retry(addrs[1], 2, retry_interval).await?;
