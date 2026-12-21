@@ -73,10 +73,11 @@ The decoder does not infer contacts or synthesize gestures.
 Override `Delegate::state_changed(SessionState)` to observe synchronous changes
 to `video_active`, `microphone_active`, and `prompt_active`, and
 `Delegate::voice_released()` to be notified after local VR release writes
-complete (including `VR_STOP` after `VR=0` for half-duplex Ch5 playback). A
-single assistant turn can fire `voice_released()` more than once when capture
-and playback release separately; use `Delegate::assistant_changed(None)` for
-turn completion.
+complete (including `VR_STOP` + `VR_AUDIO_INTERRUPT` after the 2 s `VR=0` delay
+on normal half-duplex Ch5 playback end, or immediate `VR_STOP` on `End`,
+re-listen, or preemption). A single assistant turn can fire `voice_released()`
+more than once when capture and playback release separately; use
+`Delegate::assistant_changed(None)` for turn completion.
 
 Override `SessionBehavior::subscriptions` to opt into navigation (module 0) or
 media metadata (module 2) at connection start—before `HU_STATISTIC_INFO` arrives.
@@ -125,8 +126,9 @@ identification). Custom behaviors can:
 
 Keep the `SessionHandle` passed to `Delegate::connected`. Navigation
 (`HostCommand::Navigation`), assistant (`HostCommand::Assistant`), standalone
-microphone (`HostCommand::Microphone(bool)`), and call (`HostCommand::Call`)
-commands share one bounded FIFO (capacity 8) and are exported by `openlife_md`.
+microphone (`HostCommand::Microphone(bool)`), call (`HostCommand::Call`), and
+phone state (`HostCommand::PhoneState(PhoneState)`) share one bounded FIFO
+(capacity 8) and are exported by `openlife_md`.
 Use `try_send` in callbacks and `send().await` outside the session loop.
 Success means the command was queued. These commands wait until the initial
 module list has been sent.
@@ -157,14 +159,18 @@ Starting with `microphone: false` does not claim VR ahead of time.
   (`MIC_END → VR=0`). Only the first valid PCM packet opens Ch5
   (`VR=1 → VR_INIT → VR_DATA`, with no extra `MIC_END` on a direct reply) and
   sets `reply_active` after the write completes. Empty replies send neither
-  `VR_INIT` nor `VR_STOP`. On normal reply end or when switching back to
-  listening, playback releases with `VR=0 → VR_STOP` before firing
-  `voice_released` (call preemption still stops playback before releasing VR).
+  `VR_INIT` nor `VR_STOP`. On a normal `ReplyEnded` or `Finish` after PCM was
+  played, Ch5 sends `VR=0`, waits 2 s, then sends `VR_STOP` and
+  `VR_AUDIO_INTERRUPT` before firing `voice_released`. On a consecutive reply,
+  the first PCM packet sends `VR=1 → VR_STOP → VR_INIT → VR_DATA`. Hard `End`,
+  switching back to listening, and preemption send `VR_STOP` immediately instead
+  of waiting. `TtsHalfDuplex` (Ch4) and `VrFullDuplex` are unchanged. This
+  sequence follows Xiaomi CarWith captures and awaits in-car verification.
 - Use `ReplyEnded` between segments and `Finish` after the final segment.
   OpenLife keeps an open Ch4 player for 1500 ms. Without an open player,
   teardown starts immediately. Use `End` to cancel immediately.
 - After `Finish`, send `Start { microphone }` to listen or continue with
-  `Reply` / `ReplyAt` and `Data`. A same-rate reply can reuse the player.
+  `Reply` / `ReplyAt` and `Data`. A same-rate Ch4 reply can reuse the player.
   Navigation, recording and non-muted calls can interrupt the hold.
   Submit new navigation audio only after `Finish` enters the session FIFO.
 - `Delegate::assistant_changed` reports the turn's frozen mode and locally
@@ -254,6 +260,17 @@ The host sends `CallCommand::Microphone`, `CallCommand::Pcm` and `CallCommand::E
 `call_changed(None)` fires after final local teardown writes complete.
 Clear call state in `Delegate::session(false)` as well, since a disconnect can interrupt pending writes.
 Non-muted calls take over ordinary media, prompt and voice audio, so wait for `call_changed(None)` before reopening normal streams.
+
+Even when all audio goes over Bluetooth HFP, report call start with
+`session.try_send(HostCommand::PhoneState(PhoneState::Active))` and hangup with
+`session.try_send(HostCommand::PhoneState(PhoneState::Idle))`. A transition from `Active` to `Idle` waits for any managed call
+audio to finish. If VR is free, MD reports Ch1 `VR=0` three times, then once
+more 2 s after the third local write completes. This never starts microphone
+capture. Duplicate `Idle` reports have no effect. New VR activity or a call
+cancels the repeat. When switching phones or when a phone leaves, send
+`HostCommand::PhoneState(PhoneState::Reset)` to clear its state without reporting a hangup (retry on a
+full FIFO before switching sources). Active calls block native acquisition. This
+recovery policy awaits in-car verification.
 
 ```rust
 let start = CallCommand::Start {

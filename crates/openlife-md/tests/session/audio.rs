@@ -2,6 +2,7 @@ mod assistant;
 mod calls;
 mod independent;
 mod native;
+mod vr;
 
 use super::*;
 use crate::{
@@ -255,7 +256,11 @@ async fn half_duplex_capture_releases_before_reply_and_waits_for_pcm() {
                     car.expect(MODULE_STATUS).await.body,
                     proto::module_status(proto::VR_MODULE, proto::MODULE_IDLE)
                 );
+                let idle = Instant::now();
+                car.expect_silence(Duration::from_millis(1900)).await;
                 car.expect(VR_STOP).await;
+                assert_eq!(idle.elapsed(), Duration::from_secs(2));
+                car.expect(VR_AUDIO_INTERRUPT).await;
             } else {
                 car.expect(NAVI_TTS_END).await;
                 car.expect(MODULE_STATUS).await;

@@ -1,5 +1,5 @@
 use super::*;
-use openlife_md::{AssistantCommand::*, HostCommand::Assistant, InputEvent};
+use openlife_md::{AssistantCommand::*, HostCommand::Assistant, InputEvent, PhoneState};
 use tokio::time::advance;
 
 async fn mic_block(hu: &mut DuplexStream, bytes: &[u8]) {
@@ -206,6 +206,44 @@ async fn vr_reply(hu: &mut DuplexStream) {
 async fn vr_finish(hu: &mut DuplexStream) {
     status(hu, 0).await;
     assert!(expect(hu, VR_STOP).await.is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn honda_wake_after_hangup_cancels_the_idle_retry_when_vr_starts() {
+    replay("20772104", |mut hu, session, host| async move {
+        session
+            .send(HostCommand::PhoneState(PhoneState::Active))
+            .await
+            .unwrap();
+        session
+            .send(HostCommand::PhoneState(PhoneState::Idle))
+            .await
+            .unwrap();
+        for _ in 0..3 {
+            status(&mut hu, 0).await;
+        }
+        advance(Duration::from_millis(600)).await;
+        send(&mut hu, TOUCH_HARD_KEY, &[8, 0x21]).await;
+        sync_input(&mut hu).await;
+        assert_eq!(*host.presses.lock().unwrap(), [Command::Siri]);
+
+        for cmd in [Start { microphone: false }, Reply, sample()] {
+            session.try_send(Assistant(cmd)).unwrap();
+        }
+        vr_reply(&mut hu).await;
+        expect(&mut hu, VR_DATA).await;
+        advance(Duration::from_millis(1500)).await;
+        sync_input(&mut hu).await;
+        session.try_send(Assistant(Finish)).unwrap();
+        status(&mut hu, 0).await;
+        let idle = tokio::time::Instant::now();
+        expect(&mut hu, VR_STOP).await;
+        assert_eq!(idle.elapsed(), Duration::from_secs(2));
+        expect(&mut hu, VR_AUDIO_INTERRUPT).await;
+        sync_input(&mut hu).await;
+        assert_eq!(*host.releases.lock().unwrap(), 1);
+    })
+    .await;
 }
 
 #[tokio::test(start_paused = true)]

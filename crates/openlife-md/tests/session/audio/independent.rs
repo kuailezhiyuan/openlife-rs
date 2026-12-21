@@ -760,7 +760,7 @@ async fn queued_finish_separates_old_and_new_navigation_during_module_write() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn idle_first_release_waits_for_stop_confirmation_before_next_turn() {
+async fn resuming_capture_during_finish_waits_for_stop_without_closing_the_turn() {
     let host = &Host::with_assistant_mode(AssistantMode::VrHalfDuplex);
     let (tx, mut gates) = mpsc::channel(1);
     host.connect_with(
@@ -795,7 +795,7 @@ async fn idle_first_release_waits_for_stop_confirmation_before_next_turn() {
                 car.expect(id).await;
             }
             assert_eq!(*host.releases.lock().unwrap(), 1);
-            assert!(host.turns.lock().unwrap().contains(&None));
+            assert!(!host.turns.lock().unwrap().contains(&None));
             gates.recv().await.unwrap().send(Ok(())).unwrap();
             car.expect(MODULE_STATUS).await;
             gates.recv().await.unwrap().send(Ok(())).unwrap();

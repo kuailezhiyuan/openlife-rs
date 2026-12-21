@@ -143,8 +143,8 @@ pub trait Delegate: Send + Sync {
     /// last release write. On disconnect clear state in session(false).
     fn assistant_changed(&self, _state: Option<crate::AssistantState>) {}
 
-    /// Called after local VR release writes complete, including VR_STOP after
-    /// VR_IDLE for half-duplex Ch5 playback. A single assistant turn can
+    /// Called after local VR release writes complete, including VR_AUDIO_INTERRUPT
+    /// after natural half-duplex Ch5 playback. A single assistant turn can
     /// release capture and playback separately. See assistant_changed for turn end.
     fn voice_released(&self) {}
 

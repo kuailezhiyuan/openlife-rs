@@ -4,6 +4,7 @@ use super::voice::{AssistantCommand, VrStatus::*};
 use super::Prompt;
 use crate::{frame, CallMode};
 use std::collections::VecDeque;
+use tokio::time::Instant;
 
 use AssistantCommand::*;
 use AssistantMode::*;
@@ -48,6 +49,8 @@ pub(super) struct Turn {
     listening: bool,
     pub(super) finishing: bool,
     playback: Playback,
+    // The previous player can drain while the next segment awaits its first PCM.
+    pub(super) vr_stop_at: Option<Instant>,
 }
 
 impl Turn {
@@ -57,7 +60,14 @@ impl Turn {
             listening: false,
             finishing: false,
             playback: Playback::Idle,
+            vr_stop_at: None,
         }
+    }
+
+    pub fn has_tail(&self, tts_playing: bool) -> bool {
+        tts_playing
+            || self.vr_stop_at.is_some()
+            || (self.mode == VrHalfDuplex && self.playback == Playback::Vr)
     }
 
     pub fn tts_rate(&self) -> Option<u32> {
@@ -94,7 +104,12 @@ impl Turn {
         let command = match command {
             Start { microphone } if self.finishing => {
                 self.finishing = false;
-                Microphone(microphone)
+                if !microphone {
+                    // The host needs the frozen mode even when playback is unchanged.
+                    steps.push_back(AssistantChanged(Some(before)));
+                    return;
+                }
+                Microphone(true)
             }
             other => other,
         };
@@ -138,6 +153,7 @@ impl Turn {
             }
             Reply if mode == VrHalfDuplex && self.playback == Playback::Idle => {
                 self.stop_listening(steps);
+                self.finishing = false;
                 self.playback = Playback::AwaitingVrPcm;
             }
             Reply if mode == VrFullDuplex && self.playback == Playback::Idle => {
@@ -178,6 +194,13 @@ impl Turn {
                 }
                 steps.push_back(VrData { timestamp_ms, data });
             }
+            ReplyEnded | Finish if mode == VrHalfDuplex => {
+                self.finishing |= command == Finish;
+                if self.playback == Playback::Vr {
+                    steps.extend([ReportVrModule(Idle), HoldVr]);
+                }
+                self.playback = Playback::Idle;
+            }
             ReplyEnded | Finish if mode == TtsHalfDuplex => {
                 let rate = self.tts_rate();
                 self.playback = Playback::Idle;
@@ -202,6 +225,9 @@ impl Turn {
         if !vr_running {
             steps.push_back(ReportVrModule(Running));
         }
+        if self.vr_stop_at.take().is_some() {
+            steps.push_back(VrStop);
+        }
         steps.push_back(VrInit {
             rate: 16_000,
             channels: 1,
@@ -222,6 +248,8 @@ impl Turn {
     fn stop_reply(&mut self, playing: bool, steps: &mut VecDeque<AudioStep>) {
         if playing {
             steps.push_back(TtsEnd);
+        } else if self.vr_stop_at.take().is_some() {
+            steps.extend([VrStop, VoiceReleased]);
         } else if self.playback == Playback::Vr {
             if self.mode == VrHalfDuplex {
                 steps.extend([ReportVrModule(Idle), VrStop, VoiceReleased]);

@@ -616,6 +616,37 @@ async fn finish_tts_reply(car: &mut Car, session: &SessionHandle) {
 }
 
 #[tokio::test(start_paused = true)]
+async fn resuming_a_held_tts_reply_reports_the_still_active_player() {
+    let host = &Host::with_assistant_mode(TtsHalfDuplex);
+    host.connect(65536, |mut car, session, _| async move {
+        car.introduce("20062100").await;
+        finish_tts_reply(&mut car, &session).await;
+        car.expect_silence(Duration::from_millis(100)).await;
+        let count = host.turns.lock().unwrap().len();
+        session
+            .send(Assistant(Start { microphone: false }))
+            .await
+            .unwrap();
+        car.expect_silence(Duration::from_millis(1)).await;
+        let playing = Some(AssistantState {
+            mode: TtsHalfDuplex,
+            microphone_active: false,
+            reply_active: true,
+        });
+        assert_eq!(&host.turns.lock().unwrap()[count..], &[playing]);
+        session.send(Assistant(Reply)).await.unwrap();
+        session.send(Assistant(pcm())).await.unwrap();
+        car.expect(NAVI_TTS_DATA).await;
+        car.expect_silence(Duration::from_millis(1)).await;
+        assert!(host.turns.lock().unwrap()[count..]
+            .iter()
+            .all(|s| *s == playing));
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
 async fn finish_allows_pcm_to_resume_until_expiry_then_requires_a_fresh_player() {
     let host = &Host::with_assistant_mode(TtsHalfDuplex);
     host.connect(65536, |mut car, session, _| async move {
