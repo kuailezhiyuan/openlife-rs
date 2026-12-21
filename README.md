@@ -133,9 +133,10 @@ module list has been sent.
 
 Every assistant turn begins with an explicit
 `HostCommand::Assistant(AssistantCommand::Start { microphone })`, which freezes
-the `AudioProfile` returned by `SessionBehavior::audio_profile()` (default
-`TtsHalfDuplex` on both the generic and built-in profiles) for the duration of
-that turn. Starting with `microphone: false` does not claim VR ahead of time.
+the `AudioProfile` returned by `SessionBehavior::audio_profile()` for that turn.
+Honda `20772104` defaults to `VrHalfDuplex` (Ch5). The generic profile and
+Honda baseline default to `TtsHalfDuplex` (Ch4).
+Starting with `microphone: false` does not claim VR ahead of time.
 
 - `Microphone(bool)` sets capture demand within the active turn.
   In `TtsHalfDuplex` and `VrHalfDuplex`, requesting capture sends
@@ -144,14 +145,14 @@ that turn. Starting with `microphone: false` does not claim VR ahead of time.
   `VrFullDuplex` controls both directions independently at the protocol level,
   without guaranteeing real-device full duplex (the head unit may still mute
   playback while recording).
-- In `TtsHalfDuplex` (default), `Reply` selects 16 kHz mono PCM16LE and
+- In `TtsHalfDuplex`, `Reply` selects 16 kHz mono PCM16LE and
   `ReplyAt { rate }` selects another sample rate for a segment. Send
   `Data { timestamp_ms, data }` with timestamps relative to the reply. The first
   PCM packet ensures `NAVI=1` before opening Ch4 (sharing `NAVI` with an active
   route without releasing route ownership). During a segment, 700 ms of silence
   after the last confirmed write closes the player. More data reopens it at the
   same rate unless the host first sends a new `ReplyAt` or `Reply` (16 kHz).
-- In `VrHalfDuplex` (selectable via `with_audio_config`), `Reply` selects
+- In `VrHalfDuplex`, `Reply` selects
   16 kHz mono PCM16LE and immediately closes and releases an active microphone
   (`MIC_END → VR=0`). Only the first valid PCM packet opens Ch5
   (`VR=1 → VR_INIT → VR_DATA`, with no extra `MIC_END` on a direct reply) and
