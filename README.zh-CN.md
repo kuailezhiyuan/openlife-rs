@@ -161,7 +161,7 @@ impl Delegate for AppHost {
     }
 
     fn voice_released(&self) {
-        // 本地 VR 释放写入完成后触发（含 Ch5 半双工 VR=0 → VR_STOP；单轮助手可能触发多次）
+        // 本地 VR 释放写入完成后触发（含 Ch5 半双工延迟或立即 VR_STOP 收尾；单轮助手可能触发多次）
     }
 }
 
@@ -228,17 +228,19 @@ async fn run_example() -> anyhow::Result<()> {
    - `media = true`：响应模块 `2` 查询，并在首次 `START` 前保持静默、仅在激活期间下发歌曲与进度。
    - 通用和本田在路线结束或换源时，若箭头已显示且仍订阅，先发 `action=3, next_turn=24` 撤下箭头，随即发 `NAVI=0`。Ch4 继续播完。
 2. **控制队列与媒体队列**
-   - `SessionHandle` 的 FIFO 容量为 8。`HostCommand::Navigation`、`Assistant`、`Microphone` 和 `Call` 在 `MD_INFO` 和初始模块列表发出后按序执行。发送成功仅表示入队。
+   - `SessionHandle` 的 FIFO 容量为 8。`HostCommand::Navigation`、`Assistant`、`Microphone`、`Call` 与 `PhoneState`（`openlife_md::{HostCommand, PhoneState}`）共用该队列，通过 `send` / `try_send` 发送，在 `MD_INFO` 和初始模块列表发出后按序执行。发送成功仅表示入队。
    - **`Outlet::sink()`**：用于推入高频媒体与状态流——`video`/`submit_video`（默认 8 帧，优先保留关键帧）、`media`（28 帧 + 2 个控制预留槽，防止 `Format`/`Ended` 被满队列 PCM 挤掉）、`navi`（8 帧 + 2 个控制预留槽，支持通过 `Navi::Format` 切换采样率，最后一帧 PCM 本地写入确认或收到 `Navi::Ended` 后保留播放器 `1500 ms`，同格式续播复用播放器，切换格式、助手启动和非静音通话可立即打断）、`playing`（8 帧，封面限制 `MAX_ARTWORK` = 30 KiB）以及 `stream(bool)`（切换视频源时清理待发帧并推进代次）。
 3. **语音与通话控制**由宿主发送意图，OpenLife 负责通道写序。回调仅表示本地写入完成，不承诺真机全双工，车机实际放音行为仍以实测为准。
    - 助手与非静音通话在开始时从 `SessionBehavior::audio_profile()` 读取并冻结本轮/本通配置（通用和本田基线默认 Ch4 `TtsHalfDuplex`，本田 `20772104` 默认 Ch5 `VrHalfDuplex`，通话均默认 `CallMode::DownlinkOnly`）；`ProfileBehavior` 可通过 `.with_audio_config(|audio| ...)` 闭包手动切换助手模式（如 `VrHalfDuplex` / `VrFullDuplex`）或通话模式，仅作用于后续新轮次或新通话，不影响进行中的会话。
    - 用 `HostCommand::Assistant` 发送 `Start { microphone }` 开启一轮（`microphone: false` 时不提前占用 VR），随后用 `Microphone(bool)` 控制收音。用 `Reply`（16 kHz 单声道 PCM16LE）或 `TtsHalfDuplex` 下的 `ReplyAt { rate }` 指定回复格式，再发送 `Data { timestamp_ms, data }`。两种半双工模式下，实际请求收音按 `MIC_START → VR=1`，关麦按 `MIC_END → VR=0` 并释放；回复前关麦，恢复收音前停止回复。`VrFullDuplex` 允许独立控制录放，车机仍可能在录音时静音。
    - `TtsHalfDuplex` 下，Ch4 在收到首包 PCM 时先确保 `NAVI=1` 再开启播放（与活动导航路线共享 `NAVI`，不误关路线状态）。段内最后一帧本地写入确认后静默 700 ms，播放器自动关闭；后续数据可按原采样率重开，也可先用 `ReplyAt` 换采样率或用 `Reply` 恢复 16 kHz。
-   - `VrHalfDuplex` 下，收到 `Reply` 即关闭并释放已开启的麦克风，首包有效 PCM 到达才按 `VR=1 → VR_INIT → VR_DATA` 开启 Ch5（直接回复无多余 `MIC_END`），首包写完后才报告 `reply_active=true`；空回复不发 `VR_INIT` 或 `VR_STOP`。正常结束或直接切回收音时先发 `VR=0 → VR_STOP` 再触发 `voice_released`（通话打断仍优先发 `VR_STOP` 再释放）。
+   - `VrHalfDuplex` 下，收到 `Reply` 即关闭并释放已开启的麦克风，首包有效 PCM 到达才按 `VR=1 → VR_INIT → VR_DATA` 开启 Ch5（直接回复无多余 `MIC_END`），首包写完后才报告 `reply_active=true`；空回复不发 `VR_INIT` 或 `VR_STOP`。正常 `ReplyEnded` / `Finish` 若已播过 PCM，则先发 `VR=0`，2 秒后再发 `VR_STOP` + `VR_AUDIO_INTERRUPT` 并触发 `voice_released`；连续回复首包 PCM 按 `VR=1 → VR_STOP → VR_INIT → VR_DATA` 发送；硬 `End`、切回收音或抢占立即发 `VR_STOP`。Ch4 `TtsHalfDuplex` 与 `VrFullDuplex` 不变（该 Ch5 策略受小米对照启发，尚未实车验证）。
    - 中间段结束发 `ReplyEnded`，末段自然结束发 `Finish`。OpenLife 会将已打开的 Ch4 播放器保留 1500 ms，没有播放器则立即收尾。要立即取消可发 `End`。收尾写入完成后通过 `assistant_changed(None)` 通知宿主。
-   - `Finish` 入队后即可投递新导航。若要再次收音或回复，发 `Start { microphone }`，再按需发 `Reply` 或 `ReplyAt` 和 `Data`。同采样率的回复可以复用播放器。导航、录音和非静音通话都能打断等待。
+   - `Finish` 入队后即可投递新导航。若要再次收音或回复，发 `Start { microphone }`，再按需发 `Reply` 或 `ReplyAt` 和 `Data`。同采样率的 Ch4 回复可以复用播放器。导航、录音和非静音通话都能打断等待。
    - 独立录音用 `HostCommand::Microphone(bool)`，可与普通导航播报共用，状态通过 `Delegate::state_changed` 和 `Delegate::voice_released` 通知。
    - 通话通过 `HostCommand::Call(CallCommand::Start { microphone, muted })` 启动：`muted = true` 进入 `CallMode::Muted` 且不打断当前音频归属（如蓝牙通话）；`muted = false` 冻结 `audio_profile().call`（默认 `DownlinkOnly`），随后用 `CallCommand::Microphone`、`Pcm`（按 `CallMode::playback_format()`）、`End` 驱动。
+   - 即使通话全程走蓝牙 HFP，也可用 `session.try_send(HostCommand::PhoneState(PhoneState::Active))` 上报通话开始，挂断时将 `Active` 换成 `Idle`。仅在 `Active` 转为 `Idle` 且通话音频已释放、VR 空闲时，连发三次 Ch1 `VR=0`。第三次本地写完 2 秒后补发一次。新通话或 VR 占用会取消补发。整个过程不开麦，效果待实车验证。
+   - 电话活跃时会阻止原生会话接管。换手机或手机断开时发送 `HostCommand::PhoneState(PhoneState::Reset)` 清除旧状态与待补发消息，不触发挂断恢复；队列满时需重试，完成后再换源。
    - 回调顺序：`Delegate::assistant_changed` 报告显式轮次冻结的模式与本地确认的收放状态；`Delegate::voice_released` 在单轮助手中可能因收音与播报分段释放而触发多次，轮次结束以 `assistant_changed(None)` 为准；`Delegate::call_changed(Some(mode))` 在受理 `Start` 时先于播放写入触发。非静音通话接管助手轮次时，`call_changed(Some(mode))` 先于 `assistant_changed(None)`（后者在助手收尾写入完成后、通话播放 `INIT` 前触发）。通话接管后需等 `call_changed(None)` 再恢复普通音频流，断线时在 `session(false)` 清空状态。
 4. **会话写入优先级调度**：事件循环优先服务控制通道与本地写入完成确认，其次按序推进音频队列与 Ch4 导航播报，最后在 Ch3 音乐与 Ch2 视频之间交替调度，防止大流量视频饿死控制信令或语音播报。
 5. **输入与事件观测**：无论 `SessionBehavior::accept_input` 是否过滤掉某个输入（例如本田的同点重复按下过滤，或通用 `StandardBehavior` 的 Ch1 `VR=1` 唤醒 1500 ms 回声过滤与跨通道 500 ms 语音键去抖），`Delegate::event(Event::Input(...))` 始终能观察到原始报文。

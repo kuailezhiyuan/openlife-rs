@@ -151,8 +151,8 @@ pub(crate) async fn serve(
     let mut modules_armed: Option<Instant> = None;
     let mut plugin_sleep = std::pin::pin!(tokio::time::sleep(Duration::ZERO));
     let mut plugin_armed: Option<Instant> = None;
-    let mut prompt_sleep = std::pin::pin!(tokio::time::sleep(Duration::ZERO));
-    let mut prompt_armed: Option<Instant> = None;
+    let mut audio_sleep = std::pin::pin!(tokio::time::sleep(Duration::ZERO));
+    let mut audio_armed: Option<Instant> = None;
     let mut video_sleep = std::pin::pin!(tokio::time::sleep(Duration::ZERO));
     let mut video_armed: Option<Instant> = None;
 
@@ -184,12 +184,12 @@ pub(crate) async fn serve(
         let write_pending = preparing.is_some() || writing.is_some();
         let managed = preparing.is_none() && session.native.is_none();
         let pending_deadline = write_pending.then_some(write_deadline);
-        let prompt_idle = session.prompt_deadline();
+        let audio_due = session.audio_deadline();
         let modules_due = session.modules_due.as_ref().map(|(at, _)| *at);
         let plugin_deadline = session.behavior.next_deadline().map(Instant::from_std);
         sync_timer(modules_sleep.as_mut(), &mut modules_armed, modules_due);
         sync_timer(plugin_sleep.as_mut(), &mut plugin_armed, plugin_deadline);
-        sync_lazy_timer(prompt_sleep.as_mut(), &mut prompt_armed, prompt_idle);
+        sync_lazy_timer(audio_sleep.as_mut(), &mut audio_armed, audio_due);
         sync_lazy_timer(
             video_sleep.as_mut(),
             &mut video_armed,
@@ -233,9 +233,9 @@ pub(crate) async fn serve(
             }
             // An expired segment must close before a simultaneous ReplyAt
             // can select the next sample rate.
-            _ = &mut prompt_sleep, if prompt_armed.is_some() => {
-                prompt_armed = None;
-                session.prompt_timeout();
+            _ = &mut audio_sleep, if audio_armed.is_some() => {
+                audio_armed = None;
+                session.audio_timeout();
             }
             input = next_pair(
                 recv_incoming(incoming.as_mut(), guards.allow_incoming),

@@ -300,12 +300,26 @@ impl SessionBehavior for StandardBehavior {
     }
 }
 
+/// System phone state, independent of whether call audio uses CarLife or Bluetooth.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PhoneState {
+    /// A call is active on the current phone.
+    Active,
+    /// Only a transition from Active triggers VR recovery.
+    Idle,
+    /// Forget a departing phone and its pending recovery without reporting a hangup.
+    #[default]
+    Reset,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum HostCommand {
     Navigation(HostNavigation),
     /// A non-muted call owns audio until End has been written. Use one producer
     /// for the call and resume ordinary feeds after Delegate::call_changed(None).
     Call(crate::CallCommand),
+    /// Report phone state even when no call PCM reaches this session.
+    PhoneState(PhoneState),
     /// Standalone capture, independent of ordinary navigation prompts.
     Microphone(bool),
     /// An explicit turn owns speech playback and capture until End or call takeover.

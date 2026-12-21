@@ -8,10 +8,11 @@ use tokio::time::Instant;
 impl<W: Sender> Session<'_, W> {
     pub(super) fn send_navi(&mut self, item: Navi) {
         let takeover = self.audio.finishing();
+        let playing = matches!(self.prompt, Prompt::Playing { .. });
         match item {
             Navi::Format { rate, channels } => {
                 if takeover {
-                    self.audio.release(false, true);
+                    self.audio.release(false, playing);
                 } else if self.navi_format != Some((rate, channels)) {
                     self.close_navi();
                 } else {
@@ -31,7 +32,7 @@ impl<W: Sender> Session<'_, W> {
                     return;
                 }
                 if takeover {
-                    self.audio.release(false, true);
+                    self.audio.release(false, playing);
                 }
                 if takeover || matches!(self.prompt, Prompt::Closed) {
                     self.audio.queue.push_back(TtsInit);
@@ -71,7 +72,7 @@ impl<W: Sender> Session<'_, W> {
 
     pub(super) fn prompt_deadline(&self) -> Option<Instant> {
         match self.prompt {
-            Prompt::Playing { deadline, .. } if self.audio_ready() => Some(deadline),
+            Prompt::Playing { deadline, .. } => Some(deadline),
             _ => None,
         }
     }
