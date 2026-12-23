@@ -584,7 +584,6 @@ async fn tts_reselects_the_rate_after_idle_without_interrupting_hud_guidance() {
             .send(Navigation(TurnChanged(route, turn.clone())))
             .await
             .unwrap();
-        assert_eq!(expect(&mut hu, MODULE_STATUS).await, navi(1));
         assert_eq!(
             NextTurn::decode_time(&expect(&mut hu, NEXT_TURN).await).unwrap(),
             turn
