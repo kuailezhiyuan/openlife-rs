@@ -145,45 +145,6 @@ async fn route_exit_reports_idle_on_honda_and_generic_units() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn honda_route_replacement_waits_for_a_new_start_after_zero_to_one() {
-    use HostNavigation::*;
-    replay("20772104", |mut hu, session, _| async move {
-        let nav = |event| session.try_send(HostCommand::Navigation(event)).unwrap();
-        let card = NextTurn {
-            action: 1,
-            next_turn: 7,
-            road_name: "人民路".into(),
-            total_distance: 100,
-            remaining_distance: 80,
-            detail: openlife_md::TurnDetail::TimeSeconds(5),
-        };
-        for route in [RouteId(1), RouteId(2)] {
-            nav(RouteStarted(route));
-            nav(TurnChanged(route, card.clone()));
-            if route == RouteId(2) {
-                assert_eq!(
-                    expect(&mut hu, MODULE_STATUS).await,
-                    proto::module_status(proto::NAVI_MODULE, proto::NAVI_IDLE)
-                );
-            }
-            assert_eq!(
-                expect(&mut hu, MODULE_STATUS).await,
-                proto::module_status(proto::NAVI_MODULE, proto::NAVI_RUNNING)
-            );
-            // The first subscription is still active during the second raise.
-            sync_input(&mut hu).await;
-            send(&mut hu, HU_DATA_SUBSCRIBE_START, &[8, 1, 18, 2, 8, 0]).await;
-            assert_eq!(
-                NextTurn::decode_time(&expect(&mut hu, NEXT_TURN).await).unwrap(),
-                card
-            );
-            sync_input(&mut hu).await;
-        }
-    })
-    .await;
-}
-
-#[tokio::test(start_paused = true)]
 async fn honda_hides_and_releases_navigation_before_the_last_prompt_packet() {
     use openlife_md::{HostNavigation::*, Navi, TurnDetail};
     replay("20772104", |mut hu, session, host| async move {
@@ -207,6 +168,13 @@ async fn honda_hides_and_releases_navigation_before_the_last_prompt_packet() {
                     detail: TurnDetail::TimeSeconds(5),
                 },
             ));
+            if action == 1 {
+                assert_eq!(
+                    expect(&mut hu, MODULE_STATUS).await,
+                    proto::module_status(proto::NAVI_MODULE, proto::NAVI_RUNNING)
+                );
+                send(&mut hu, HU_DATA_SUBSCRIBE_START, &[8, 1, 18, 2, 8, 0]).await;
+            }
             let card = NextTurn::decode_time(&expect(&mut hu, NEXT_TURN).await).unwrap();
             assert_eq!(card.action, action);
             assert_eq!(card.road_name, road);

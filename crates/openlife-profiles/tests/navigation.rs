@@ -67,7 +67,7 @@ fn route_end_cancels_pending_distance_and_cannot_replay_after_resubscription() {
     for end in [Host(RouteEnded(ROUTE)), Host(SourceChanged)] {
         let mut b = ready(now);
         b.on_event(now, change(400));
-        let idle = now + Duration::from_secs(2);
+        let idle = now + Duration::from_secs(10);
         b.on_event(idle, change(200));
         assert!(b.on_event(idle, change(190)).is_empty());
         let due = b.next_deadline().unwrap();
@@ -114,8 +114,12 @@ fn fit_cluster_text_only_for_honda_show_and_update() {
     .enumerate()
     {
         let event = Host(TurnChanged(ROUTE, turn(1, 100, source)));
+        let mut actions = b.on_event(now, event);
+        if index == 0 {
+            assert_eq!(actions.remove(0), SetNaviModule(Running));
+        }
         assert_eq!(
-            b.on_event(now, event),
+            actions,
             [SendNextTurn(turn(
                 if index == 0 { 1 } else { 2 },
                 100,
@@ -148,7 +152,7 @@ fn combine_latest_distance_with_video_tick_and_never_delay_a_new_turn() {
     let start = now + Duration::from_secs(1);
     assert_eq!(
         b.on_event(start, change(100)),
-        [SendNextTurn(turn(1, 100, "人民路"))]
+        [SetNaviModule(Running), SendNextTurn(turn(1, 100, "人民路"))]
     );
     for distance in [97, 80, 75] {
         assert!(b
@@ -176,8 +180,9 @@ fn stop_suppresses_refresh_and_start_replays_only_the_latest_valid_card() {
     let mut b = ready(now);
     assert_eq!(
         b.on_event(now, change(400)),
-        [SendNextTurn(turn(1, 400, "人民路"))]
+        [SetNaviModule(Running), SendNextTurn(turn(1, 400, "人民路"))]
     );
+    assert!(b.on_event(now, TbtSubscription(true)).is_empty());
     assert!(b.on_event(now, TbtSubscription(false)).is_empty());
     assert!(b.on_event(now, change(320)).is_empty());
     assert!(b.on_event(now, change(300)).is_empty());
@@ -188,13 +193,14 @@ fn stop_suppresses_refresh_and_start_replays_only_the_latest_valid_card() {
         b.on_event(later, TbtSubscription(true)),
         [SendNextTurn(turn(1, 300, "人民路"))]
     );
+    assert!(b.on_event(later, TbtSubscription(true)).is_empty());
     assert!(b.on_event(later + Duration::from_secs(2), TICK).is_empty());
 }
 
 #[test]
 fn pending_turn_cancels_distance_without_hiding_or_replaying() {
     let now = Instant::now();
-    let later = now + Duration::from_secs(2);
+    let later = now + Duration::from_secs(20);
     for stop in [false, true] {
         let mut b = ready(now);
         b.on_event(now, change(400));
@@ -319,7 +325,7 @@ fn late_honda_identification_keeps_a_valid_subscription_and_never_drops_navi() {
             .is_empty());
         assert_eq!(
             b.on_event(now, change(180)),
-            [SendNextTurn(turn(1, 180, "人民路"))]
+            [SetNaviModule(Running), SendNextTurn(turn(1, 180, "人民路"))]
         );
     }
 }
@@ -354,103 +360,26 @@ fn only_route_end_stops_shared_navi_regardless_of_prompt_order() {
 }
 
 #[test]
-fn honda_waits_for_start_and_shows_the_latest_distance_without_rearming() {
+fn a_valid_subscription_needs_no_second_start_and_ignores_echoes() {
     let now = Instant::now();
     let mut b = subscribed(now);
     assert_eq!(
         b.on_event(now, Host(RouteStarted(ROUTE))),
         [SetNaviModule(Running)]
     );
-    assert!(b.on_event(now, change(540)).is_empty());
-    let later = now + Duration::from_millis(500);
-    assert!(b.on_event(later, change(530)).is_empty());
-    assert_eq!(b.next_deadline(), None);
-    for _ in 0..2 {
-        assert_eq!(
-            b.on_event(later, TbtSubscription(true)),
-            [SendNextTurn(turn(1, 530, "人民路"))]
-        );
+    assert_eq!(
+        b.on_event(now, change(400)),
+        [SetNaviModule(Running), SendNextTurn(turn(1, 400, "人民路"))]
+    );
+    for event in [
+        TbtSubscription(true),
+        Host(RouteStarted(ROUTE)),
+        ChannelId(Some("20772104".into())),
+        TbtSubscription(true),
+    ] {
+        assert!(b.on_event(now, event).is_empty());
     }
-    assert!(b.on_event(later, Host(RouteStarted(ROUTE))).is_empty());
-    assert!(b
-        .on_event(later, ChannelId(Some("20772104".into())))
-        .is_empty());
-    assert!(b.on_event(later, change(530)).is_empty());
-}
-
-#[test]
-fn existing_subscription_can_show_on_input_after_1500ms_without_a_timer() {
-    let now = Instant::now();
-    let mut b = subscribed(now);
-    b.on_event(now, Host(RouteStarted(ROUTE)));
-    assert!(b
-        .on_event(now + Duration::from_millis(1499), change(540))
-        .is_empty());
-    let at = now + Duration::from_millis(1500);
     assert_eq!(b.next_deadline(), None);
-    assert!(b.on_event(at, TICK).is_empty());
-    assert_eq!(
-        b.on_event(at, change(530)),
-        [SendNextTurn(turn(1, 530, "人民路"))]
-    );
-}
-
-#[test]
-fn first_turn_reuses_a_fresh_raise_but_rearms_stale_tts_or_route_focus() {
-    let now = Instant::now();
-    for start in [TtsStarting, Host(RouteStarted(ROUTE))] {
-        for delay in [4999, 5000] {
-            let mut b = subscribed(now);
-            b.on_event(now, start.clone());
-            let ack = now + Duration::from_millis(700);
-            assert!(b.on_event(ack, TbtSubscription(true)).is_empty());
-            let at = now + Duration::from_millis(delay);
-            assert!(b.on_event(at, Host(RouteStarted(ROUTE))).is_empty());
-            let actions = b.on_event(at, change(100));
-            if delay < 5000 {
-                assert_eq!(actions, [SendNextTurn(turn(1, 100, "人民路"))]);
-            } else {
-                assert_eq!(actions, [SetNaviModule(Idle), SetNaviModule(Running)]);
-                assert_eq!(b.next_deadline(), None);
-                let late = at + Duration::from_secs(6);
-                assert!(b.on_event(late, TICK).is_empty());
-                assert_eq!(
-                    b.on_event(late, TbtSubscription(true)),
-                    [SendNextTurn(turn(1, 100, "人民路"))]
-                );
-            }
-        }
-    }
-}
-
-#[test]
-fn replacing_a_route_rearms_consumed_focus_only_before_its_first_card() {
-    let now = Instant::now();
-    let mut b = ready(now);
-    b.on_event(now, change(200));
-    let next = RouteId(2);
-    assert!(b.on_event(now, Host(RouteStarted(next))).is_empty());
-    let card = turn(1, 150, "新街");
-    assert_eq!(
-        b.on_event(now, Host(TurnChanged(next, card.clone()))),
-        [SetNaviModule(Idle), SetNaviModule(Running)]
-    );
-    assert_eq!(b.on_event(now, TbtSubscription(true)), [SendNextTurn(card)]);
-}
-
-#[test]
-fn implicit_route_waits_for_start_and_stop_disables_the_timeout_path() {
-    let now = Instant::now();
-    let mut b = subscribed(now);
-    assert_eq!(b.on_event(now, change(150)), [SetNaviModule(Running)]);
-    assert!(b.on_event(now, TbtSubscription(false)).is_empty());
-    let later = now + Duration::from_secs(2);
-    assert!(b.on_event(later, change(120)).is_empty());
-    assert_eq!(b.next_deadline(), None);
-    assert_eq!(
-        b.on_event(later, TbtSubscription(true)),
-        [SendNextTurn(turn(1, 120, "人民路"))]
-    );
 }
 
 #[test]
@@ -472,7 +401,7 @@ fn no_subscription_never_sends_a_turn_even_after_timeout() {
     assert!(b.on_event(later, change(80)).is_empty());
     assert_eq!(
         b.on_event(later, TbtSubscription(true)),
-        [SendNextTurn(turn(1, 80, "人民路"))]
+        [SetNaviModule(Running), SendNextTurn(turn(1, 80, "人民路"))]
     );
 }
 
@@ -492,12 +421,9 @@ fn a_new_route_reacquires_focus_before_the_previous_prompt_finishes() {
         b.on_event(now, Host(RouteStarted(next))),
         [SetNaviModule(Running)]
     );
-    assert!(b
-        .on_event(now, Host(TurnChanged(next, turn(1, 120, "新街"))))
-        .is_empty());
     assert_eq!(
-        b.on_event(now, TbtSubscription(true)),
-        [SendNextTurn(turn(1, 120, "新街"))]
+        b.on_event(now, Host(TurnChanged(next, turn(1, 120, "新街")))),
+        [SetNaviModule(Running), SendNextTurn(turn(1, 120, "新街"))]
     );
     assert!(b.on_event(now, TtsEnded).is_empty());
     assert!(b.on_event(now + Duration::from_secs(2), TICK).is_empty());
@@ -516,7 +442,7 @@ fn a_standalone_prompt_still_returns_to_idle() {
 }
 
 #[test]
-fn road_direction_and_distance_jumps_only_update_the_card() {
+fn road_direction_distance_jump_and_long_silence_only_update_the_card() {
     let now = Instant::now();
     let mut b = ready(now);
     b.on_event(now, change(100));
@@ -538,27 +464,10 @@ fn road_direction_and_distance_jumps_only_update_the_card() {
         );
         assert_eq!(b.next_deadline(), None);
     }
-}
-
-#[test]
-fn silence_rearms_on_the_next_input_even_if_the_card_is_unchanged() {
-    let now = Instant::now();
-    let mut b = ready(now);
-    b.on_event(now, change(100));
-    assert!(b
-        .on_event(now + Duration::from_millis(9999), change(100))
-        .is_empty());
-    let at = now + Duration::from_secs(10);
-    assert!(b.on_event(at, TICK).is_empty());
+    let later = now + Duration::from_secs(60);
     assert_eq!(
-        b.on_event(at, change(100)),
-        [SetNaviModule(Idle), SetNaviModule(Running)]
-    );
-    assert!(b.on_event(at, change(90)).is_empty());
-    assert_eq!(b.next_deadline(), None);
-    assert_eq!(
-        b.on_event(at, TbtSubscription(true)),
-        [SendNextTurn(turn(1, 90, "人民路"))]
+        b.on_event(later, change(120)),
+        [SendNextTurn(turn(2, 120, "人民路"))]
     );
 }
 
@@ -573,13 +482,13 @@ fn honda_only_sends_changes_and_cancels_reverted_distance_updates() {
     assert_eq!(b.next_deadline(), Some(at(1)));
     assert!(b.on_event(now, change(30)).is_empty());
     assert_eq!(b.next_deadline(), None);
-    for second in [1, 2, 8] {
+    for second in [1, 2, 10, 30] {
         assert!(b.on_event(at(second), TICK).is_empty());
         assert!(b.on_event(at(second), change(30)).is_empty());
         assert_eq!(b.next_deadline(), None);
     }
     assert_eq!(
-        b.on_event(at(9), change(28)),
+        b.on_event(at(31), change(28)),
         [SendNextTurn(turn(2, 28, "人民路"))]
     );
     assert_eq!(b.next_deadline(), None);
@@ -680,5 +589,43 @@ fn late_identification_hides_a_card_received_without_route_start() {
             .is_empty());
         assert_eq!(b.on_event(now, end), [end_turn(), SetNaviModule(Idle)]);
         assert!(b.on_event(now, Host(SourceChanged)).is_empty());
+    }
+}
+
+#[test]
+fn only_stale_tts_focus_rearms_before_the_first_show() {
+    let now = Instant::now();
+    let mut b = subscribed(now);
+    b.on_event(now, TtsStarting);
+    let at = now + Duration::from_millis(4999);
+    assert!(b.on_event(at, Host(RouteStarted(ROUTE))).is_empty());
+    assert_eq!(
+        b.on_event(at, change(100)),
+        [SetNaviModule(Running), SendNextTurn(turn(1, 100, "人民路"))]
+    );
+
+    for wait_for_start in [true, false] {
+        let mut b = subscribed(now);
+        b.on_event(now, TtsStarting);
+        let at = now + Duration::from_secs(5);
+        assert!(b.on_event(at, Host(RouteStarted(ROUTE))).is_empty());
+        assert_eq!(
+            b.on_event(at, change(100)),
+            [SetNaviModule(Idle), SetNaviModule(Running)]
+        );
+        assert!(b
+            .on_event(at + Duration::from_millis(1499), change(80))
+            .is_empty());
+        assert_eq!(b.next_deadline(), None);
+        let (later, event) = if wait_for_start {
+            (at + Duration::from_secs(6), TbtSubscription(true))
+        } else {
+            (at + Duration::from_millis(1500), change(80))
+        };
+        assert_eq!(
+            b.on_event(later, event),
+            [SendNextTurn(turn(1, 80, "人民路"))]
+        );
+        assert!(b.on_event(later, TbtSubscription(true)).is_empty());
     }
 }

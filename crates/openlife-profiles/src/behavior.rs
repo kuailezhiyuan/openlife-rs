@@ -24,27 +24,20 @@ pub struct ProfileBehavior {
 type VideoConfig = dyn Fn(&mut VideoProfile) + Send + Sync;
 type AudioConfig = dyn Fn(&mut AudioProfile) + Send + Sync;
 
-// HeadSwap 8297ac0: AaBridge.rearmNavi and AaMeta.emitTurn. These
-// windows are evaluated on navigation input, never scheduled as ticks.
-const SUB_WAIT: Duration = Duration::from_millis(1500);
-const NAVI_REARM_FRESH: Duration = Duration::from_secs(5);
-const NAVI_RESHOW: Duration = Duration::from_secs(10);
-
-#[derive(Default, Clone, Copy)]
-enum NaviActivation {
+#[derive(Default)]
+enum NaviFocus {
     #[default]
-    Idle,
-    Waiting(Instant),
-    Fresh(Instant),
-    // Hiding a card doesn't make the next SHOW a new route.
-    Consumed(RouteId),
+    Pending,
+    RaisedByTts(Instant),
+    WaitingForStart(Instant),
+    Acquired,
 }
 
 #[derive(Default)]
 struct HudState {
     route: Option<RouteId>,
     tts_holds_navi: bool,
-    activation: NaviActivation,
+    focus: NaviFocus,
     // A pending maneuver invalidates the replay cache, but the last sent
     // card remains visible until a hide, STOP or route end.
     latest: Option<NextTurn>,
@@ -53,14 +46,16 @@ struct HudState {
 }
 
 impl HudState {
-    fn raise_navi(&mut self, now: Instant) -> SessionAction {
-        self.activation = NaviActivation::Waiting(now);
-        SessionAction::SetNaviModule(NavigationStatus::Running)
+    fn active(&self) -> bool {
+        self.route.is_some() || self.tts_holds_navi
     }
 
     fn set_route(&mut self, route: Option<RouteId>) {
         if self.route != route {
             self.clear_turn();
+            if self.route.is_some() {
+                self.focus = NaviFocus::Pending;
+            }
             self.route = route;
         }
     }
@@ -73,12 +68,25 @@ impl HudState {
 
     fn clear_route(&mut self) {
         self.route = None;
-        self.activation = NaviActivation::Idle;
+        self.focus = NaviFocus::Pending;
         self.clear_turn();
     }
 
-    fn send_turn(&mut self, now: Instant, standard: &mut StandardBehavior) -> SessionAction {
-        let latest = self.latest.as_ref().unwrap();
+    fn send_turn(&mut self, now: Instant, standard: &mut StandardBehavior) -> Vec<SessionAction> {
+        // START also completes a rearm when the next maneuver is still pending.
+        if matches!(self.focus, NaviFocus::WaitingForStart(_)) {
+            self.focus = NaviFocus::Acquired;
+        }
+        let Some(latest) = self.latest.as_ref() else {
+            return Vec::new();
+        };
+        let mut actions = Vec::new();
+        // Honda Swift Session.nudgeNavigationFocus: reacquire focus once per
+        // route before SHOW. A START echo must not trigger another nudge.
+        if !matches!(self.focus, NaviFocus::Acquired) {
+            self.focus = NaviFocus::Acquired;
+            actions.push(SessionAction::SetNaviModule(NavigationStatus::Running));
+        }
         let show = self.sent.is_none();
         let turn = NextTurn {
             action: if show { 1 } else { latest.action },
@@ -90,8 +98,8 @@ impl HudState {
         };
         self.sent = Some((now, latest.clone()));
         self.due = None;
-        self.activation = NaviActivation::Consumed(self.route.unwrap());
-        standard.send_turn(turn)
+        actions.push(standard.send_turn(turn));
+        actions
     }
 
     fn update_turn(
@@ -102,40 +110,39 @@ impl HudState {
         route: RouteId,
         mut turn: NextTurn,
     ) -> Vec<SessionAction> {
-        use NaviActivation::*;
-
+        let was_active = self.active();
         self.set_route(Some(route));
+        let mut actions = Vec::new();
+        if !was_active {
+            actions.push(SessionAction::SetNaviModule(NavigationStatus::Running));
+        }
         // Compare content independently of the host's SHOW/UPDATE choice.
         turn.action = 2;
         let previous = self.latest.replace(turn);
-        let rearm = match self.activation {
-            // TurnChanged can start a route without RouteStarted.
-            Idle => return vec![self.raise_navi(now)],
-            _ if !standard.tbt_active() => return Vec::new(),
-            Waiting(at) if now < at + SUB_WAIT => return Vec::new(),
-            Waiting(at) | Fresh(at) => now >= at + NAVI_REARM_FRESH,
-            Consumed(last_route) => {
-                last_route != route
-                    || self
-                        .sent
-                        .as_ref()
-                        .is_some_and(|(at, _)| now >= *at + NAVI_RESHOW)
+        if !standard.tbt_active() {
+            return actions;
+        }
+        // HeadSwap 8297ac0: rearmNavi / emitTurn. Only a stale TTS raise
+        // needs a new edge here. START replies bypass this input-only check.
+        match self.focus {
+            NaviFocus::RaisedByTts(at) if now >= at + Duration::from_secs(5) => {
+                self.focus = NaviFocus::WaitingForStart(now);
+                return vec![
+                    SessionAction::SetNaviModule(NavigationStatus::Idle),
+                    SessionAction::SetNaviModule(NavigationStatus::Running),
+                ];
             }
-        };
-        if rearm {
-            self.sent = None;
-            self.due = None;
-            return vec![
-                SessionAction::SetNaviModule(NavigationStatus::Idle),
-                self.raise_navi(now),
-            ];
+            NaviFocus::WaitingForStart(at) if now < at + Duration::from_millis(1500) => {
+                return actions
+            }
+            _ => {}
         }
         if let (Some(previous), Some((at, sent))) = (previous, &self.sent) {
             let current = self.latest.as_ref().unwrap();
             if current == sent {
                 // A pending distance change may have reverted to the displayed value.
                 self.due = None;
-                return Vec::new();
+                return actions;
             }
             let interval = if previous.next_turn == current.next_turn
                 && previous.road_name == current.road_name
@@ -151,10 +158,11 @@ impl HudState {
             };
             if now < *at + interval {
                 self.due = Some(*at + interval);
-                return Vec::new();
+                return actions;
             }
         }
-        vec![self.send_turn(now, standard)]
+        actions.extend(self.send_turn(now, standard));
+        actions
     }
 }
 
@@ -352,14 +360,7 @@ impl SessionBehavior for ProfileBehavior {
         }
         let mut actions = Vec::new();
         match &event {
-            Host(RouteStarted(route)) => {
-                self.hud.set_route(Some(*route));
-                if self.profile.hud.is_none() {
-                    // StandardBehavior raises NAVI without waiting for Honda's START.
-                    // Keep the actual raise time in case identification arrives late.
-                    self.hud.activation = NaviActivation::Fresh(now);
-                }
-            }
+            Host(RouteStarted(route)) => self.hud.set_route(Some(*route)),
             // A subscribed card can precede both RouteStarted and the HU ID.
             Host(TurnChanged(route, turn))
                 if self.profile.hud.is_none()
@@ -389,7 +390,10 @@ impl SessionBehavior for ProfileBehavior {
         {
             let active = self.navi_active();
             if !was_active && active {
-                actions.push(self.hud.raise_navi(now));
+                if self.hud.route.is_none() {
+                    self.hud.focus = NaviFocus::RaisedByTts(now);
+                }
+                actions.push(SessionAction::SetNaviModule(NavigationStatus::Running));
             } else if was_active && !active {
                 self.hud.clear_route();
                 actions.push(SessionAction::SetNaviModule(NavigationStatus::Idle));
@@ -418,27 +422,19 @@ impl SessionBehavior for ProfileBehavior {
                 self.hud.clear_turn();
                 self.standard.on_event(now, event)
             }
-            TbtSubscription(false) => {
-                self.hud.sent = None;
-                self.hud.due = None;
-                self.standard.on_event(now, event)
-            }
-            TbtSubscription(true) => {
-                let mut actions = self.standard.on_event(now, event);
-                // START itself acknowledges the raise. Reply with SHOW directly,
-                // even if START arrived after the freshness window.
-                if let NaviActivation::Waiting(at) = self.hud.activation {
-                    self.hud.activation = NaviActivation::Fresh(at);
-                }
-                if self.hud.latest.is_some() {
+            TbtSubscription(active) => {
+                let actions = self.standard.on_event(now, event);
+                if !active {
                     self.hud.sent = None;
-                    actions.push(self.hud.send_turn(now, &mut self.standard));
+                    self.hud.due = None;
+                } else if self.hud.sent.is_none() {
+                    return self.hud.send_turn(now, &mut self.standard);
                 }
                 actions
             }
             Tick { .. } if self.hud.due.is_some_and(|at| at <= now) => {
                 let mut actions = self.standard.on_event(now, event);
-                actions.push(self.hud.send_turn(now, &mut self.standard));
+                actions.extend(self.hud.send_turn(now, &mut self.standard));
                 actions
             }
             _ => self.standard.on_event(now, event),
@@ -457,7 +453,7 @@ mod tests {
         let mut hud = HudState {
             route: Some(RouteId(1)),
             tts_holds_navi: true,
-            activation: NaviActivation::Consumed(RouteId(1)),
+            focus: NaviFocus::Acquired,
             latest: Some(NextTurn {
                 action: 2,
                 next_turn: 1,
@@ -484,9 +480,10 @@ mod tests {
 
         assert!(hud.tts_holds_navi);
         assert!(hud.route.is_none());
-        assert!(matches!(hud.activation, NaviActivation::Idle));
+        assert!(matches!(hud.focus, NaviFocus::Pending));
         assert!(hud.latest.is_none());
         assert!(hud.sent.is_none());
         assert!(hud.due.is_none());
+        assert!(hud.active());
     }
 }

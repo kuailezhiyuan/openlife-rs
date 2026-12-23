@@ -109,21 +109,20 @@ CarLife 车机在握手阶段会发送 `HU_INFO` 与 `HU_STATISTIC_INFO`。由�
 | `video.recovery` | `Option<VideoRecovery>` | `None` | `Some(refresh 2s, retry 1.5s)` | `StandardBehavior::set_video_recovery()` | 本地写入合格 IDR 后 2 秒在队列空闲时请求刷新（繁忙每 100 ms 复查）；丢失等待期间每 1.5 秒重试 |
 | `media_max_age` | `Option<Duration>` | `None` | `Some(300ms)` | `media_max_age()` | 过期丢弃超过 300 ms 的排队音乐 PCM（`Format` 与 `Ended` 永不过期），并开启 PCM 本地写确认 |
 | `duplicate_down_window` | `Option<Duration>` | `None` | `Some(150ms)` | `accept_input()` | 未抬起时过滤 150 ms 内同坐标单指重复 `DOWN`（过滤后 `Delegate::event` 仍可观察原始事件） |
-| `hud` | `Option<Hud>` | `None` | `Some(1s)` | `tts_requires_navi()`, `on_event()`, `next_deadline()` | 开启 NAVI 后等待车机重新订阅。同向同路名且距离未反增 ≥40 m 时按 `update_interval` (1s) 合并；静默或重复上报相同内容时不发 `UPDATE`；`TurnPending` 保留屏幕显示但暂停刷新；路线结束或换源时立即释放 NAVI，Ch4 继续播完；路名按 24 显示格 / 14 码点 / 31 字节裁剪补空格，空路名补中文 |
+| `hud` | `Option<Hud>` | `None` | `Some(1s)` | `tts_requires_navi()`, `on_event()`, `next_deadline()` | 启用 HUD 协调：首次 `SHOW` 前补一次 `NAVI=1`；同向同路名且距离未反增 ≥40 m 时按 `update_interval` (1s) 合并；静默或重复上报相同内容时不发 `UPDATE`；`TurnPending` 保留屏幕显示但暂停刷新；路线结束或换源时立即释放 NAVI，Ch4 继续播完；路名按 24 显示格 / 14 码点 / 31 字节裁剪补空格，空路名补中文 |
 | `audio.assistant` | `AssistantMode` | `TtsHalfDuplex` | `VrHalfDuplex` | `audio_profile()` | 通用和本田基线默认 Ch4 TTS 半双工，仅 `20772104` 默认 Ch5 VR 半双工。宿主可用 `ProfileBehavior::with_audio_config` 显式覆盖。每轮在 `AssistantCommand::Start` 时固定模式，Ch5 回复使用 `Reply` 和 16 kHz 单声道 PCM16LE，`ReplyAt` 仅用于 Ch4。Ch5 `VrHalfDuplex` 的正常 `ReplyEnded`/`Finish` 播过 PCM 后先发 `VR=0`、2 秒后发 `VR_STOP` + `VR_AUDIO_INTERRUPT` 再触发 `voice_released`，连续回复首包 PCM 发 `VR=1 → VR_STOP → VR_INIT → VR_DATA`，硬 `End`/回听/抢占立即 `VR_STOP` 均属 `openlife-md` 通用逻辑（Ch4 与全双工不变；受小米对照启发，尚未实车验证）。 |
 | `audio.call` | `CallMode` | `DownlinkOnly` | 继承默认 | `audio_profile()` | 非静音 `CallCommand::Start { microphone, muted: false }` 冻结该模式；宿主同样可通过 `ProfileBehavior::with_audio_config` 覆盖，`muted: true` 固定走 `CallMode::Muted`。`HostCommand::PhoneState` 独立于通话 PCM，由 MD 统一处理。挂断恢复和换手机清理见[电话状态说明](../README.zh-CN.md)。 |
 | `bluetooth_music`（运行态） | `bool` | 初始 `false` | 可由 `.with_bluetooth_music()` 或 `AUDIO_TRANSMISSION_MODE=1` 置 `true` | `feature_configs()`, `carlife_music()` | 与 `20772104` 组合时关闭 CarLife 音乐通道：初始/控制 `MUSIC` 均回 `0` 且不发 `Play`/`Pause`，Ch3 静音；Ch6 播放硬键与歌曲元数据订阅不受影响 |
 
 > 注：Ch1 `VR=1` 映射 `Command::Siri` 唤醒、1500 ms VR 回声过滤与跨通道 500 ms 语音键去抖已下沉到 `openlife-md` 的通用 `StandardBehavior`（跨车型识别保持），不再作为 `Profile` 特例字段；`AudioProfile` 也仅保留 `assistant` 与 `call` 两个模式字段。
 
-### 3.2 当前实现中仍绑定本田的细节（扩展前必读）
+### 3.2 当前实现中仍绑定本田的三处细节（扩展前必读）
 
-为了保持首版简洁，[`crates/openlife-profiles/src/behavior.rs`](../crates/openlife-profiles/src/behavior.rs) 中还有以下几处尚未提升为 `Profile` 配置字段的本田实现：
+为了保持首版简洁，[`crates/openlife-profiles/src/behavior.rs`](../crates/openlife-profiles/src/behavior.rs) 中还有 3 处尚未提升为 `Profile` 配置字段的本田实现：
 
 1. **路名格式化与结束包**：当 `Profile.hud.is_some()` 时，`HudState::send_turn` 直接调用 [`honda::cluster_road`](../crates/openlife-profiles/src/honda.rs#L62)。通用和本田在路线结束或换源时，若箭头已显示且仍订阅，先发 `action=3, next_turn=24`，再立即发 `NAVI=0`。结束包路名通用为空，本田用“目的地”。Ch4 播完不重复发 `NAVI=0`。
 2. **蓝牙音乐保护门控**：[`ProfileBehavior::carlife_music`](../crates/openlife-profiles/src/behavior.rs#L208-L210) 目前直接判断 `self.profile.channel == Some(honda::CHANNEL_20772104) && self.bluetooth_music`。
-3. **仪表重新订阅**沿用 HeadSwap `8297ac0` 的时序。每次开启 NAVI 后缓存最新转向，车机发来 `SUBSCRIBE_START(0)` 时直接回复一次有效的 `SHOW`，不再切换 NAVI。若旧订阅仍有效，满 1500 ms 后可在下次收到转向数据时继续处理。没有有效订阅时不发卡。首显前可复用开启不足 5 秒且尚未显示过箭头的 NAVI。若本次开启已过期、上一条路线已用过这次开启，或距上次发卡已满 10 秒后收到新数据，则发 `NAVI=0 → 1` 并重新等待。这些时间判断不增加定时器。
-4. **HUD 距离跳变阈值**：`HudState::update_turn` 中的 `40 m` 距离反增豁免阈值目前为常量。
+3. **HUD 距离跳变阈值**：`HudState::update_turn` 中的 `40 m` 距离反增豁免阈值目前为常量。
 
 > **架构约定**：如果后续新增第二个品牌或新车型恰好需要其中某项能力但具体阈值/格式不同，**不要**在 `behavior.rs` 里继续追加 `if channel == ...` 分支，而应先把对应配置抽成 `Profile` / `Hud` 上的明确字段（例如 `protect_bluetooth_music: bool` 或 `RoadFormat` 枚举），保持状态机逻辑唯一。
 
