@@ -1,4 +1,4 @@
-use crate::{honda, resolve, Hud, Profile};
+use crate::{explain_profile, honda, resolve, Hud, Profile, VideoProfile};
 use openlife_md::{
     AudioProfile, CallMode, Command, HostNavigation, InputEvent, ModuleControl, NavigationStatus,
     NextTurn, Point, RouteId, SessionAction, SessionBehavior, SessionEvent, StandardBehavior,
@@ -10,15 +10,18 @@ use std::time::{Duration, Instant};
 /// host's subscriptions before it reports its channel.
 pub struct ProfileBehavior {
     profile: Profile,
+    reported_channel: Option<String>,
     standard: StandardBehavior,
     subscriptions: Subscriptions,
     held: Option<(Point, Instant)>,
     hud: HudState,
+    video_config: Option<Box<VideoConfig>>,
     audio_config: Option<Box<AudioConfig>>,
     call_navi: Option<bool>,
     bluetooth_music: bool,
 }
 
+type VideoConfig = dyn Fn(&mut VideoProfile) + Send + Sync;
 type AudioConfig = dyn Fn(&mut AudioProfile) + Send + Sync;
 
 #[derive(Default)]
@@ -137,14 +140,28 @@ impl ProfileBehavior {
     pub fn new(subscriptions: Subscriptions) -> Self {
         Self {
             profile: Profile::generic(),
+            reported_channel: None,
             standard: StandardBehavior::default(),
             subscriptions,
             held: None,
             hud: HudState::default(),
+            video_config: None,
             audio_config: None,
             call_navi: None,
             bluetooth_music: false,
         }
+    }
+
+    /// Apply host video settings after selecting the channel's [`Profile`].
+    pub fn with_video_config(
+        mut self,
+        configure: impl Fn(&mut VideoProfile) + Send + Sync + 'static,
+    ) -> Self {
+        configure(&mut self.profile.video);
+        self.standard
+            .set_video_recovery(self.profile.video.recovery);
+        self.video_config = Some(Box::new(configure));
+        self
     }
 
     /// The host routes music over Bluetooth for this connection.
@@ -165,6 +182,11 @@ impl ProfileBehavior {
 
     pub fn profile(&self) -> Profile {
         self.profile
+    }
+
+    /// Format the active profile and each field's effective static/override layer.
+    pub fn explain(&self) -> String {
+        explain_profile(self.reported_channel.as_deref(), &self.profile)
     }
 
     fn navi_active(&self) -> bool {
@@ -294,7 +316,11 @@ impl SessionBehavior for ProfileBehavior {
         // on a head unit that needs it.
         let was_active = self.navi_active();
         if let ChannelId(channel) = &event {
-            let profile = resolve(channel.as_deref());
+            self.reported_channel = channel.clone();
+            let mut profile = resolve(channel.as_deref());
+            if let Some(configure) = &self.video_config {
+                configure(&mut profile.video);
+            }
             if profile != self.profile {
                 self.held = None;
                 self.hud.clear_turn();
