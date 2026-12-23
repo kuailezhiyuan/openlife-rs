@@ -804,7 +804,12 @@ impl<W: Sender> Session<'_, W> {
 
     fn panel_input(&mut self, event: &InputEvent) -> Option<PanelInput> {
         if let InputEvent::Key(key) = event {
-            let command = command_for(*key);
+            let wake_on_vr_stop = *key == KEY_VR_STOP && self.behavior.wake_on_vr_stop();
+            let command = if wake_on_vr_stop {
+                Some(Command::Siri)
+            } else {
+                command_for(*key)
+            };
             tracing::info!(
                 "carlife.msg.recv service_type={} keycode={:#04x}({}) action={}",
                 names::ServiceType(TOUCH_HARD_KEY),
@@ -812,6 +817,9 @@ impl<W: Sender> Session<'_, W> {
                 names::keycode(*key),
                 action_name(command)
             );
+            if wake_on_vr_stop {
+                return Some(PanelInput::Command(Command::Siri));
+            }
             return event
                 .voice_key()
                 .map(PanelInput::VoiceKey)

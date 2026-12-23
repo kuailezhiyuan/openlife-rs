@@ -120,6 +120,16 @@ pub trait SessionBehavior: Send {
         true
     }
 
+    /// Emit `VR_AUDIO_INTERRUPT` alongside idle VR recovery after phone hangup.
+    fn interrupt_vr_on_call_end(&self) -> bool {
+        false
+    }
+
+    /// Treat `KEY_VR_STOP` as a Siri wake key instead of a release-only event.
+    fn wake_on_vr_stop(&self) -> bool {
+        false
+    }
+
     /// The local write of a standalone VR_RUNNING report completed.
     fn vr_running_reported(&mut self, _now: Instant) {}
 

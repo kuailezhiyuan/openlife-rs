@@ -171,8 +171,13 @@ impl<W: Sender> Session<'_, W> {
                 ReportVrModule(Idle),
                 ReportVrModule(Idle),
                 ReportVrModule(Idle),
-                RepeatIdleLater,
             ]);
+            if self.behavior.interrupt_vr_on_call_end()
+                && matches!(self.audio.state, AudioState::Idle)
+            {
+                self.audio.queue.push_back(VrInterrupt);
+            }
+            self.audio.queue.push_back(RepeatIdleLater);
         }
     }
 
