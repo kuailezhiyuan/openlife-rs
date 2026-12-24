@@ -26,7 +26,8 @@ pub(super) enum AudioState {
     Call(Call),
 }
 
-// Phone state can arrive before or after the last telephony PCM.
+// An HFP-only call ends immediately. If CarLife also carries call audio,
+// its last write must finish before the phone can release VR.
 #[derive(Default)]
 enum Phone {
     #[default]
@@ -353,9 +354,9 @@ impl<W: Sender> Session<'_, W> {
                         discard(&mut feeds.media);
                         feeds.navi.lock().unwrap().discard();
                         self.audio.state = AudioState::Idle;
-                    }
-                    if mode.is_none() && matches!(self.audio.phone, Phone::Draining) {
-                        self.recover_phone();
+                        if matches!(self.audio.phone, Phone::Draining) {
+                            self.recover_phone();
+                        }
                     }
                     self.behavior.call_changed(mode);
                     self.ports.delegate.call_changed(mode);

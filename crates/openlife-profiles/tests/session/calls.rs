@@ -17,7 +17,7 @@ async fn status(hu: &mut DuplexStream, module: i32, value: i32) {
 #[tokio::test(start_paused = true)]
 async fn only_20772104_recovers_once_after_bluetooth_hangup() {
     for channel in ["20772104", "20772105", "20062100"] {
-        replay(channel, |mut hu, session, _| async move {
+        replay(channel, |mut hu, session, host| async move {
             for event in [Active, Reset, Idle] {
                 session.send(PhoneState(event)).await.unwrap();
             }
@@ -32,9 +32,38 @@ async fn only_20772104_recovers_once_after_bluetooth_hangup() {
             }
             tokio::time::sleep(Duration::from_secs(3)).await;
             sync_input(&mut hu).await;
+            assert!(host.sources.lock().unwrap().is_empty());
+            assert!(host.presses.lock().unwrap().is_empty());
         })
         .await;
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_departing_phone_cancels_hangup_recovery_while_audio_drains() {
+    replay_call(
+        "20772104",
+        CallMode::MediaMic,
+        |mut hu, session, _| async move {
+            session.send(PhoneState(Active)).await.unwrap();
+            session
+                .send(Call(Start {
+                    microphone: false,
+                    muted: false,
+                }))
+                .await
+                .unwrap();
+            status(&mut hu, proto::VR_MODULE, 1).await;
+            expect(&mut hu, MEDIA_INIT).await;
+            session.send(PhoneState(Idle)).await.unwrap();
+            session.send(PhoneState(Reset)).await.unwrap();
+            session.send(Call(End)).await.unwrap();
+            expect(&mut hu, MEDIA_STOP).await;
+            status(&mut hu, proto::VR_MODULE, 0).await;
+            sync_input(&mut hu).await;
+        },
+    )
+    .await;
 }
 
 #[tokio::test(start_paused = true)]

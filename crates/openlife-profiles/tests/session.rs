@@ -228,6 +228,7 @@ struct AudioHost {
     releases: Mutex<usize>,
     report: Arc<openlife_md::report::Report>,
     presses: Mutex<Vec<Command>>,
+    sources: Mutex<Vec<bool>>,
     mic: Mutex<Vec<u8>>,
 }
 
@@ -273,6 +274,14 @@ impl Delegate for AudioHost {
 }
 
 impl Input for AudioHost {
+    fn music_source(
+        &self,
+        active: bool,
+    ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + '_>> {
+        self.sources.lock().unwrap().push(active);
+        Box::pin(async { Ok(()) })
+    }
+
     fn press(&self, command: Command) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + '_>> {
         self.presses.lock().unwrap().push(command);
         Box::pin(async { Ok(()) })
@@ -355,6 +364,7 @@ async fn replay_host<F: Future<Output = ()>>(
         releases: Mutex::default(),
         report: Default::default(),
         presses: Mutex::default(),
+        sources: Mutex::default(),
         mic: Mutex::default(),
     });
     let ports = Ports {

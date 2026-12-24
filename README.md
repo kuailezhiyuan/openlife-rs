@@ -66,6 +66,10 @@ still observes raw input even when filtered by `SessionBehavior`. Override
 (`TouchPhase`) and voice key press/release events (`PanelInput::VoiceKey(bool)`).
 The default `Input::panel_input` forwards legacy two-slot touches and mapped
 keys to `Input::press`, which is also used directly for `Command::KeyFrame`.
+`Input::music_source(bool)` receives each accepted music source request from the
+head unit, including repeats. By default it forwards `true` as `Play` and `false`
+as `Pause` through `panel_input`. Override it to handle source changes separately
+from physical keys.
 `InputEvent` preserves optional second coordinates, including (0, 0).
 `PackedTouch` carries up to ten explicit pointer IDs with an Android action.
 The decoder does not infer contacts or synthesize gestures.

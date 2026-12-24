@@ -664,11 +664,9 @@ impl<W: Sender> Session<'_, W> {
                     return Ok(());
                 };
                 self.ports.delegate.event(Event::ModuleControl(control));
-                let standard = command_for_control(control);
-                let music_idle = control.module == proto::MUSIC_MODULE
-                    && standard.is_some()
-                    && !self.behavior.carlife_music();
-                let command = standard
+                let music = command_for_control(control);
+                let music_idle = music.is_some() && !self.behavior.carlife_music();
+                let command = music
                     .or_else(|| self.behavior.module_command(control))
                     .filter(|&cmd| {
                         !music_idle
@@ -688,7 +686,15 @@ impl<W: Sender> Session<'_, W> {
                 if music_idle {
                     return self.report_music(proto::MUSIC_IDLE).await;
                 }
-                if let Some(command) = command {
+                let Some(command) = command else {
+                    return Ok(());
+                };
+                if music.is_some() {
+                    let active = command == Command::Play;
+                    if let Err(error) = self.ports.input.music_source(active).await {
+                        tracing::warn!(?error, active, "carlife.music_source_failed");
+                    }
+                } else {
                     self.send_panel_input(PanelInput::Command(command)).await;
                 }
             }

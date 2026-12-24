@@ -66,6 +66,7 @@ async fn expect_bluetooth(hu: &mut DuplexStream, host: &AudioHost) {
         assert_eq!(expect(hu, MODULE_STATUS).await, proto::module_status(3, 0));
     }
     assert!(host.presses.lock().unwrap().is_empty());
+    assert!(host.sources.lock().unwrap().is_empty());
     assert_eq!(
         *host.events.lock().unwrap(),
         [0, 1, 1].map(|state| Event::ModuleControl(proto::ModuleControl { module: 3, state }))
@@ -204,13 +205,17 @@ async fn usb_and_other_units_keep_standard_music_and_repeated_controls() {
             mode(&mut hu, i32::from(bluetooth)).await;
             identify(&mut hu, channel).await;
             expect(&mut hu, MODULE_STATUS).await;
-            for state in [0, 1, 1] {
+            for state in [0, 1, 1, 2] {
                 send(&mut hu, HU_MODULE_CONTROL, &[8, 3, 16, state]).await;
             }
+            for key in [0x1f, 0x20] {
+                send(&mut hu, TOUCH_HARD_KEY, &[8, key]).await;
+            }
             sync_input(&mut hu).await;
+            assert_eq!(*host.sources.lock().unwrap(), [false, true, true]);
             assert_eq!(
                 *host.presses.lock().unwrap(),
-                [Command::Pause, Command::Play, Command::Play]
+                [Command::Play, Command::Pause]
             );
             let sink = host.outlet.sink();
             sink.media(format());

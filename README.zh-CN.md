@@ -84,7 +84,7 @@ openlife-profiles = { git = "https://github.com/kuailezhiyuan/openlife-rs" }
 - **`Option<auth::Signer>`**（[auth.rs](crates/openlife-proto/src/auth.rs)）：可选的 RSA 私钥签名器（`Signer::from_pem` 支持 PEM 文本或裸 Base64 DER），仅用于旧版 RSA 挑战；CarLife 2.0 MD5 挑战无需私钥即可作答。
 - **`Ports`**（[ports.rs](crates/openlife-md/src/ports.rs)）：连接会话与宿主业务组件的 7 个端口：
   - `delegate: &dyn Delegate`：生命周期、行为策略（`ProfileBehavior`）、身份、屏幕/渠道参数与同步事件回调
-  - `input: Arc<dyn Input>`：接收过滤并解码后的触摸、按键与关键帧请求
+  - `input: Arc<dyn Input>`：接收过滤并解码后的触摸、按键与关键帧请求。`Input::music_source(bool)` 接收通过车型过滤的每条音源切换请求，包括重复请求。默认经 `panel_input` 将启用（`true`）转为 `Play`，停用（`false`）转为 `Pause`。宿主可重写该方法，将音源切换和实体按键分开处理。
   - `home: Arc<Notify>`：触发时向车机发送 `GO_TO_DESKTOP`
   - `outlet: Arc<Outlet>`：音视频、导航播报（TTS）与媒体信息队列（通过 `outlet.sink()` 写入）
   - `report: Arc<Report>`：线程安全的状态快照，供宿主状态页读取
