@@ -263,11 +263,13 @@ Non-muted calls take over ordinary media, prompt and voice audio, so wait for `c
 
 Even when all audio goes over Bluetooth HFP, report call start with
 `session.try_send(HostCommand::PhoneState(PhoneState::Active))` and hangup with
-`session.try_send(HostCommand::PhoneState(PhoneState::Idle))`. A transition from `Active` to `Idle` waits for any managed call
-audio to finish. If VR is free, MD reports Ch1 `VR=0` three times, then once
-more 2 s after the third local write completes. This never starts microphone
-capture. Duplicate `Idle` reports have no effect. New VR activity or a call
-cancels the repeat. When switching phones or when a phone leaves, send
+`session.try_send(HostCommand::PhoneState(PhoneState::Idle))`. An `Active` to `Idle`
+transition waits for managed call audio to finish. Generic profiles only
+release VR when the call actually used it. On Honda `20772104`, if no
+assistant or recorder owns audio, hangup sends one Ch1 `VR=0` followed by
+`VR_AUDIO_INTERRUPT`, independently of the call's own VR release.
+Duplicate `Idle` reports have no effect and there is no retry timer.
+When switching phones or when a phone leaves, send
 `HostCommand::PhoneState(PhoneState::Reset)` to clear its state without reporting a hangup (retry on a
 full FIFO before switching sources). Active calls block native acquisition. This
 recovery policy awaits in-car verification.

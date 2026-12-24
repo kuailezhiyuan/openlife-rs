@@ -209,19 +209,12 @@ async fn vr_finish(hu: &mut DuplexStream) {
 }
 
 #[tokio::test(start_paused = true)]
-async fn honda_wake_after_hangup_cancels_the_idle_retry_when_vr_starts() {
+async fn honda_wakes_after_one_hangup_reset_and_keeps_the_siri_tail() {
     replay("20772104", |mut hu, session, host| async move {
-        session
-            .send(HostCommand::PhoneState(PhoneState::Active))
-            .await
-            .unwrap();
-        session
-            .send(HostCommand::PhoneState(PhoneState::Idle))
-            .await
-            .unwrap();
-        for _ in 0..3 {
-            status(&mut hu, 0).await;
+        for state in [PhoneState::Active, PhoneState::Idle, PhoneState::Idle] {
+            session.send(HostCommand::PhoneState(state)).await.unwrap();
         }
+        status(&mut hu, 0).await;
         expect(&mut hu, VR_AUDIO_INTERRUPT).await;
         advance(Duration::from_millis(600)).await;
         send(&mut hu, TOUCH_HARD_KEY, &[8, 0x21]).await;
@@ -675,7 +668,7 @@ async fn honda_ch4_followup_reuses_navi_and_releases_before_listening() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn honda_vr_stop_wakes_siri_and_generic_keeps_interrupt_and_stop_disabled() {
+async fn only_honda_wakes_on_vr_stop() {
     use openlife_md::input::{KEY_VR_START, KEY_VR_STOP};
 
     replay("20772104", |mut hu, _session, host| async move {
@@ -697,20 +690,7 @@ async fn honda_vr_stop_wakes_siri_and_generic_keeps_interrupt_and_stop_disabled(
     })
     .await;
 
-    replay("20772105", |mut hu, session, host| async move {
-        session
-            .send(HostCommand::PhoneState(PhoneState::Active))
-            .await
-            .unwrap();
-        session
-            .send(HostCommand::PhoneState(PhoneState::Idle))
-            .await
-            .unwrap();
-        for _ in 0..3 {
-            status(&mut hu, 0).await;
-        }
-        advance(Duration::from_secs(2)).await;
-        status(&mut hu, 0).await;
+    replay("20772105", |mut hu, _, host| async move {
         send(&mut hu, TOUCH_HARD_KEY, &[8, KEY_VR_STOP as u8]).await;
         sync_input(&mut hu).await;
         assert!(host.presses.lock().unwrap().is_empty());

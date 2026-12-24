@@ -239,8 +239,8 @@ async fn run_example() -> anyhow::Result<()> {
    - `Finish` 入队后即可投递新导航。若要再次收音或回复，发 `Start { microphone }`，再按需发 `Reply` 或 `ReplyAt` 和 `Data`。同采样率的 Ch4 回复可以复用播放器。导航、录音和非静音通话都能打断等待。
    - 独立录音用 `HostCommand::Microphone(bool)`，可与普通导航播报共用，状态通过 `Delegate::state_changed` 和 `Delegate::voice_released` 通知。
    - 通话通过 `HostCommand::Call(CallCommand::Start { microphone, muted })` 启动：`muted = true` 进入 `CallMode::Muted` 且不打断当前音频归属（如蓝牙通话）；`muted = false` 冻结 `audio_profile().call`（默认 `DownlinkOnly`），随后用 `CallCommand::Microphone`、`Pcm`（按 `CallMode::playback_format()`）、`End` 驱动。
-   - 即使通话全程走蓝牙 HFP，也可用 `session.try_send(HostCommand::PhoneState(PhoneState::Active))` 上报通话开始，挂断时将 `Active` 换成 `Idle`。仅在 `Active` 转为 `Idle` 且通话音频已释放、VR 空闲时，连发三次 Ch1 `VR=0`。第三次本地写完 2 秒后补发一次。新通话或 VR 占用会取消补发。整个过程不开麦，效果待实车验证。
-   - 电话活跃时会阻止原生会话接管。换手机或手机断开时发送 `HostCommand::PhoneState(PhoneState::Reset)` 清除旧状态与待补发消息，不触发挂断恢复；队列满时需重试，完成后再换源。
+   - 即使通话全程走蓝牙 HFP，也可用 `session.try_send(HostCommand::PhoneState(PhoneState::Active))` 上报通话开始，挂断时将 `Active` 换成 `Idle`。`Active` 转为 `Idle` 后会等通话音频收尾。通用车型只释放通话实际占用的 VR。仅本田 `20772104` 在没有助手或录音占用时，挂断发送一次 Ch1 `VR=0`，再发 `VR_AUDIO_INTERRUPT`。通话音频自身的 VR 释放独立执行。重复 `Idle` 不触发恢复，也没有延迟补发。效果待实车验证。
+   - 电话活跃时会阻止原生会话接管。换手机或手机断开时发送 `HostCommand::PhoneState(PhoneState::Reset)` 清除旧手机的通话状态，不触发挂断恢复；队列满时需重试，完成后再换源。
    - 回调顺序：`Delegate::assistant_changed` 报告显式轮次冻结的模式与本地确认的收放状态；`Delegate::voice_released` 在单轮助手中可能因收音与播报分段释放而触发多次，轮次结束以 `assistant_changed(None)` 为准；`Delegate::call_changed(Some(mode))` 在受理 `Start` 时先于播放写入触发。非静音通话接管助手轮次时，`call_changed(Some(mode))` 先于 `assistant_changed(None)`（后者在助手收尾写入完成后、通话播放 `INIT` 前触发）。通话接管后需等 `call_changed(None)` 再恢复普通音频流，断线时在 `session(false)` 清空状态。
 4. **会话写入优先级调度**：事件循环优先服务控制通道与本地写入完成确认，其次按序推进音频队列与 Ch4 导航播报，最后在 Ch3 音乐与 Ch2 视频之间交替调度，防止大流量视频饿死控制信令或语音播报。
 5. **输入与事件观测**：无论 `SessionBehavior::accept_input` 是否过滤掉某个输入（例如本田的同点重复按下过滤，或通用 `StandardBehavior` 的 Ch1 `VR=1` 唤醒 1500 ms 回声过滤与跨通道 500 ms 语音键去抖），`Delegate::event(Event::Input(...))` 始终能观察到原始报文。

@@ -33,7 +33,6 @@ enum Phone {
     Idle,
     Active,
     Draining,
-    RepeatAt(Instant),
 }
 
 #[derive(Default)]
@@ -69,7 +68,6 @@ pub(super) enum AudioStep {
     VrStop,
     VrInterrupt,
     HoldVr,
-    RepeatIdleLater,
     MediaInit,
     MediaStop,
     MusicIdle,
@@ -103,12 +101,6 @@ pub(super) enum AudioStep {
 }
 
 impl Audio {
-    fn cancel_repeat(&mut self) {
-        if matches!(self.phone, Phone::RepeatAt(_)) {
-            self.phone = Phone::Idle;
-        }
-    }
-
     pub fn call_active(&self) -> bool {
         self.muted_call || self.in_call() || matches!(self.phone, Phone::Active)
     }
@@ -165,28 +157,9 @@ impl<W: Sender> Session<'_, W> {
 
     fn recover_phone(&mut self) {
         self.audio.phone = Phone::Idle;
-        if self.vr_module != proto::VR_RUNNING {
-            // CarWith reports idle three times at hangup, then once more later.
-            self.audio.queue.extend([
-                ReportVrModule(Idle),
-                ReportVrModule(Idle),
-                ReportVrModule(Idle),
-            ]);
-            if self.behavior.interrupt_vr_on_call_end()
-                && matches!(self.audio.state, AudioState::Idle)
-            {
-                self.audio.queue.push_back(VrInterrupt);
-            }
-            self.audio.queue.push_back(RepeatIdleLater);
-        }
-    }
-
-    // A queued call or source change can cancel the repeat even while a
-    // module write blocks the host FIFO. Player deadlines remain independent.
-    fn idle_repeat(&self) -> Option<Instant> {
-        match self.audio.phone {
-            Phone::RepeatAt(at) if self.host_rx.is_empty() => Some(at),
-            _ => None,
+        if self.behavior.interrupt_vr_on_call_end() && matches!(self.audio.state, AudioState::Idle)
+        {
+            self.audio.queue.extend([ReportVrModule(Idle), VrInterrupt]);
         }
     }
 
@@ -198,10 +171,7 @@ impl<W: Sender> Session<'_, W> {
             AudioState::Assistant(turn) => turn.vr_stop_at,
             _ => None,
         };
-        [self.prompt_deadline(), stop, self.idle_repeat()]
-            .into_iter()
-            .flatten()
-            .min()
+        self.prompt_deadline().into_iter().chain(stop).min()
     }
 
     pub(super) fn audio_timeout(&mut self) {
@@ -216,10 +186,6 @@ impl<W: Sender> Session<'_, W> {
                     self.audio.release(false, false);
                 }
             }
-        }
-        if self.idle_repeat().is_some_and(|at| at <= now) {
-            self.audio.phone = Phone::Idle;
-            self.audio.queue.push_back(ReportVrModule(Idle));
         }
         self.prompt_timeout();
     }
@@ -312,7 +278,6 @@ impl<W: Sender> Session<'_, W> {
         let audio = &mut self.audio;
         match command {
             CallCommand::Start { muted, microphone } if !audio.in_call() && !audio.muted_call => {
-                audio.cancel_repeat();
                 let mode = if muted {
                     CallMode::Muted
                 } else {
@@ -492,7 +457,6 @@ impl<W: Sender> Session<'_, W> {
                         self.audio.queue.push_front(VrReported(state));
                     }
                 }
-                RepeatIdleLater => self.audio.phone = Phone::RepeatAt(Instant::now() + VR_HOLD),
                 HoldVr => {
                     let AudioState::Assistant(turn) = &mut self.audio.state else {
                         unreachable!("only an assistant reply holds Ch5");
@@ -503,7 +467,6 @@ impl<W: Sender> Session<'_, W> {
                 VrReported(state) => {
                     self.vr_module = state;
                     if state == proto::VR_RUNNING {
-                        self.audio.cancel_repeat();
                         // A stalled Ch1 writer must not use up the echo window.
                         self.behavior.vr_running_reported(Instant::now().into_std());
                     }

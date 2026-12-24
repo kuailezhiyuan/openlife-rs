@@ -120,7 +120,7 @@ pub trait SessionBehavior: Send {
         true
     }
 
-    /// Emit `VR_AUDIO_INTERRUPT` alongside idle VR recovery after phone hangup.
+    /// Restore idle VR once and send `VR_AUDIO_INTERRUPT` on hangup if audio is free.
     fn interrupt_vr_on_call_end(&self) -> bool {
         false
     }
@@ -315,7 +315,7 @@ impl SessionBehavior for StandardBehavior {
 pub enum PhoneState {
     /// A call is active on the current phone.
     Active,
-    /// Only a transition from Active triggers VR recovery.
+    /// Only a transition from Active can trigger profile-specific VR recovery.
     Idle,
     /// Forget a departing phone and its pending recovery without reporting a hangup.
     #[default]
