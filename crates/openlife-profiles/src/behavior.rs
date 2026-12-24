@@ -1,6 +1,5 @@
 use crate::{explain_profile, honda, resolve, Hud, Profile, VideoProfile};
 use openlife_md::{
-    input::{KEY_VR_START, KEY_VR_STOP},
     AudioProfile, CallMode, Command, HostNavigation, InputEvent, ModuleControl, NavigationStatus,
     NextTurn, Point, RouteId, SessionAction, SessionBehavior, SessionEvent, StandardBehavior,
     Subscriptions,
@@ -193,10 +192,6 @@ impl ProfileBehavior {
     fn navi_active(&self) -> bool {
         self.hud.route.is_some() || (self.tts_requires_navi() && self.hud.tts_holds_navi)
     }
-
-    fn is_honda_20772104(&self) -> bool {
-        self.profile.channel == Some(honda::CHANNEL_20772104)
-    }
 }
 
 impl SessionBehavior for ProfileBehavior {
@@ -233,15 +228,7 @@ impl SessionBehavior for ProfileBehavior {
     }
 
     fn carlife_music(&self) -> bool {
-        !(self.is_honda_20772104() && self.bluetooth_music)
-    }
-
-    fn interrupt_vr_on_call_end(&self) -> bool {
-        self.is_honda_20772104()
-    }
-
-    fn wake_on_vr_stop(&self) -> bool {
-        self.is_honda_20772104()
+        !(self.profile.channel == Some(honda::CHANNEL_20772104) && self.bluetooth_music)
     }
 
     fn audio_profile(&self) -> AudioProfile {
@@ -282,11 +269,6 @@ impl SessionBehavior for ProfileBehavior {
 
     fn accept_input(&mut self, now: Instant, event: &InputEvent) -> bool {
         if matches!(event, InputEvent::Key(_)) {
-            if self.wake_on_vr_stop() && *event == InputEvent::Key(KEY_VR_STOP) {
-                return self
-                    .standard
-                    .accept_input(now, &InputEvent::Key(KEY_VR_START));
-            }
             return self.standard.accept_input(now, event);
         }
         let Some(window) = self.profile.duplicate_down_window else {

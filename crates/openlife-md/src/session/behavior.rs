@@ -120,16 +120,6 @@ pub trait SessionBehavior: Send {
         true
     }
 
-    /// Restore idle VR once and send `VR_AUDIO_INTERRUPT` on hangup if audio is free.
-    fn interrupt_vr_on_call_end(&self) -> bool {
-        false
-    }
-
-    /// Treat `KEY_VR_STOP` as a Siri wake key instead of a release-only event.
-    fn wake_on_vr_stop(&self) -> bool {
-        false
-    }
-
     /// The local write of a standalone VR_RUNNING report completed.
     fn vr_running_reported(&mut self, _now: Instant) {}
 
@@ -315,9 +305,9 @@ impl SessionBehavior for StandardBehavior {
 pub enum PhoneState {
     /// A call is active on the current phone.
     Active,
-    /// Only a transition from Active can trigger profile-specific VR recovery.
+    /// No call is active on the current phone.
     Idle,
-    /// Forget a departing phone and its pending recovery without reporting a hangup.
+    /// Forget a departing phone's call state without implying a hangup.
     #[default]
     Reset,
 }

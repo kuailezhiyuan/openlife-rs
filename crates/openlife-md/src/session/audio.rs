@@ -26,19 +26,9 @@ pub(super) enum AudioState {
     Call(Call),
 }
 
-// An HFP-only call ends immediately. If CarLife also carries call audio,
-// its last write must finish before the phone can release VR.
-#[derive(Default)]
-enum Phone {
-    #[default]
-    Idle,
-    Active,
-    Draining,
-}
-
 #[derive(Default)]
 pub(super) struct Audio {
-    phone: Phone,
+    phone_active: bool,
     pub state: AudioState,
     // A muted call has no claim on the player or recorder.
     muted_call: bool,
@@ -103,7 +93,7 @@ pub(super) enum AudioStep {
 
 impl Audio {
     pub fn call_active(&self) -> bool {
-        self.muted_call || self.in_call() || matches!(self.phone, Phone::Active)
+        self.muted_call || self.in_call() || self.phone_active
     }
 
     pub fn in_call(&self) -> bool {
@@ -147,21 +137,7 @@ impl<W: Sender> Session<'_, W> {
     }
 
     fn phone_state(&mut self, state: PhoneState) {
-        match state {
-            PhoneState::Reset => self.audio.phone = Phone::Idle,
-            PhoneState::Active => self.audio.phone = Phone::Active,
-            PhoneState::Idle if !matches!(self.audio.phone, Phone::Active) => {}
-            PhoneState::Idle if self.audio.in_call() => self.audio.phone = Phone::Draining,
-            PhoneState::Idle => self.recover_phone(),
-        }
-    }
-
-    fn recover_phone(&mut self) {
-        self.audio.phone = Phone::Idle;
-        if self.behavior.interrupt_vr_on_call_end() && matches!(self.audio.state, AudioState::Idle)
-        {
-            self.audio.queue.extend([ReportVrModule(Idle), VrInterrupt]);
-        }
+        self.audio.phone_active = matches!(state, PhoneState::Active);
     }
 
     pub(super) fn audio_deadline(&self) -> Option<Instant> {
@@ -222,7 +198,7 @@ impl<W: Sender> Session<'_, W> {
             Some(HostCommand::Call(cmd)) => self.plan_call(cmd),
             Some(HostCommand::PhoneState(state)) => self.phone_state(state),
             None => {
-                self.audio.phone = Phone::Idle;
+                self.audio.phone_active = false;
                 self.plan_call(CallCommand::End);
                 if !self.audio.in_call() {
                     self.audio.release(running, playing);
@@ -354,9 +330,6 @@ impl<W: Sender> Session<'_, W> {
                         discard(&mut feeds.media);
                         feeds.navi.lock().unwrap().discard();
                         self.audio.state = AudioState::Idle;
-                        if matches!(self.audio.phone, Phone::Draining) {
-                            self.recover_phone();
-                        }
                     }
                     self.behavior.call_changed(mode);
                     self.ports.delegate.call_changed(mode);

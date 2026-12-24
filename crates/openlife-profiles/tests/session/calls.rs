@@ -15,7 +15,7 @@ async fn status(hu: &mut DuplexStream, module: i32, value: i32) {
 }
 
 #[tokio::test(start_paused = true)]
-async fn only_20772104_recovers_once_after_bluetooth_hangup() {
+async fn bluetooth_hangup_clears_phone_state_without_extra_vr_writes() {
     for channel in ["20772104", "20772105", "20062100"] {
         replay(channel, |mut hu, session, host| async move {
             for event in [Active, Reset, Idle] {
@@ -25,10 +25,6 @@ async fn only_20772104_recovers_once_after_bluetooth_hangup() {
             sync_input(&mut hu).await;
             for event in [Active, Active, Idle, Idle] {
                 session.send(PhoneState(event)).await.unwrap();
-            }
-            if channel == "20772104" {
-                status(&mut hu, proto::VR_MODULE, 0).await;
-                expect(&mut hu, VR_AUDIO_INTERRUPT).await;
             }
             tokio::time::sleep(Duration::from_secs(3)).await;
             sync_input(&mut hu).await;
@@ -40,7 +36,7 @@ async fn only_20772104_recovers_once_after_bluetooth_hangup() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_departing_phone_cancels_hangup_recovery_while_audio_drains() {
+async fn call_release_stays_clean_across_phone_reset_and_idle() {
     replay_call(
         "20772104",
         CallMode::MediaMic,
@@ -67,7 +63,7 @@ async fn a_departing_phone_cancels_hangup_recovery_while_audio_drains() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn honda_recovers_after_both_phone_and_audio_end_in_either_order() {
+async fn honda_call_and_phone_end_in_either_order_without_extra_vr_writes() {
     for phone_first in [false, true] {
         replay_call(
             "20772104",
@@ -95,9 +91,6 @@ async fn honda_recovers_after_both_phone_and_audio_end_in_either_order() {
                     sync_input(&mut hu).await;
                     session.send(PhoneState(Idle)).await.unwrap();
                 }
-                // The normal call release and Honda hangup recovery are independent.
-                status(&mut hu, proto::VR_MODULE, 0).await;
-                expect(&mut hu, VR_AUDIO_INTERRUPT).await;
                 tokio::time::sleep(Duration::from_secs(3)).await;
                 sync_input(&mut hu).await;
             },
