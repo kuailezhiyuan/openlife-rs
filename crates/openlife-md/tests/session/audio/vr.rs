@@ -3,8 +3,7 @@ use super::*;
 use crate::{
     AssistantMode::VrHalfDuplex,
     CallCommand,
-    HostCommand::{Call, PhoneState},
-    PhoneState::{Active, Idle},
+    HostCommand::{Call, PhoneActive},
 };
 
 async fn vr_status(car: &mut Car, state: i32) {
@@ -15,7 +14,7 @@ async fn vr_status(car: &mut Car, state: i32) {
 }
 
 #[tokio::test(start_paused = true)]
-async fn phone_edges_share_the_fifo_and_reassert_idle_once_after_the_last_write() {
+async fn phone_edges_share_the_fifo_without_extra_vr_writes() {
     let host = &Host::default();
     let (tx, mut gates) = mpsc::channel(1);
     host.connect_with(
@@ -23,32 +22,20 @@ async fn phone_edges_share_the_fifo_and_reassert_idle_once_after_the_last_write(
         |pipe| Gated(pipe, tx),
         |mut car, session, _| async move {
             let info = gated_info(&mut car, &mut gates).await;
-            for state in [Idle, Active, Active, Idle, Idle] {
-                session.try_send(PhoneState(state)).unwrap();
+            for active in [false, true, true, false, false] {
+                session.try_send(PhoneActive(active)).unwrap();
             }
             // Commands and phone state occupy the same eight FIFO slots.
             for _ in 0..3 {
                 session.try_send(HostCommand::Microphone(false)).unwrap();
             }
             assert!(matches!(
-                session.try_send(PhoneState(Active)),
-                Err(TrySendError::Full(PhoneState(Active)))
+                session.try_send(PhoneActive(true)),
+                Err(TrySendError::Full(PhoneActive(true)))
             ));
             car.expect_silence(Duration::from_millis(25)).await;
             confirm_info(&mut car, info).await;
-            for _ in 0..3 {
-                vr_status(&mut car, 0).await;
-                let write = gates.recv().await.unwrap();
-                car.expect_silence(Duration::from_millis(100)).await;
-                write.send(Ok(())).unwrap();
-            }
-            let idle = Instant::now();
-            car.expect_silence(Duration::from_secs(1)).await;
-            session.send(PhoneState(Idle)).await.unwrap();
-            vr_status(&mut car, 0).await;
-            assert_eq!(idle.elapsed(), Duration::from_secs(2));
-            gates.recv().await.unwrap().send(Ok(())).unwrap();
-            car.expect_silence(Duration::from_millis(50)).await;
+            car.expect_silence(Duration::from_secs(3)).await;
             assert!(host.calls.lock().unwrap().is_empty());
             assert!(host.turns.lock().unwrap().is_empty());
             assert_eq!(*host.releases.lock().unwrap(), 0);
@@ -59,11 +46,11 @@ async fn phone_edges_share_the_fifo_and_reassert_idle_once_after_the_last_write(
 }
 
 #[tokio::test(start_paused = true)]
-async fn phone_idle_before_telephony_end_waits_for_the_call_to_drain() {
+async fn generic_downlink_hangup_only_stops_the_tts_player() {
     let host = &Host::with_call_mode(CallMode::DownlinkOnly);
     host.connect(65536, |mut car, session, _| async move {
         car.introduce("20062100").await;
-        session.send(PhoneState(Active)).await.unwrap();
+        session.send(PhoneActive(true)).await.unwrap();
         session
             .try_send(Call(CallCommand::Start {
                 microphone: false,
@@ -71,69 +58,18 @@ async fn phone_idle_before_telephony_end_waits_for_the_call_to_drain() {
             }))
             .unwrap();
         car.expect(NAVI_TTS_INIT).await;
-        session.send(PhoneState(Idle)).await.unwrap();
+        session.send(PhoneActive(false)).await.unwrap();
         car.expect_silence(Duration::from_millis(200)).await;
         session.try_send(Call(CallCommand::End)).unwrap();
         car.expect(NAVI_TTS_END).await;
-        for _ in 0..3 {
-            vr_status(&mut car, 0).await;
-        }
+        car.expect_silence(Duration::from_secs(3)).await;
         assert_eq!(
             *host.calls.lock().unwrap(),
             [Some(CallMode::DownlinkOnly), None]
         );
-        let released = Instant::now();
-        car.expect_silence(Duration::from_secs(1)).await;
-        vr_status(&mut car, 0).await;
-        assert_eq!(released.elapsed(), Duration::from_secs(2));
     })
     .await
     .unwrap();
-}
-
-#[tokio::test(start_paused = true)]
-async fn new_call_or_vr_use_cancels_recovery_even_if_capture_has_already_ended() {
-    for next in [
-        None,
-        Some(HostCommand::Microphone(true)),
-        Some(Assistant(Start { microphone: true })),
-    ] {
-        let host = &Host::with_assistant_mode(VrHalfDuplex);
-        host.connect(65536, |mut car, session, _| async move {
-            car.introduce("20062100").await;
-            session.send(PhoneState(Idle)).await.unwrap();
-            session.send(PhoneState(Active)).await.unwrap();
-            car.expect_silence(Duration::from_millis(20)).await;
-            session.send(PhoneState(Idle)).await.unwrap();
-            for _ in 0..3 {
-                vr_status(&mut car, 0).await;
-            }
-            if let Some(start) = next {
-                let assistant = matches!(start, Assistant(_));
-                session.send(start).await.unwrap();
-                if assistant {
-                    car.expect(MIC_RECOG_START).await;
-                    vr_status(&mut car, 1).await;
-                } else {
-                    vr_status(&mut car, 1).await;
-                    car.expect(MIC_RECOG_START).await;
-                }
-                let stop = if assistant {
-                    Assistant(End)
-                } else {
-                    HostCommand::Microphone(false)
-                };
-                session.send(stop).await.unwrap();
-                car.expect(MIC_RECORD_END).await;
-                vr_status(&mut car, 0).await;
-            } else {
-                session.send(PhoneState(Active)).await.unwrap();
-            }
-            car.expect_silence(Duration::from_millis(2050)).await;
-        })
-        .await
-        .unwrap();
-    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -154,8 +90,8 @@ async fn a_phone_idle_edge_cannot_reset_live_recording_or_playback() {
                 car.expect(VR_INIT).await;
                 car.expect(VR_DATA).await;
             }
-            session.send(PhoneState(Active)).await.unwrap();
-            session.send(PhoneState(Idle)).await.unwrap();
+            session.send(PhoneActive(true)).await.unwrap();
+            session.send(PhoneActive(false)).await.unwrap();
             car.expect_silence(Duration::from_millis(2050)).await;
             assert_eq!(*host.releases.lock().unwrap(), 0);
         })
@@ -349,41 +285,5 @@ async fn navigation_preempts_a_vr_tail_without_ending_ch4_or_losing_the_first_pa
         })
         .await
         .unwrap();
-    }
-}
-
-#[tokio::test(start_paused = true)]
-async fn queued_phone_change_cancels_idle_repeat_during_a_module_write() {
-    for change in [Active, crate::PhoneState::Reset] {
-        let (tx, mut gates) = mpsc::channel(1);
-        Host::default()
-            .connect_with(
-                65536,
-                |pipe| Gated(pipe, tx),
-                |mut car, session, _| async move {
-                    let info = gated_info(&mut car, &mut gates).await;
-                    confirm_info(&mut car, info).await;
-                    session.try_send(PhoneState(Active)).unwrap();
-                    session.try_send(PhoneState(Idle)).unwrap();
-                    for _ in 0..3 {
-                        vr_status(&mut car, 0).await;
-                        gates.recv().await.unwrap().send(Ok(())).unwrap();
-                    }
-                    car.expect_silence(Duration::from_millis(1900)).await;
-                    session
-                        .try_send(HostCommand::Navigation(HostNavigation::RouteStarted(
-                            RouteId(1),
-                        )))
-                        .unwrap();
-                    car.expect(MODULE_STATUS).await;
-                    let module = gates.recv().await.unwrap();
-                    session.try_send(PhoneState(change)).unwrap();
-                    car.expect_silence(Duration::from_millis(200)).await;
-                    module.send(Ok(())).unwrap();
-                    car.expect_silence(Duration::from_millis(100)).await;
-                },
-            )
-            .await
-            .unwrap();
     }
 }

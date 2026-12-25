@@ -1,5 +1,5 @@
 use super::*;
-use openlife_md::{AssistantCommand::*, HostCommand::Assistant, InputEvent, PhoneState};
+use openlife_md::{AssistantCommand::*, HostCommand::Assistant, InputEvent};
 use tokio::time::advance;
 
 async fn mic_block(hu: &mut DuplexStream, bytes: &[u8]) {
@@ -61,7 +61,7 @@ async fn voice_sources_share_the_last_accepted_press_and_preserve_raw_events() {
             advance(Duration::from_millis(elapsed)).await;
             match &event {
                 Event::ModuleControl(control) => {
-                    send(&mut hu, HU_MODULE_CONTROL, &control.encode()).await
+                    send(&mut hu, HU_MODULE_CONTROL, &control.encode()).await;
                 }
                 Event::Input(input) => send(&mut hu, TOUCH_HARD_KEY, &input.encode()).await,
                 _ => unreachable!(),
@@ -209,19 +209,15 @@ async fn vr_finish(hu: &mut DuplexStream) {
 }
 
 #[tokio::test(start_paused = true)]
-async fn honda_wake_after_hangup_cancels_the_idle_retry_when_vr_starts() {
+async fn honda_wakes_after_bluetooth_hangup_and_keeps_the_siri_tail() {
     replay("20772104", |mut hu, session, host| async move {
-        session
-            .send(HostCommand::PhoneState(PhoneState::Active))
-            .await
-            .unwrap();
-        session
-            .send(HostCommand::PhoneState(PhoneState::Idle))
-            .await
-            .unwrap();
-        for _ in 0..3 {
-            status(&mut hu, 0).await;
+        for active in [true, false, false] {
+            session
+                .send(HostCommand::PhoneActive(active))
+                .await
+                .unwrap();
         }
+        sync_input(&mut hu).await;
         advance(Duration::from_millis(600)).await;
         send(&mut hu, TOUCH_HARD_KEY, &[8, 0x21]).await;
         sync_input(&mut hu).await;

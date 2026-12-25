@@ -1,7 +1,7 @@
 //! One audio owner per connection. Commands plan a bounded batch of steps;
 //! only the session drives it, one local write confirmation at a time.
 use super::assistant::{AssistantState, Turn};
-use super::behavior::{HostCommand, PhoneState, SessionEvent};
+use super::behavior::{HostCommand, SessionEvent};
 use super::call::{Call, CallCommand, CallMode};
 use super::voice::{AssistantCommand, MicOwner, VrStatus};
 use super::{Prompt, Session, ASSISTANT_TTS_IDLE, TTS_HOLD};
@@ -26,19 +26,9 @@ pub(super) enum AudioState {
     Call(Call),
 }
 
-// Phone state can arrive before or after the last telephony PCM.
-#[derive(Default)]
-enum Phone {
-    #[default]
-    Idle,
-    Active,
-    Draining,
-    RepeatAt(Instant),
-}
-
 #[derive(Default)]
 pub(super) struct Audio {
-    phone: Phone,
+    phone_active: bool,
     pub state: AudioState,
     // A muted call has no claim on the player or recorder.
     muted_call: bool,
@@ -69,7 +59,6 @@ pub(super) enum AudioStep {
     VrStop,
     VrInterrupt,
     HoldVr,
-    RepeatIdleLater,
     MediaInit,
     MediaStop,
     MusicIdle,
@@ -103,14 +92,8 @@ pub(super) enum AudioStep {
 }
 
 impl Audio {
-    fn cancel_repeat(&mut self) {
-        if matches!(self.phone, Phone::RepeatAt(_)) {
-            self.phone = Phone::Idle;
-        }
-    }
-
     pub fn call_active(&self) -> bool {
-        self.muted_call || self.in_call() || matches!(self.phone, Phone::Active)
+        self.muted_call || self.in_call() || self.phone_active
     }
 
     pub fn in_call(&self) -> bool {
@@ -153,38 +136,6 @@ impl<W: Sender> Session<'_, W> {
             && !matches!(self.prompt, Prompt::Waiting)
     }
 
-    fn phone_state(&mut self, state: PhoneState) {
-        match state {
-            PhoneState::Reset => self.audio.phone = Phone::Idle,
-            PhoneState::Active => self.audio.phone = Phone::Active,
-            PhoneState::Idle if !matches!(self.audio.phone, Phone::Active) => {}
-            PhoneState::Idle if self.audio.in_call() => self.audio.phone = Phone::Draining,
-            PhoneState::Idle => self.recover_phone(),
-        }
-    }
-
-    fn recover_phone(&mut self) {
-        self.audio.phone = Phone::Idle;
-        if self.vr_module != proto::VR_RUNNING {
-            // CarWith reports idle three times at hangup, then once more later.
-            self.audio.queue.extend([
-                ReportVrModule(Idle),
-                ReportVrModule(Idle),
-                ReportVrModule(Idle),
-                RepeatIdleLater,
-            ]);
-        }
-    }
-
-    // A queued call or source change can cancel the repeat even while a
-    // module write blocks the host FIFO. Player deadlines remain independent.
-    fn idle_repeat(&self) -> Option<Instant> {
-        match self.audio.phone {
-            Phone::RepeatAt(at) if self.host_rx.is_empty() => Some(at),
-            _ => None,
-        }
-    }
-
     pub(super) fn audio_deadline(&self) -> Option<Instant> {
         if !self.audio_ready() {
             return None;
@@ -193,10 +144,7 @@ impl<W: Sender> Session<'_, W> {
             AudioState::Assistant(turn) => turn.vr_stop_at,
             _ => None,
         };
-        [self.prompt_deadline(), stop, self.idle_repeat()]
-            .into_iter()
-            .flatten()
-            .min()
+        self.prompt_deadline().into_iter().chain(stop).min()
     }
 
     pub(super) fn audio_timeout(&mut self) {
@@ -211,10 +159,6 @@ impl<W: Sender> Session<'_, W> {
                     self.audio.release(false, false);
                 }
             }
-        }
-        if self.idle_repeat().is_some_and(|at| at <= now) {
-            self.audio.phone = Phone::Idle;
-            self.audio.queue.push_back(ReportVrModule(Idle));
         }
         self.prompt_timeout();
     }
@@ -248,9 +192,9 @@ impl<W: Sender> Session<'_, W> {
         match command {
             Some(HostCommand::Navigation(nav)) => self.dispatch(SessionEvent::Host(nav)).await?,
             Some(HostCommand::Call(cmd)) => self.plan_call(cmd),
-            Some(HostCommand::PhoneState(state)) => self.phone_state(state),
+            Some(HostCommand::PhoneActive(active)) => self.audio.phone_active = active,
             None => {
-                self.audio.phone = Phone::Idle;
+                self.audio.phone_active = false;
                 self.plan_call(CallCommand::End);
                 if !self.audio.in_call() {
                     self.audio.release(running, playing);
@@ -307,7 +251,6 @@ impl<W: Sender> Session<'_, W> {
         let audio = &mut self.audio;
         match command {
             CallCommand::Start { muted, microphone } if !audio.in_call() && !audio.muted_call => {
-                audio.cancel_repeat();
                 let mode = if muted {
                     CallMode::Muted
                 } else {
@@ -383,9 +326,6 @@ impl<W: Sender> Session<'_, W> {
                         discard(&mut feeds.media);
                         feeds.navi.lock().unwrap().discard();
                         self.audio.state = AudioState::Idle;
-                    }
-                    if mode.is_none() && matches!(self.audio.phone, Phone::Draining) {
-                        self.recover_phone();
                     }
                     self.behavior.call_changed(mode);
                     self.ports.delegate.call_changed(mode);
@@ -487,7 +427,6 @@ impl<W: Sender> Session<'_, W> {
                         self.audio.queue.push_front(VrReported(state));
                     }
                 }
-                RepeatIdleLater => self.audio.phone = Phone::RepeatAt(Instant::now() + VR_HOLD),
                 HoldVr => {
                     let AudioState::Assistant(turn) = &mut self.audio.state else {
                         unreachable!("only an assistant reply holds Ch5");
@@ -498,7 +437,6 @@ impl<W: Sender> Session<'_, W> {
                 VrReported(state) => {
                     self.vr_module = state;
                     if state == proto::VR_RUNNING {
-                        self.audio.cancel_repeat();
                         // A stalled Ch1 writer must not use up the echo window.
                         self.behavior.vr_running_reported(Instant::now().into_std());
                     }

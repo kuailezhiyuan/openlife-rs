@@ -293,11 +293,14 @@ async fn transport_backpressure_requests_a_keyframe_and_the_next_picture_passes(
 async fn bounded_video_waits_for_a_new_idr_after_transport_loss() {
     struct Bounded;
     impl SessionBehavior for Bounded {
-        fn video_queue_limits(&self) -> Option<crate::VideoQueueLimits> {
-            Some(crate::VideoQueueLimits {
-                max_bytes: 1024,
-                max_age: Duration::from_secs(1),
-            })
+        fn video_profile(&self) -> crate::VideoProfile {
+            crate::VideoProfile {
+                queue: Some(crate::VideoQueueLimits {
+                    max_bytes: 1024,
+                    max_age: Duration::from_secs(1),
+                }),
+                ..Default::default()
+            }
         }
     }
     let watched = Watched {

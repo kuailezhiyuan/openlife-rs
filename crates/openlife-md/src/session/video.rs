@@ -14,6 +14,19 @@ pub struct VideoRecovery {
     pub retry_interval: Duration,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct VideoProfile {
+    pub fixed_size: Option<crate::machine::Size>,
+    pub pause_keepalive: Option<Duration>,
+    pub recover_on_foreground: bool,
+    pub max_frame_bytes: Option<usize>,
+    pub queue: Option<crate::VideoQueueLimits>,
+    /// Keyframe recovery schedule consumed by `StandardBehavior::set_video_recovery`
+    /// (and `ProfileBehavior`); `Session` does not read this field from
+    /// `SessionBehavior::video_profile()`.
+    pub recovery: Option<VideoRecovery>,
+}
+
 enum Due {
     OnOpen,
     Request(Instant),
@@ -109,7 +122,8 @@ impl<W: Sender> Session<'_, W> {
     pub(super) async fn start_video(&mut self) -> Result<()> {
         let now = TokioInstant::now();
         // Pictures produced during PAUSE never reached the decoder.
-        if matches!(self.encoder, Encoder::Paused(_)) && self.behavior.recover_video_on_foreground()
+        if matches!(self.encoder, Encoder::Paused(_))
+            && self.behavior.video_profile().recover_on_foreground
         {
             self.awaiting_idr = true;
         }
@@ -130,7 +144,8 @@ impl<W: Sender> Session<'_, W> {
             Encoder::Playing(_) => Some(self.next_tick),
             Encoder::Paused(last) if self.car_version.is_some_and(|(major, _)| major >= 2) => self
                 .behavior
-                .video_pause_keepalive()
+                .video_profile()
+                .pause_keepalive
                 .map(|interval| last + interval),
             _ => None,
         }
@@ -178,13 +193,17 @@ impl<W: Sender> Session<'_, W> {
     pub(super) fn video_frame_limit(&self) -> usize {
         let protocol_limit = frame::max_body(frame::VIDEO) as usize;
         self.behavior
-            .max_video_frame_bytes()
+            .video_profile()
+            .max_frame_bytes
             .map_or(protocol_limit, |limit| limit.min(protocol_limit))
     }
 
     pub(super) fn configure_video_queue(&self) {
         if let Some(video) = &self.feeds.as_ref().expect("live session").video {
-            video.set_limits(self.behavior.video_queue_limits(), self.video_frame_limit());
+            video.set_limits(
+                self.behavior.video_profile().queue,
+                self.video_frame_limit(),
+            );
         }
     }
 
@@ -233,7 +252,7 @@ impl<W: Sender> Session<'_, W> {
         match write {
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                 tracing::warn!(%error, "carlife.video.queue_full");
-                if self.behavior.video_queue_limits().is_some() && !frame.data.is_empty() {
+                if self.behavior.video_profile().queue.is_some() && !frame.data.is_empty() {
                     self.awaiting_idr = true;
                 }
                 self.request_keyframe(KeyframeReason::TransportBackpressure)

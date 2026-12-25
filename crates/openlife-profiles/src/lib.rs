@@ -3,19 +3,10 @@ mod behavior;
 pub mod honda;
 
 pub use behavior::ProfileBehavior;
-use openlife_md::machine::Size;
-pub use openlife_md::{AssistantMode, AudioProfile, CallMode, VideoQueueLimits, VideoRecovery};
+pub use openlife_md::{
+    AssistantMode, AudioProfile, CallMode, VideoProfile, VideoQueueLimits, VideoRecovery,
+};
 use std::time::Duration;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct VideoProfile {
-    pub fixed_size: Option<Size>,
-    pub pause_keepalive: Option<Duration>,
-    pub recover_on_foreground: bool,
-    pub max_frame_bytes: Option<usize>,
-    pub queue: Option<VideoQueueLimits>,
-    pub recovery: Option<VideoRecovery>,
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Profile {

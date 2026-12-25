@@ -3,7 +3,7 @@ use openlife_md::{
     AssistantCommand,
     CallCommand::*,
     CallMode,
-    HostCommand::{Assistant, Call, Navigation},
+    HostCommand::{Assistant, Call, Navigation, PhoneActive},
 };
 
 async fn status(hu: &mut DuplexStream, module: i32, value: i32) {
@@ -11,6 +11,106 @@ async fn status(hu: &mut DuplexStream, module: i32, value: i32) {
         expect(hu, MODULE_STATUS).await,
         proto::module_status(module, value)
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn bluetooth_hangup_clears_phone_state_without_extra_vr_writes() {
+    for channel in ["20772104", "20772105", "20062100"] {
+        replay(channel, |mut hu, session, host| async move {
+            for active in [true, false, false] {
+                session.send(PhoneActive(active)).await.unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            sync_input(&mut hu).await;
+            for active in [true, true, false, false] {
+                session.send(PhoneActive(active)).await.unwrap();
+            }
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            sync_input(&mut hu).await;
+            assert!(host.presses.lock().unwrap().is_empty());
+        })
+        .await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn call_release_stays_clean_across_phone_inactive() {
+    replay_call(
+        "20772104",
+        CallMode::MediaMic,
+        |mut hu, session, _| async move {
+            session.send(PhoneActive(true)).await.unwrap();
+            session
+                .send(Call(Start {
+                    microphone: false,
+                    muted: false,
+                }))
+                .await
+                .unwrap();
+            status(&mut hu, proto::VR_MODULE, 1).await;
+            expect(&mut hu, MEDIA_INIT).await;
+            session.send(PhoneActive(false)).await.unwrap();
+            session.send(Call(End)).await.unwrap();
+            expect(&mut hu, MEDIA_STOP).await;
+            status(&mut hu, proto::VR_MODULE, 0).await;
+            sync_input(&mut hu).await;
+        },
+    )
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn honda_call_and_phone_end_in_either_order_without_extra_vr_writes() {
+    for phone_first in [false, true] {
+        replay_call(
+            "20772104",
+            CallMode::MediaMic,
+            |mut hu, session, _| async move {
+                session.send(PhoneActive(true)).await.unwrap();
+                session
+                    .send(Call(Start {
+                        microphone: true,
+                        muted: false,
+                    }))
+                    .await
+                    .unwrap();
+                status(&mut hu, proto::VR_MODULE, 1).await;
+                expect(&mut hu, MEDIA_INIT).await;
+                expect(&mut hu, MIC_RECOG_START).await;
+                if phone_first {
+                    session.send(PhoneActive(false)).await.unwrap();
+                }
+                session.send(Call(End)).await.unwrap();
+                expect(&mut hu, MIC_RECORD_END).await;
+                expect(&mut hu, MEDIA_STOP).await;
+                status(&mut hu, proto::VR_MODULE, 0).await;
+                if !phone_first {
+                    sync_input(&mut hu).await;
+                    session.send(PhoneActive(false)).await.unwrap();
+                }
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                sync_input(&mut hu).await;
+            },
+        )
+        .await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn honda_hangup_leaves_an_independent_recorder_alone() {
+    replay("20772104", |mut hu, session, _| async move {
+        session.send(HostCommand::Microphone(true)).await.unwrap();
+        status(&mut hu, proto::VR_MODULE, 1).await;
+        expect(&mut hu, MIC_RECOG_START).await;
+        session.send(PhoneActive(true)).await.unwrap();
+        session.send(PhoneActive(false)).await.unwrap();
+        session.send(HostCommand::Microphone(false)).await.unwrap();
+        expect(&mut hu, MIC_RECORD_END).await;
+        status(&mut hu, proto::VR_MODULE, 0).await;
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        sync_input(&mut hu).await;
+    })
+    .await;
 }
 
 #[tokio::test(start_paused = true)]

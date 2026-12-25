@@ -644,7 +644,8 @@ impl<W: Sender> Session<'_, W> {
                 if message.service_type == HU_GO_TO_FOREGROUND {
                     self.send(GO_TO_FOREGROUND_RESPONSE, &[]).await?;
                 }
-                if self.init_format.is_some() && self.behavior.recover_video_on_foreground() {
+                if self.init_format.is_some() && self.behavior.video_profile().recover_on_foreground
+                {
                     match self.encoder {
                         Encoder::Stopped => {}
                         Encoder::Paused(_) => self.start_video().await?,
@@ -870,7 +871,8 @@ impl<W: Sender> Session<'_, W> {
         let table = self.channel_entry.preset;
         let resolution = self
             .behavior
-            .fixed_video_size()
+            .video_profile()
+            .fixed_size
             .map(|r| (r.width as i32, r.height as i32, "profile"))
             .or_else(|| {
                 self.settings
