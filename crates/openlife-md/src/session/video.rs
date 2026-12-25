@@ -21,6 +21,9 @@ pub struct VideoProfile {
     pub recover_on_foreground: bool,
     pub max_frame_bytes: Option<usize>,
     pub queue: Option<crate::VideoQueueLimits>,
+    /// Keyframe recovery schedule consumed by `StandardBehavior::set_video_recovery`
+    /// (and `ProfileBehavior`); `Session` does not read this field from
+    /// `SessionBehavior::video_profile()`.
     pub recovery: Option<VideoRecovery>,
 }
 

@@ -44,7 +44,7 @@ flowchart TD
 
 | 层级 | 定义位置 | 职责与覆盖规则 | 当前状态 |
 | --- | --- | --- | --- |
-| **L1 默认基线** | [`Profile::generic()`](../crates/openlife-profiles/src/lib.rs#L37) | 对应标准 `StandardBehavior`：所有 `Option` 为 `None`、布尔开关为 `false`，零额外定时器、零额外报文 | 稳定基线，不因单款车机问题修改默认值 |
+| **L1 默认基线** | [`Profile::generic()`](../crates/openlife-profiles/src/lib.rs#L28) | 对应标准 `StandardBehavior`：所有 `Option` 为 `None`、布尔开关为 `false`，零额外定时器、零额外报文 | 稳定基线，不因单款车机问题修改默认值 |
 | **L2 品牌基线** | [`honda::base()`](../crates/openlife-profiles/src/honda.rs#L10) | 基于 `Profile::generic()`，只覆写**同品牌多款车机共同验证**的共性参数 | 当前刻意保持等于 `Profile::generic()`，避免把单车特例提前泛化到整个本田品牌 |
 | **L3 具体渠道号** | [`honda::hu_20772104()`](../crates/openlife-profiles/src/honda.rs#L14) | 基于 `<brand>::base()`，仅修改该渠道号实车确认需要的字段；若某字段需撤回品牌基线设置，也可在此显式覆盖回 `None` / `false` | 已内置东风本田十一代思域 `20772104`（Honda CONNECT 3.0） |
 
@@ -52,7 +52,7 @@ flowchart TD
 
 CarLife 车机在握手阶段会发送 `HU_INFO` 与 `HU_STATISTIC_INFO`。由于实车抓包证实部分车机（例如本田 `20772104`）的 `HU_INFO` 中 `manufacturer` 与 `model` 均为空字符串，`openlife-profiles` 统一使用 `HU_STATISTIC_INFO` 的字段 4 `channel` 进行识别：
 
-[`openlife_profiles::resolve(channel: Option<&str>) -> Profile`](../crates/openlife-profiles/src/lib.rs#L59) 遵循以下匹配优先级：
+[`openlife_profiles::resolve(channel: Option<&str>) -> Profile`](../crates/openlife-profiles/src/lib.rs#L50) 遵循以下匹配优先级：
 
 1. **精确渠道号匹配（最高优先）**：例如 `Some("20772104") => honda::hu_20772104()`。
 2. **品牌前缀 / 规则匹配（按需引入）**：当确认某品牌前缀规则安全时，放在精确匹配之后；这是因为同品牌中可能存在例外渠道号（如参考上游 HeadSwap 记录的本田 CR-V 6 `21580005` 就不在 `2077`/`2083` 前缀内），且同一前缀下不同车型（如 `20772104` 与 `20772122`）可能需要各自的参数覆盖。
@@ -60,9 +60,9 @@ CarLife 车机在握手阶段会发送 `HU_INFO` 与 `HU_STATISTIC_INFO`。由�
 
 ### 2.3 跨层多来源参数覆盖优先级
 
-除了 `Profile` 内部的三层继承，运行期在 `openlife-md` 还会遇到宿主配置、渠道预设表与车机请求并存的情况，其优先级规则在 [session.rs](../crates/openlife-md/src/session.rs) 中固定如下：
+除了 `Profile` 内部的三层继承，运行期在 `openlife-md` 还会遇到宿主配置、渠道预设表与车机请求并存的情况，其优先级规则在 [session/inbound.rs](../crates/openlife-md/src/session/inbound.rs) 中固定如下：
 
-1. **视频画布分辨率**（首次 `HU_VIDEO_ENCODER_INIT` 锁定，见 [`screen_in_place_of`](../crates/openlife-md/src/session.rs#L1568)）：
+1. **视频画布分辨率**（首次 `HU_VIDEO_ENCODER_INIT` 锁定，见 [`screen_in_place_of`](../crates/openlife-md/src/session/inbound.rs#L867)）：
 
    `Profile.video.fixed_size`（`profile`） **>** `Machine.screen.size`（`config`） **>** `ChannelEntry.preset`（`channel_map`） **>** 车机请求 / 缺省回落 `1280×720`（`car`）
 
@@ -70,7 +70,7 @@ CarLife 车机在握手阶段会发送 `HU_INFO` 与 `HU_STATISTIC_INFO`。由�
 
    `Machine.screen.fps`（`config`） **>** `ChannelEntry.preset.fps`（`channel_map`） **>** 车机请求，限制 `3..=60`，缺省回落 `30`（`car`）
    - 收到动态变帧率 `HU_VIDEO_ENCODER_FRAME_RATE_CHANGE` 时，仅当 `Machine.screen.fps` 与 `ChannelEntry.preset` 都未设置且请求值在 `3..=60` 时才采纳新帧率；否则保留当前帧率并回复 `VIDEO_ENCODER_FRAME_RATE_CHANGE_DONE`。
-3. **模块控制（`HU_MODULE_CONTROL`）**（见 [`handle`](../crates/openlife-md/src/session.rs#L1367)）：
+3. **模块控制（`HU_MODULE_CONTROL`）**（见 [`handle`](../crates/openlife-md/src/session/inbound.rs#L662)）：
    - 标准媒体控制（`MUSIC_MODULE` 状态 `0`/`1` 对应 `Command::Pause`/`Command::Play`）优先于 `SessionBehavior::module_command()`。
    - 若 `!behavior.carlife_music()`（例如本田 `20772104` 处于蓝牙音源保护），会话直接拦截该 `MUSIC` 控制并回复 `MODULE_STATUS MUSIC=0`，不再触发手机播放/暂停。
    - 其余模块控制尝试 `behavior.module_command()`，并经 `behavior.accept_module_command()` 过滤后再投递给宿主。
@@ -96,7 +96,7 @@ CarLife 车机在握手阶段会发送 `HU_INFO` 与 `HU_STATISTIC_INFO`。由�
 
 ### 3.1 `Profile`、`VideoProfile`、`AudioProfile` 与 `Hud` 字段总表
 
-代码定义见 [crates/openlife-profiles/src/lib.rs](../crates/openlife-profiles/src/lib.rs#L10-L64) 与 [crates/openlife-profiles/src/honda.rs](../crates/openlife-profiles/src/honda.rs#L14-L57)。
+代码定义见 [crates/openlife-profiles/src/lib.rs](../crates/openlife-profiles/src/lib.rs#L11-L55) 与 [crates/openlife-profiles/src/honda.rs](../crates/openlife-profiles/src/honda.rs#L14-L58)。
 
 | 字段 | 类型 | `Profile::generic()` | `honda::hu_20772104()` | 对应的 `SessionBehavior` 接口 | 运行时效果与本田 `20772104` 依据 |
 | --- | --- | --- | --- | --- | --- |
@@ -120,8 +120,8 @@ CarLife 车机在握手阶段会发送 `HU_INFO` 与 `HU_STATISTIC_INFO`。由�
 
 为了保持首版简洁，[`crates/openlife-profiles/src/behavior.rs`](../crates/openlife-profiles/src/behavior.rs) 中还有 3 处尚未提升为 `Profile` 配置字段的本田实现：
 
-1. **路名格式化与结束包**：当 `Profile.hud.is_some()` 时，`HudState::send_turn` 直接调用 [`honda::cluster_road`](../crates/openlife-profiles/src/honda.rs#L62)。通用和本田在路线结束或换源时，若箭头已显示且仍订阅，先发 `action=3, next_turn=24`，再立即发 `NAVI=0`。结束包路名通用为空，本田用“目的地”。Ch4 播完不重复发 `NAVI=0`。
-2. **蓝牙音乐保护门控**：[`ProfileBehavior::carlife_music`](../crates/openlife-profiles/src/behavior.rs#L208-L210) 目前直接判断 `self.profile.channel == Some(honda::CHANNEL_20772104) && self.bluetooth_music`。
+1. **路名格式化与结束包**：当 `Profile.hud.is_some()` 时，`HudState::send_turn` 直接调用 [`honda::cluster_road`](../crates/openlife-profiles/src/honda.rs#L63)。通用和本田在路线结束或换源时，若箭头已显示且仍订阅，先发 `action=3, next_turn=24`，再立即发 `NAVI=0`。结束包路名通用为空，本田用“目的地”。Ch4 播完不重复发 `NAVI=0`。
+2. **蓝牙音乐保护门控**：[`ProfileBehavior::carlife_music`](../crates/openlife-profiles/src/behavior.rs#L291-L293) 目前直接判断 `self.profile.channel == Some(honda::CHANNEL_20772104) && self.bluetooth_music`。
 3. **HUD 距离跳变阈值**：`HudState::update_turn` 中的 `40 m` 距离反增豁免阈值目前为常量。
 
 > **架构约定**：如果后续新增第二个品牌或新车型恰好需要其中某项能力但具体阈值/格式不同，**不要**在 `behavior.rs` 里继续追加 `if channel == ...` 分支，而应先把对应配置抽成 `Profile` / `Hud` 上的明确字段（例如 `protect_bluetooth_music: bool` 或 `RoadFormat` 枚举），保持状态机逻辑唯一。

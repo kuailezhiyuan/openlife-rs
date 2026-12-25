@@ -181,6 +181,8 @@ impl ProfileBehavior {
         self
     }
 
+    /// Return the active profile with `with_video_config` applied.
+    /// Dynamic `with_audio_config` overrides are evaluated per turn/call via `audio_profile()` and `explain()`.
     pub fn profile(&self) -> Profile {
         self.profile
     }

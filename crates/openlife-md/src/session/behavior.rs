@@ -147,6 +147,8 @@ pub trait SessionBehavior: Send {
     /// Video sizing, pause keepalive, foreground recovery, frame cap and queue limits.
     /// `fixed_size` overrides the first INIT independently of frame rate;
     /// `queue` is sampled at connection and after each channel identification.
+    /// `recovery` is not read by `Session` from this method; configure keyframe recovery
+    /// via `StandardBehavior::set_video_recovery` (or `ProfileBehavior`).
     fn video_profile(&self) -> crate::VideoProfile {
         crate::VideoProfile::default()
     }
