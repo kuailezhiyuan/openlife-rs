@@ -3,8 +3,7 @@ use super::*;
 use crate::{
     AssistantMode::VrHalfDuplex,
     CallCommand,
-    HostCommand::{Call, PhoneState},
-    PhoneState::{Active, Idle},
+    HostCommand::{Call, PhoneActive},
 };
 
 async fn vr_status(car: &mut Car, state: i32) {
@@ -23,16 +22,16 @@ async fn phone_edges_share_the_fifo_without_extra_vr_writes() {
         |pipe| Gated(pipe, tx),
         |mut car, session, _| async move {
             let info = gated_info(&mut car, &mut gates).await;
-            for state in [Idle, Active, Active, Idle, Idle] {
-                session.try_send(PhoneState(state)).unwrap();
+            for active in [false, true, true, false, false] {
+                session.try_send(PhoneActive(active)).unwrap();
             }
             // Commands and phone state occupy the same eight FIFO slots.
             for _ in 0..3 {
                 session.try_send(HostCommand::Microphone(false)).unwrap();
             }
             assert!(matches!(
-                session.try_send(PhoneState(Active)),
-                Err(TrySendError::Full(PhoneState(Active)))
+                session.try_send(PhoneActive(true)),
+                Err(TrySendError::Full(PhoneActive(true)))
             ));
             car.expect_silence(Duration::from_millis(25)).await;
             confirm_info(&mut car, info).await;
@@ -51,7 +50,7 @@ async fn generic_downlink_hangup_only_stops_the_tts_player() {
     let host = &Host::with_call_mode(CallMode::DownlinkOnly);
     host.connect(65536, |mut car, session, _| async move {
         car.introduce("20062100").await;
-        session.send(PhoneState(Active)).await.unwrap();
+        session.send(PhoneActive(true)).await.unwrap();
         session
             .try_send(Call(CallCommand::Start {
                 microphone: false,
@@ -59,7 +58,7 @@ async fn generic_downlink_hangup_only_stops_the_tts_player() {
             }))
             .unwrap();
         car.expect(NAVI_TTS_INIT).await;
-        session.send(PhoneState(Idle)).await.unwrap();
+        session.send(PhoneActive(false)).await.unwrap();
         car.expect_silence(Duration::from_millis(200)).await;
         session.try_send(Call(CallCommand::End)).unwrap();
         car.expect(NAVI_TTS_END).await;
@@ -91,8 +90,8 @@ async fn a_phone_idle_edge_cannot_reset_live_recording_or_playback() {
                 car.expect(VR_INIT).await;
                 car.expect(VR_DATA).await;
             }
-            session.send(PhoneState(Active)).await.unwrap();
-            session.send(PhoneState(Idle)).await.unwrap();
+            session.send(PhoneActive(true)).await.unwrap();
+            session.send(PhoneActive(false)).await.unwrap();
             car.expect_silence(Duration::from_millis(2050)).await;
             assert_eq!(*host.releases.lock().unwrap(), 0);
         })

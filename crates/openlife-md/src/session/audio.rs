@@ -1,7 +1,7 @@
 //! One audio owner per connection. Commands plan a bounded batch of steps;
 //! only the session drives it, one local write confirmation at a time.
 use super::assistant::{AssistantState, Turn};
-use super::behavior::{HostCommand, PhoneState, SessionEvent};
+use super::behavior::{HostCommand, SessionEvent};
 use super::call::{Call, CallCommand, CallMode};
 use super::voice::{AssistantCommand, MicOwner, VrStatus};
 use super::{Prompt, Session, ASSISTANT_TTS_IDLE, TTS_HOLD};
@@ -136,10 +136,6 @@ impl<W: Sender> Session<'_, W> {
             && !matches!(self.prompt, Prompt::Waiting)
     }
 
-    fn phone_state(&mut self, state: PhoneState) {
-        self.audio.phone_active = matches!(state, PhoneState::Active);
-    }
-
     pub(super) fn audio_deadline(&self) -> Option<Instant> {
         if !self.audio_ready() {
             return None;
@@ -196,7 +192,7 @@ impl<W: Sender> Session<'_, W> {
         match command {
             Some(HostCommand::Navigation(nav)) => self.dispatch(SessionEvent::Host(nav)).await?,
             Some(HostCommand::Call(cmd)) => self.plan_call(cmd),
-            Some(HostCommand::PhoneState(state)) => self.phone_state(state),
+            Some(HostCommand::PhoneActive(active)) => self.audio.phone_active = active,
             None => {
                 self.audio.phone_active = false;
                 self.plan_call(CallCommand::End);

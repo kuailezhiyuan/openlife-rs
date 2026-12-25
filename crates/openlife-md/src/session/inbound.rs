@@ -644,7 +644,8 @@ impl<W: Sender> Session<'_, W> {
                 if message.service_type == HU_GO_TO_FOREGROUND {
                     self.send(GO_TO_FOREGROUND_RESPONSE, &[]).await?;
                 }
-                if self.init_format.is_some() && self.behavior.recover_video_on_foreground() {
+                if self.init_format.is_some() && self.behavior.video_profile().recover_on_foreground
+                {
                     match self.encoder {
                         Encoder::Stopped => {}
                         Encoder::Paused(_) => self.start_video().await?,
@@ -664,9 +665,11 @@ impl<W: Sender> Session<'_, W> {
                     return Ok(());
                 };
                 self.ports.delegate.event(Event::ModuleControl(control));
-                let music = command_for_control(control);
-                let music_idle = music.is_some() && !self.behavior.carlife_music();
-                let command = music
+                let standard = command_for_control(control);
+                let music_idle = control.module == proto::MUSIC_MODULE
+                    && standard.is_some()
+                    && !self.behavior.carlife_music();
+                let command = standard
                     .or_else(|| self.behavior.module_command(control))
                     .filter(|&cmd| {
                         !music_idle
@@ -686,15 +689,7 @@ impl<W: Sender> Session<'_, W> {
                 if music_idle {
                     return self.report_music(proto::MUSIC_IDLE).await;
                 }
-                let Some(command) = command else {
-                    return Ok(());
-                };
-                if music.is_some() {
-                    let active = command == Command::Play;
-                    if let Err(error) = self.ports.input.music_source(active).await {
-                        tracing::warn!(?error, active, "carlife.music_source_failed");
-                    }
-                } else {
+                if let Some(command) = command {
                     self.send_panel_input(PanelInput::Command(command)).await;
                 }
             }
@@ -876,7 +871,8 @@ impl<W: Sender> Session<'_, W> {
         let table = self.channel_entry.preset;
         let resolution = self
             .behavior
-            .fixed_video_size()
+            .video_profile()
+            .fixed_size
             .map(|r| (r.width as i32, r.height as i32, "profile"))
             .or_else(|| {
                 self.settings

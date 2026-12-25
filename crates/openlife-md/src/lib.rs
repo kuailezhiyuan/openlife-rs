@@ -20,13 +20,12 @@ pub use openlife_proto::*;
 pub use outlet::{VideoAdmission, VideoQueueLimits, VideoQueueSnapshot};
 pub use session::assistant::{AssistantMode, AssistantState, AudioProfile};
 pub use session::behavior::{
-    HostCommand, HostNavigation, KeyframeReason, NavigationStatus, PhoneState, RouteId,
-    SessionAction, SessionBehavior, SessionEvent, SessionHandle, StandardBehavior,
-    VideoEncoderState,
+    HostCommand, HostNavigation, KeyframeReason, NavigationStatus, RouteId, SessionAction,
+    SessionBehavior, SessionEvent, SessionHandle, StandardBehavior, VideoEncoderState,
 };
 pub use session::call::{CallCommand, CallMode};
 pub use session::handshake::{HandshakeEvent, HandshakeStep};
 pub use session::native::{NativeError, NativeSession};
 pub use session::panel::{Contact, PanelInput, TouchEvent, TouchPhase};
-pub use session::video::VideoRecovery;
+pub use session::video::{VideoProfile, VideoRecovery};
 pub use session::voice::AssistantCommand;

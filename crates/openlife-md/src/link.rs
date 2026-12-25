@@ -21,18 +21,6 @@ pub trait Input: Send + Sync {
     /// Keyframe requests always use this method.
     fn press(&self, command: Command) -> BoxFuture<'_, io::Result<()>>;
 
-    /// The HU requests that the CarLife music source become active or inactive.
-    /// Override to handle source changes separately from physical play/pause keys.
-    /// Each accepted request is delivered once, including repeats.
-    fn music_source(&self, active: bool) -> BoxFuture<'_, io::Result<()>> {
-        let command = if active {
-            Command::Play
-        } else {
-            Command::Pause
-        };
-        self.panel_input(crate::PanelInput::Command(command))
-    }
-
     /// Called once per accepted panel input. Override to receive all pointer IDs,
     /// phases and voice key releases. The default forwards representable commands
     /// to `press` using the two legacy touch slots (IDs 0 and 1).

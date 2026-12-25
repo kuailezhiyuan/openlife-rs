@@ -153,6 +153,7 @@ impl ProfileBehavior {
     }
 
     /// Apply host video settings after selecting the channel's [`Profile`].
+    /// If `video.recovery` is set, `retry_interval` must be non-zero.
     pub fn with_video_config(
         mut self,
         configure: impl Fn(&mut VideoProfile) + Send + Sync + 'static,
@@ -186,11 +187,85 @@ impl ProfileBehavior {
 
     /// Format the active profile and each field's effective static/override layer.
     pub fn explain(&self) -> String {
-        explain_profile(self.reported_channel.as_deref(), &self.profile)
+        let mut effective = self.profile;
+        effective.audio = self.audio_profile();
+        explain_profile(self.reported_channel.as_deref(), &effective)
     }
 
     fn navi_active(&self) -> bool {
         self.hud.route.is_some() || (self.tts_requires_navi() && self.hud.tts_holds_navi)
+    }
+
+    fn on_channel_id(&mut self, channel: Option<&str>) {
+        self.reported_channel = channel.map(str::to_owned);
+        let mut profile = resolve(channel);
+        if let Some(configure) = &self.video_config {
+            configure(&mut profile.video);
+        }
+        if profile != self.profile {
+            self.held = None;
+            self.hud.clear_turn();
+            self.profile = profile;
+            self.standard.set_video_recovery(profile.video.recovery);
+        }
+    }
+
+    fn reconcile_navi(&mut self, was_active: bool, emit_tts_init: bool) -> Vec<SessionAction> {
+        let mut actions = Vec::new();
+        let active = self.navi_active();
+        if !was_active && active {
+            actions.push(SessionAction::SetNaviModule(NavigationStatus::Running));
+        } else if was_active && !active {
+            self.hud.clear_route();
+            actions.push(SessionAction::SetNaviModule(NavigationStatus::Idle));
+        }
+        if emit_tts_init {
+            actions.push(SessionAction::EmitTtsInit);
+        }
+        actions
+    }
+
+    fn on_hud_event(
+        &mut self,
+        now: Instant,
+        config: Hud,
+        event: SessionEvent,
+    ) -> Vec<SessionAction> {
+        use HostNavigation::*;
+        use SessionEvent::*;
+        match event {
+            Host(TurnChanged(route, turn)) if matches!(turn.action, 1 | 2) => {
+                self.hud
+                    .update_turn(now, config, &mut self.standard, route, turn)
+            }
+            Host(TurnPending(route)) => {
+                if self.hud.route == Some(route) {
+                    self.hud.latest = None;
+                    self.hud.due = None;
+                }
+                Vec::new()
+            }
+            Host(TurnHidden(_) | TurnChanged(..)) => {
+                self.hud.clear_turn();
+                self.standard.on_event(now, event)
+            }
+            TbtSubscription(active) => {
+                let actions = self.standard.on_event(now, event);
+                if !active {
+                    self.hud.sent = None;
+                    self.hud.due = None;
+                } else if self.hud.sent.is_none() {
+                    return self.hud.send_turn(now, &mut self.standard);
+                }
+                actions
+            }
+            Tick { .. } if self.hud.due.is_some_and(|at| at <= now) => {
+                let mut actions = self.standard.on_event(now, event);
+                actions.extend(self.hud.send_turn(now, &mut self.standard));
+                actions
+            }
+            _ => self.standard.on_event(now, event),
+        }
     }
 }
 
@@ -199,24 +274,8 @@ impl SessionBehavior for ProfileBehavior {
         self.subscriptions
     }
 
-    fn fixed_video_size(&self) -> Option<openlife_md::machine::Size> {
-        self.profile.video.fixed_size
-    }
-
-    fn video_pause_keepalive(&self) -> Option<Duration> {
-        self.profile.video.pause_keepalive
-    }
-
-    fn recover_video_on_foreground(&self) -> bool {
-        self.profile.video.recover_on_foreground
-    }
-
-    fn max_video_frame_bytes(&self) -> Option<usize> {
-        self.profile.video.max_frame_bytes
-    }
-
-    fn video_queue_limits(&self) -> Option<crate::VideoQueueLimits> {
-        self.profile.video.queue
+    fn video_profile(&self) -> VideoProfile {
+        self.profile.video
     }
 
     fn feature_configs(&mut self, configs: &[(String, i32)]) {
@@ -316,19 +375,8 @@ impl SessionBehavior for ProfileBehavior {
         // on a head unit that needs it.
         let was_active = self.navi_active();
         if let ChannelId(channel) = &event {
-            self.reported_channel = channel.clone();
-            let mut profile = resolve(channel.as_deref());
-            if let Some(configure) = &self.video_config {
-                configure(&mut profile.video);
-            }
-            if profile != self.profile {
-                self.held = None;
-                self.hud.clear_turn();
-                self.profile = profile;
-                self.standard.set_video_recovery(profile.video.recovery);
-            }
+            self.on_channel_id(channel.as_deref());
         }
-        let mut actions = Vec::new();
         match &event {
             Host(RouteStarted(route)) => self.hud.set_route(Some(*route)),
             // A subscribed card can precede both RouteStarted and the HU ID.
@@ -358,53 +406,11 @@ impl SessionBehavior for ProfileBehavior {
             || (controls_navi
                 && matches!(event, Host(RouteStarted(_) | RouteEnded(_) | SourceChanged)))
         {
-            let active = self.navi_active();
-            if !was_active && active {
-                actions.push(SessionAction::SetNaviModule(NavigationStatus::Running));
-            } else if was_active && !active {
-                self.hud.clear_route();
-                actions.push(SessionAction::SetNaviModule(NavigationStatus::Idle));
-            }
-            if matches!(event, TtsStarting) {
-                actions.push(SessionAction::EmitTtsInit);
-            }
-            return actions;
+            return self.reconcile_navi(was_active, matches!(event, TtsStarting));
         }
-        let Some(config) = self.profile.hud else {
-            return self.standard.on_event(now, event);
-        };
-        match event {
-            Host(TurnChanged(route, turn)) if matches!(turn.action, 1 | 2) => {
-                self.hud
-                    .update_turn(now, config, &mut self.standard, route, turn)
-            }
-            Host(TurnPending(route)) => {
-                if self.hud.route == Some(route) {
-                    self.hud.latest = None;
-                    self.hud.due = None;
-                }
-                Vec::new()
-            }
-            Host(TurnHidden(_) | TurnChanged(..)) => {
-                self.hud.clear_turn();
-                self.standard.on_event(now, event)
-            }
-            TbtSubscription(active) => {
-                let actions = self.standard.on_event(now, event);
-                if !active {
-                    self.hud.sent = None;
-                    self.hud.due = None;
-                } else if self.hud.sent.is_none() {
-                    return self.hud.send_turn(now, &mut self.standard);
-                }
-                actions
-            }
-            Tick { .. } if self.hud.due.is_some_and(|at| at <= now) => {
-                let mut actions = self.standard.on_event(now, event);
-                actions.extend(self.hud.send_turn(now, &mut self.standard));
-                actions
-            }
-            _ => self.standard.on_event(now, event),
+        match self.profile.hud {
+            Some(config) => self.on_hud_event(now, config, event),
+            None => self.standard.on_event(now, event),
         }
     }
 }

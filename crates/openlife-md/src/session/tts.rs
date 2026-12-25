@@ -1,18 +1,19 @@
 //! Ch4 shares the ordered audio queue. Only the first PCM waits for NAVI.
 use super::audio::{AudioState, AudioStep::*};
 use super::{Prompt, Session};
-use crate::frame;
+use crate::{frame, proto};
 use openlife_proto::{media::Navi, transport::Sender};
 use tokio::time::Instant;
 
 impl<W: Sender> Session<'_, W> {
     pub(super) fn send_navi(&mut self, item: Navi) {
         let takeover = self.audio.finishing();
+        let running = self.vr_module == proto::VR_RUNNING;
         let playing = matches!(self.prompt, Prompt::Playing { .. });
         match item {
             Navi::Format { rate, channels } => {
                 if takeover {
-                    self.audio.release(false, playing);
+                    self.audio.release(running, playing);
                 } else if self.navi_format != Some((rate, channels)) {
                     self.close_navi();
                 } else {
@@ -32,7 +33,7 @@ impl<W: Sender> Session<'_, W> {
                     return;
                 }
                 if takeover {
-                    self.audio.release(false, playing);
+                    self.audio.release(running, playing);
                 }
                 if takeover || matches!(self.prompt, Prompt::Closed) {
                     self.audio.queue.push_back(TtsInit);
@@ -83,7 +84,8 @@ impl<W: Sender> Session<'_, W> {
             .is_some_and(|at| at <= Instant::now())
         {
             if self.audio.finishing() {
-                self.audio.release(false, true);
+                let running = self.vr_module == proto::VR_RUNNING;
+                self.audio.release(running, true);
                 return;
             }
             self.close_navi();

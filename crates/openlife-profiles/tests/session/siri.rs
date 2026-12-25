@@ -1,5 +1,5 @@
 use super::*;
-use openlife_md::{AssistantCommand::*, HostCommand::Assistant, InputEvent, PhoneState};
+use openlife_md::{AssistantCommand::*, HostCommand::Assistant, InputEvent};
 use tokio::time::advance;
 
 async fn mic_block(hu: &mut DuplexStream, bytes: &[u8]) {
@@ -211,8 +211,11 @@ async fn vr_finish(hu: &mut DuplexStream) {
 #[tokio::test(start_paused = true)]
 async fn honda_wakes_after_bluetooth_hangup_and_keeps_the_siri_tail() {
     replay("20772104", |mut hu, session, host| async move {
-        for state in [PhoneState::Active, PhoneState::Idle, PhoneState::Idle] {
-            session.send(HostCommand::PhoneState(state)).await.unwrap();
+        for active in [true, false, false] {
+            session
+                .send(HostCommand::PhoneActive(active))
+                .await
+                .unwrap();
         }
         sync_input(&mut hu).await;
         advance(Duration::from_millis(600)).await;

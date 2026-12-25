@@ -66,10 +66,6 @@ still observes raw input even when filtered by `SessionBehavior`. Override
 (`TouchPhase`) and voice key press/release events (`PanelInput::VoiceKey(bool)`).
 The default `Input::panel_input` forwards legacy two-slot touches and mapped
 keys to `Input::press`, which is also used directly for `Command::KeyFrame`.
-`Input::music_source(bool)` receives each accepted music source request from the
-head unit, including repeats. By default it forwards `true` as `Play` and `false`
-as `Pause` through `panel_input`. Override it to handle source changes separately
-from physical keys.
 `InputEvent` preserves optional second coordinates, including (0, 0).
 `PackedTouch` carries up to ten explicit pointer IDs with an Android action.
 The decoder does not infer contacts or synthesize gestures.
@@ -114,9 +110,8 @@ open, and maps Ch1 `VR=1` to `Command::Siri` with 1500 ms VR echo suppression
 and 500 ms cross-channel voice-key debounce (preserved across channel
 identification). Custom behaviors can:
 
-- Configure video sizing and recovery (`fixed_video_size`,
-  `video_pause_keepalive`, `recover_video_on_foreground`,
-  `max_video_frame_bytes`, `video_queue_limits`, and `VideoRecovery`).
+- Configure video sizing and recovery (`video_profile` / `VideoProfile` and
+  `VideoRecovery`).
 - Expire queued music PCM (`media_max_age`), protect Bluetooth audio sources
   (`feature_configs`, `carlife_music`), and defer Ch4 TTS until `NAVI` opens
   (`tts_requires_navi`).
@@ -131,7 +126,7 @@ identification). Custom behaviors can:
 Keep the `SessionHandle` passed to `Delegate::connected`. Navigation
 (`HostCommand::Navigation`), assistant (`HostCommand::Assistant`), standalone
 microphone (`HostCommand::Microphone(bool)`), call (`HostCommand::Call`), and
-phone state (`HostCommand::PhoneState(PhoneState)`) share one bounded FIFO
+phone call state (`HostCommand::PhoneActive(bool)`) share one bounded FIFO
 (capacity 8) and are exported by `openlife_md`.
 Use `try_send` in callbacks and `send().await` outside the session loop.
 Success means the command was queued. These commands wait until the initial
@@ -265,16 +260,12 @@ The host sends `CallCommand::Microphone`, `CallCommand::Pcm` and `CallCommand::E
 Clear call state in `Delegate::session(false)` as well, since a disconnect can interrupt pending writes.
 Non-muted calls take over ordinary media, prompt and voice audio, so wait for `call_changed(None)` before reopening normal streams.
 
-Even when all audio goes over Bluetooth HFP, report call start with
-`session.try_send(HostCommand::PhoneState(PhoneState::Active))` and hangup with
-`session.try_send(HostCommand::PhoneState(PhoneState::Idle))`. `PhoneState` only
-tracks system call activity (active calls block native acquisition); hangup and
-reset do not send extra `VR=0`, `VR_AUDIO_INTERRUPT` or
-`TELE_STATE_CHANGE_IDLE` packets. Only calls managed through `CallCommand`
-release VR on `CallCommand::End`.
-When switching phones or when a phone leaves, send
-`HostCommand::PhoneState(PhoneState::Reset)` to clear its state without implying
-a hangup (retry on a full FIFO before switching sources).
+Even when call audio stays on Bluetooth HFP, report active calls with
+`session.try_send(HostCommand::PhoneActive(true))` and clear them with
+`HostCommand::PhoneActive(false)` on hangup or when a phone disconnects
+(retrying on a full FIFO before switching sources). Active calls block native
+session acquisition, while CarLife-managed call audio is controlled
+independently through `CallCommand`.
 
 ```rust
 let start = CallCommand::Start {

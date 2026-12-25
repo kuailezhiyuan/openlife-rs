@@ -144,29 +144,11 @@ pub trait SessionBehavior: Send {
     /// Snapshot any call-specific behavior on admission and clear it after release.
     fn call_changed(&mut self, _mode: Option<crate::CallMode>) {}
 
-    /// Override the first INIT size independently of the frame rate.
-    fn fixed_video_size(&self) -> Option<crate::machine::Size> {
-        None
-    }
-
-    /// Interval between empty VIDEO_DATA messages while paused on v2 or later.
-    fn video_pause_keepalive(&self) -> Option<Duration> {
-        None
-    }
-
-    fn recover_video_on_foreground(&self) -> bool {
-        false
-    }
-
-    /// Maximum VIDEO_DATA access unit size, excluding protocol headers.
-    fn max_video_frame_bytes(&self) -> Option<usize> {
-        None
-    }
-
-    /// Limit the unsent video chain and wait for an IDR after loss.
-    /// Sampled at connection and after each channel identification.
-    fn video_queue_limits(&self) -> Option<crate::VideoQueueLimits> {
-        None
+    /// Video sizing, pause keepalive, foreground recovery, frame cap and queue limits.
+    /// `fixed_size` overrides the first INIT independently of frame rate;
+    /// `queue` is sampled at connection and after each channel identification.
+    fn video_profile(&self) -> crate::VideoProfile {
+        crate::VideoProfile::default()
     }
 
     /// Whether `filter_media` inspects or modifies outgoing track/artwork.
@@ -300,26 +282,15 @@ impl SessionBehavior for StandardBehavior {
     }
 }
 
-/// System phone state, independent of whether call audio uses CarLife or Bluetooth.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum PhoneState {
-    /// A call is active on the current phone.
-    Active,
-    /// No call is active on the current phone.
-    Idle,
-    /// Forget a departing phone's call state without implying a hangup.
-    #[default]
-    Reset,
-}
-
 #[derive(Debug, PartialEq, Eq)]
 pub enum HostCommand {
     Navigation(HostNavigation),
     /// A non-muted call owns audio until End has been written. Use one producer
     /// for the call and resume ordinary feeds after Delegate::call_changed(None).
     Call(crate::CallCommand),
-    /// Report phone state even when no call PCM reaches this session.
-    PhoneState(PhoneState),
+    /// Report whether a system phone call is active, even when call audio stays on Bluetooth HFP.
+    /// Active calls block native session acquisition.
+    PhoneActive(bool),
     /// Standalone capture, independent of ordinary navigation prompts.
     Microphone(bool),
     /// An explicit turn owns speech playback and capture until End or call takeover.

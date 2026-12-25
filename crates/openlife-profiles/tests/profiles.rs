@@ -103,7 +103,7 @@ fn video_config_overrides_persist_across_channels_without_changing_identity() {
             video.recover_on_foreground = false;
         });
 
-    assert!(!behavior.recover_video_on_foreground());
+    assert!(!behavior.video_profile().recover_on_foreground);
     assert!(behavior.carlife_music());
     assert!(behavior
         .explain()
@@ -114,7 +114,7 @@ fn video_config_overrides_persist_across_channels_without_changing_identity() {
     for _ in 0..2 {
         behavior.on_event(Instant::now(), ChannelId(Some("20772104".into())));
         assert_eq!(behavior.profile().channel, Some("20772104"));
-        assert!(!behavior.recover_video_on_foreground());
+        assert!(!behavior.video_profile().recover_on_foreground);
         assert!(!behavior.carlife_music());
         assert!(behavior.tts_requires_navi());
         let summary = behavior.explain();
@@ -139,4 +139,22 @@ fn video_config_overrides_persist_across_channels_without_changing_identity() {
     assert!(static_honda.contains("video.recover_on_foreground=true(headunit)"));
     assert!(static_honda.contains("video.queue=Some("));
     assert!(static_honda.contains("video.recovery=Some("));
+}
+
+#[test]
+fn explain_reflects_audio_config_overrides() {
+    let mut behavior = ProfileBehavior::new(Default::default()).with_audio_config(|audio| {
+        audio.assistant = AssistantMode::TtsHalfDuplex;
+        audio.call = CallMode::VrDuplex;
+    });
+
+    behavior.on_event(Instant::now(), ChannelId(Some("20772104".into())));
+    let honda_summary = behavior.explain();
+    assert!(honda_summary.contains("audio.assistant=TtsHalfDuplex(override)"));
+    assert!(honda_summary.contains("audio.call=VrDuplex(override)"));
+
+    behavior.on_event(Instant::now(), ChannelId(Some("20772105".into())));
+    let generic_summary = behavior.explain();
+    assert!(generic_summary.contains("audio.assistant=TtsHalfDuplex(generic)"));
+    assert!(generic_summary.contains("audio.call=VrDuplex(override)"));
 }

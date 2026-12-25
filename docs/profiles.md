@@ -101,17 +101,17 @@ CarLife 车机在握手阶段会发送 `HU_INFO` 与 `HU_STATISTIC_INFO`。由�
 | 字段 | 类型 | `Profile::generic()` | `honda::hu_20772104()` | 对应的 `SessionBehavior` 接口 | 运行时效果与本田 `20772104` 依据 |
 | --- | --- | --- | --- | --- | --- |
 | `channel` | `Option<&'static str>` | `None` | `Some("20772104")` | — | 标识命中的精确渠道号 |
-| `video.fixed_size` | `Option<Size>` | `None` | `Some(1280×720)` | `fixed_video_size()` | 覆盖车机请求的 `1024×768`，固定为 720p；帧率仍按表独立协商 |
-| `video.pause_keepalive` | `Option<Duration>` | `None` | `Some(2s)` | `video_pause_keepalive()` | CarLife v2+ 视频 `PAUSE` 期间每 2 秒发送空 `VIDEO_DATA` 保活 |
-| `video.recover_on_foreground` | `bool` | `false` | `true` | `recover_video_on_foreground()` | `PAUSE` 后收到 `HU_GO_TO_FOREGROUND` / `HU_VEHICLE_FOREGROUND` 恢复出图并等新 IDR；播放中收到则按节流请求 IDR；不绕过首次 `START` |
-| `video.max_frame_bytes` | `Option<usize>` | `None`（走协议上限 600 KiB） | `Some(580_000)` | `max_video_frame_bytes()` | 单个完整视频 AU（含 SPS/PPS，不含协议头）超过 580,000 B 时丢弃并锁定等待新 IDR |
-| `video.queue` | `Option<VideoQueueLimits>` | `None`（仅 8 帧容量，优先保关键帧） | `Some(256 KiB, 250 ms)` | `video_queue_limits()` | 控制 8 帧队列总字节数与单帧最大等待时长；溢出或过期整链清理并阻断依赖帧直至新 IDR |
+| `video.fixed_size` | `Option<Size>` | `None` | `Some(1280×720)` | `video_profile()` | 覆盖车机请求的 `1024×768`，固定为 720p；帧率仍按表独立协商 |
+| `video.pause_keepalive` | `Option<Duration>` | `None` | `Some(2s)` | `video_profile()` | CarLife v2+ 视频 `PAUSE` 期间每 2 秒发送空 `VIDEO_DATA` 保活 |
+| `video.recover_on_foreground` | `bool` | `false` | `true` | `video_profile()` | `PAUSE` 后收到 `HU_GO_TO_FOREGROUND` / `HU_VEHICLE_FOREGROUND` 恢复出图并等新 IDR；播放中收到则按节流请求 IDR；不绕过首次 `START` |
+| `video.max_frame_bytes` | `Option<usize>` | `None`（走协议上限 600 KiB） | `Some(580_000)` | `video_profile()` | 单个完整视频 AU（含 SPS/PPS，不含协议头）超过 580,000 B 时丢弃并锁定等待新 IDR |
+| `video.queue` | `Option<VideoQueueLimits>` | `None`（仅 8 帧容量，优先保关键帧） | `Some(256 KiB, 250 ms)` | `video_profile()` | 控制 8 帧队列总字节数与单帧最大等待时长；溢出或过期整链清理并阻断依赖帧直至新 IDR |
 | `video.recovery` | `Option<VideoRecovery>` | `None` | `Some(refresh 2s, retry 1.5s)` | `StandardBehavior::set_video_recovery()` | 本地写入合格 IDR 后 2 秒在队列空闲时请求刷新（繁忙每 100 ms 复查）；丢失等待期间每 1.5 秒重试 |
 | `media_max_age` | `Option<Duration>` | `None` | `Some(300ms)` | `media_max_age()` | 过期丢弃超过 300 ms 的排队音乐 PCM（`Format` 与 `Ended` 永不过期），并开启 PCM 本地写确认 |
 | `duplicate_down_window` | `Option<Duration>` | `None` | `Some(150ms)` | `accept_input()` | 未抬起时过滤 150 ms 内同坐标单指重复 `DOWN`（过滤后 `Delegate::event` 仍可观察原始事件） |
 | `hud` | `Option<Hud>` | `None` | `Some(1s)` | `tts_requires_navi()`, `on_event()`, `next_deadline()` | 启用 HUD 协调：首次 `SHOW` 前补一次 `NAVI=1`；同向同路名且距离未反增 ≥40 m 时按 `update_interval` (1s) 合并；静默或重复上报相同内容时不发 `UPDATE`；`TurnPending` 保留屏幕显示但暂停刷新；路线结束或换源时立即释放 NAVI，Ch4 继续播完；路名按 24 显示格 / 14 码点 / 31 字节裁剪补空格，空路名补中文 |
 | `audio.assistant` | `AssistantMode` | `TtsHalfDuplex` | `VrHalfDuplex` | `audio_profile()` | 通用和本田基线默认 Ch4 TTS 半双工，仅 `20772104` 默认 Ch5 VR 半双工。宿主可用 `ProfileBehavior::with_audio_config` 显式覆盖。每轮在 `AssistantCommand::Start` 时固定模式，Ch5 回复使用 `Reply` 和 16 kHz 单声道 PCM16LE，`ReplyAt` 仅用于 Ch4。Ch5 `VrHalfDuplex` 的正常 `ReplyEnded`/`Finish` 播过 PCM 后先发 `VR=0`、2 秒后发 `VR_STOP` + `VR_AUDIO_INTERRUPT` 再触发 `voice_released`，连续回复首包 PCM 发 `VR=1 → VR_STOP → VR_INIT → VR_DATA`，硬 `End`/回听/抢占立即 `VR_STOP` 均属 `openlife-md` 通用逻辑（Ch4 与全双工不变；受小米对照启发，尚未实车验证）。 |
-| `audio.call` | `CallMode` | `DownlinkOnly` | 继承默认 | `audio_profile()` | 非静音 `CallCommand::Start { microphone, muted: false }` 冻结该模式；宿主同样可通过 `ProfileBehavior::with_audio_config` 覆盖，`muted: true` 固定走 `CallMode::Muted`。`HostCommand::PhoneState` 独立于通话 PCM，仅在 MD 中跟踪系统通话活跃状态（阻止原生接管），挂断不额外发送 `VR=0`、`VR_AUDIO_INTERRUPT` 或 `TELE_STATE_CHANGE_IDLE`，详见[电话状态说明](../README.zh-CN.md)。 |
+| `audio.call` | `CallMode` | `DownlinkOnly` | 继承默认 | `audio_profile()` | 非静音 `CallCommand::Start { microphone, muted: false }` 冻结该模式；宿主同样可通过 `ProfileBehavior::with_audio_config` 覆盖，`muted: true` 固定走 `CallMode::Muted`。`HostCommand::PhoneActive(bool)` 独立于通话 PCM，仅用于在系统通话期间阻止原生会话接管，详见[电话状态说明](../README.zh-CN.md)。 |
 | `bluetooth_music`（运行态） | `bool` | 初始 `false` | 可由 `.with_bluetooth_music()` 或 `AUDIO_TRANSMISSION_MODE=1` 置 `true` | `feature_configs()`, `carlife_music()` | 与 `20772104` 组合时关闭 CarLife 音乐通道：初始/控制 `MUSIC` 均回 `0` 且不发 `Play`/`Pause`，Ch3 静音；Ch6 播放硬键与歌曲元数据订阅不受影响 |
 
 > 注：Ch1 `VR=1` 映射 `Command::Siri` 唤醒、1500 ms VR 回声过滤与跨通道 500 ms 语音键去抖已下沉到 `openlife-md` 的通用 `StandardBehavior`（跨车型识别保持），不再作为 `Profile` 特例字段；`AudioProfile` 也仅保留 `assistant` 与 `call` 两个模式字段。

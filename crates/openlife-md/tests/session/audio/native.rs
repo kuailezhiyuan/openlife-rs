@@ -1,6 +1,6 @@
 use super::super::transport::{confirm_info, gated_info, Gate, Gated};
 use super::*;
-use crate::{CallCommand, Chunk, NativeError, NativeSession, PhoneState};
+use crate::{CallCommand, Chunk, NativeError, NativeSession};
 use tokio::io::AsyncWriteExt;
 
 fn raw(service: u32, time: u32, data: &[u8]) -> Chunk {
@@ -607,27 +607,18 @@ async fn cancelled_end_keeps_capture_but_overflow_revokes_it_before_reset() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn hfp_call_blocks_native_until_phone_departure_without_spurious_idle() {
+async fn hfp_call_blocks_native_until_phone_inactive() {
     Host::default()
         .connect(65536, |mut car, handle, _| async move {
             ready(&mut car).await;
-            handle
-                .send(HostCommand::PhoneState(PhoneState::Active))
-                .await
-                .unwrap();
+            handle.send(HostCommand::PhoneActive(true)).await.unwrap();
             car.expect_silence(Duration::from_millis(10)).await;
             assert_eq!(
                 handle.acquire_native().await.unwrap_err(),
                 NativeError::Busy
             );
 
-            handle
-                .try_send(HostCommand::PhoneState(PhoneState::Reset))
-                .unwrap();
-            handle
-                .send(HostCommand::PhoneState(PhoneState::Idle))
-                .await
-                .unwrap();
+            handle.send(HostCommand::PhoneActive(false)).await.unwrap();
             car.expect_silence(Duration::from_millis(2050)).await;
             let _native = claim(&handle, &mut car).await;
         })

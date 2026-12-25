@@ -84,7 +84,7 @@ openlife-profiles = { git = "https://github.com/kuailezhiyuan/openlife-rs" }
 - **`Option<auth::Signer>`**（[auth.rs](crates/openlife-proto/src/auth.rs)）：可选的 RSA 私钥签名器（`Signer::from_pem` 支持 PEM 文本或裸 Base64 DER），仅用于旧版 RSA 挑战；CarLife 2.0 MD5 挑战无需私钥即可作答。
 - **`Ports`**（[ports.rs](crates/openlife-md/src/ports.rs)）：连接会话与宿主业务组件的 7 个端口：
   - `delegate: &dyn Delegate`：生命周期、行为策略（`ProfileBehavior`）、身份、屏幕/渠道参数与同步事件回调
-  - `input: Arc<dyn Input>`：接收过滤并解码后的触摸、按键与关键帧请求。`Input::music_source(bool)` 接收通过车型过滤的每条音源切换请求，包括重复请求。默认经 `panel_input` 将启用（`true`）转为 `Play`，停用（`false`）转为 `Pause`。宿主可重写该方法，将音源切换和实体按键分开处理。
+  - `input: Arc<dyn Input>`：接收过滤并解码后的触摸、按键与关键帧请求
   - `home: Arc<Notify>`：触发时向车机发送 `GO_TO_DESKTOP`
   - `outlet: Arc<Outlet>`：音视频、导航播报（TTS）与媒体信息队列（通过 `outlet.sink()` 写入）
   - `report: Arc<Report>`：线程安全的状态快照，供宿主状态页读取
@@ -228,7 +228,7 @@ async fn run_example() -> anyhow::Result<()> {
    - `media = true`：响应模块 `2` 查询，并在首次 `START` 前保持静默、仅在激活期间下发歌曲与进度。
    - 通用和本田在路线结束或换源时，若箭头已显示且仍订阅，先发 `action=3, next_turn=24` 撤下箭头，随即发 `NAVI=0`。Ch4 继续播完。
 2. **控制队列与媒体队列**
-   - `SessionHandle` 的 FIFO 容量为 8。`HostCommand::Navigation`、`Assistant`、`Microphone`、`Call` 与 `PhoneState`（`openlife_md::{HostCommand, PhoneState}`）共用该队列，通过 `send` / `try_send` 发送，在 `MD_INFO` 和初始模块列表发出后按序执行。发送成功仅表示入队。
+   - `SessionHandle` 的 FIFO 容量为 8。`HostCommand::Navigation`、`Assistant`、`Microphone`、`Call` 与 `PhoneActive(bool)` 共用该队列，通过 `send` / `try_send` 发送，在 `MD_INFO` 和初始模块列表发出后按序执行。发送成功仅表示入队。
    - **`Outlet::sink()`**：用于推入高频媒体与状态流——`video`/`submit_video`（默认 8 帧，优先保留关键帧）、`media`（28 帧 + 2 个控制预留槽，防止 `Format`/`Ended` 被满队列 PCM 挤掉）、`navi`（8 帧 + 2 个控制预留槽，支持通过 `Navi::Format` 切换采样率，最后一帧 PCM 本地写入确认或收到 `Navi::Ended` 后保留播放器 `1500 ms`，同格式续播复用播放器，切换格式、助手启动和非静音通话可立即打断）、`playing`（8 帧，封面限制 `MAX_ARTWORK` = 30 KiB）以及 `stream(bool)`（切换视频源时清理待发帧并推进代次）。
 3. **语音与通话控制**由宿主发送意图，OpenLife 负责通道写序。回调仅表示本地写入完成，不承诺真机全双工，车机实际放音行为仍以实测为准。
    - 助手与非静音通话在开始时从 `SessionBehavior::audio_profile()` 读取并冻结本轮/本通配置（通用和本田基线默认 Ch4 `TtsHalfDuplex`，本田 `20772104` 默认 Ch5 `VrHalfDuplex`，通话均默认 `CallMode::DownlinkOnly`）；`ProfileBehavior` 可通过 `.with_audio_config(|audio| ...)` 闭包手动切换助手模式（如 `VrHalfDuplex` / `VrFullDuplex`）或通话模式，仅作用于后续新轮次或新通话，不影响进行中的会话。
@@ -239,8 +239,7 @@ async fn run_example() -> anyhow::Result<()> {
    - `Finish` 入队后即可投递新导航。若要再次收音或回复，发 `Start { microphone }`，再按需发 `Reply` 或 `ReplyAt` 和 `Data`。同采样率的 Ch4 回复可以复用播放器。导航、录音和非静音通话都能打断等待。
    - 独立录音用 `HostCommand::Microphone(bool)`，可与普通导航播报共用，状态通过 `Delegate::state_changed` 和 `Delegate::voice_released` 通知。
    - 通话通过 `HostCommand::Call(CallCommand::Start { microphone, muted })` 启动：`muted = true` 进入 `CallMode::Muted` 且不打断当前音频归属（如蓝牙通话）；`muted = false` 冻结 `audio_profile().call`（默认 `DownlinkOnly`），随后用 `CallCommand::Microphone`、`Pcm`（按 `CallMode::playback_format()`）、`End` 驱动。
-   - 即使通话全程走蓝牙 HFP，也可用 `session.try_send(HostCommand::PhoneState(PhoneState::Active))` 上报通话开始，挂断时发送 `PhoneState::Idle`。`PhoneState` 仅用于跟踪系统通话活跃状态（通话活跃期间阻止原生会话接管），挂断或重置不会额外发送 `VR=0`、`VR_AUDIO_INTERRUPT` 或 `TELE_STATE_CHANGE_IDLE`；仅通过 `CallCommand` 托管的通话会在 `CallCommand::End` 时释放自身占用的 VR。
-   - 换手机或手机断开时发送 `HostCommand::PhoneState(PhoneState::Reset)` 清除旧手机的通话状态，不表示挂断；队列满时需重试，完成后再换源。
+   - 即使通话全程走蓝牙 HFP，也可用 `session.try_send(HostCommand::PhoneActive(true))` 上报系统通话活跃，挂断、换手机或手机断开时发送 `HostCommand::PhoneActive(false)`（队列满时重试，完成后再换源）。系统通话活跃期间会阻止原生会话接管；通过 `CallCommand` 托管的通话音频独立控制。
    - 回调顺序：`Delegate::assistant_changed` 报告显式轮次冻结的模式与本地确认的收放状态；`Delegate::voice_released` 在单轮助手中可能因收音与播报分段释放而触发多次，轮次结束以 `assistant_changed(None)` 为准；`Delegate::call_changed(Some(mode))` 在受理 `Start` 时先于播放写入触发。非静音通话接管助手轮次时，`call_changed(Some(mode))` 先于 `assistant_changed(None)`（后者在助手收尾写入完成后、通话播放 `INIT` 前触发）。通话接管后需等 `call_changed(None)` 再恢复普通音频流，断线时在 `session(false)` 清空状态。
 4. **会话写入优先级调度**：事件循环优先服务控制通道与本地写入完成确认，其次按序推进音频队列与 Ch4 导航播报，最后在 Ch3 音乐与 Ch2 视频之间交替调度，防止大流量视频饿死控制信令或语音播报。
 5. **输入与事件观测**：无论 `SessionBehavior::accept_input` 是否过滤掉某个输入（例如本田的同点重复按下过滤，或通用 `StandardBehavior` 的 Ch1 `VR=1` 唤醒 1500 ms 回声过滤与跨通道 500 ms 语音键去抖），`Delegate::event(Event::Input(...))` 始终能观察到原始报文。
