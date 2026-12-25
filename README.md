@@ -171,7 +171,9 @@ Starting with `microphone: false` does not claim VR ahead of time.
 - After `Finish`, send `Start { microphone }` to listen or continue with
   `Reply` / `ReplyAt` and `Data`. A same-rate Ch4 reply can reuse the player.
   Navigation, recording and non-muted calls can interrupt the hold.
-  Submit new navigation audio only after `Finish` enters the session FIFO.
+  After `Finish` enters the FIFO, a new prompt may start immediately. After
+  a hard `End`, wait for `assistant_changed(None)`. When switching prompt
+  sources, send the new `Navi::Format` before the first PCM packet.
 - `Delegate::assistant_changed` reports the turn's frozen mode and locally
   confirmed capture and playback state. `None` follows the final teardown
   write. `Delegate::voice_released` may fire multiple times within a single turn
@@ -193,6 +195,17 @@ now-playing metadata (`NowPlaying`, 8 items). The session serves control,
 ordered audio steps, and navigation prompts before alternating between music
 and video. After `closed().await`, the outlet feeds are available for
 reconnection.
+
+The host selects the active phone and input streams, resolves competing
+navigation and alert sources, and forwards valid PCM and assistant or call
+intents. Retry commands rejected by a full FIFO in order.
+
+`openlife-md` controls CarLife channel handoff, write order and playback tails.
+Send `AssistantCommand::Start` directly to interrupt navigation. There is no
+need to send `Navi::Ended` first or wait for `prompt_active` to clear.
+`Navi::Ended` marks the end of prompt input and allows the player to drain.
+Navigation and assistant turns leave Ch3 music running. Non-muted calls
+preempt it. Local write confirmation does not guarantee audible output.
 
 ## Head-unit profiles (`openlife-profiles`)
 

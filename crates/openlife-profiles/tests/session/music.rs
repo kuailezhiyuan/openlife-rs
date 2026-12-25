@@ -282,3 +282,61 @@ async fn late_bluetooth_cannot_erase_the_player_a_call_must_stop() {
     )
     .await;
 }
+
+#[tokio::test(start_paused = true)]
+async fn honda_music_continues_through_navigation_and_siri_without_restart() {
+    use openlife_md::{AssistantCommand::*, HostCommand::Assistant};
+    replay("20772104", |mut hu, session, host| async move {
+        let sink = host.outlet.sink();
+        let music = |n: u8| {
+            sink.media(Media::Pcm {
+                timestamp_ms: u32::from(n) * 20,
+                data: vec![n; 4],
+            })
+        };
+        let issue = |cmd| session.try_send(Assistant(cmd)).unwrap();
+        sink.media(format());
+        expect_start(&mut hu).await;
+        sink.navi(Navi::Pcm {
+            timestamp_ms: 0,
+            data: vec![1, 2],
+        });
+        for service in [MODULE_STATUS, NAVI_TTS_INIT, NAVI_TTS_DATA] {
+            expect(&mut hu, service).await;
+        }
+        music(1);
+        assert_eq!(expect(&mut hu, MEDIA_DATA).await, [1; 4]);
+
+        // Start alone must retire Ch4 even if the host omitted Navi::Ended.
+        issue(Start { microphone: true });
+        for service in [NAVI_TTS_END, MODULE_STATUS, MIC_RECOG_START, MODULE_STATUS] {
+            expect(&mut hu, service).await;
+        }
+        music(2);
+        assert_eq!(expect(&mut hu, MEDIA_DATA).await, [2; 4]);
+
+        issue(Reply);
+        issue(Data {
+            timestamp_ms: 0,
+            data: vec![3, 4],
+        });
+        for service in [
+            MIC_RECORD_END,
+            MODULE_STATUS,
+            MODULE_STATUS,
+            VR_INIT,
+            VR_DATA,
+        ] {
+            expect(&mut hu, service).await;
+        }
+        music(3);
+        assert_eq!(expect(&mut hu, MEDIA_DATA).await, [3; 4]);
+
+        issue(End);
+        expect(&mut hu, MODULE_STATUS).await;
+        expect(&mut hu, VR_STOP).await;
+        music(4);
+        assert_eq!(expect(&mut hu, MEDIA_DATA).await, [4; 4]);
+    })
+    .await;
+}

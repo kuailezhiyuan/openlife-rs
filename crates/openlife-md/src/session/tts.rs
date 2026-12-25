@@ -1,25 +1,37 @@
 //! Ch4 shares the ordered audio queue. Only the first PCM waits for NAVI.
 use super::audio::{AudioState, AudioStep::*};
-use super::{Prompt, Session};
+use super::{Prompt, Session, TTS_HOLD};
 use crate::{frame, proto};
 use openlife_proto::{media::Navi, transport::Sender};
 use tokio::time::Instant;
 
+impl Prompt {
+    pub(super) fn deadline(&self) -> Option<Instant> {
+        match self {
+            Self::Playing { deadline, .. } => Some(*deadline),
+            _ => None,
+        }
+    }
+
+    pub(super) fn playing(&self) -> bool {
+        matches!(self, Self::Playing { .. })
+    }
+}
+
 impl<W: Sender> Session<'_, W> {
     pub(super) fn send_navi(&mut self, item: Navi) {
-        let takeover = self.audio.finishing();
-        let running = self.vr_module == proto::VR_RUNNING;
-        let playing = matches!(self.prompt, Prompt::Playing { .. });
         match item {
             Navi::Format { rate, channels } => {
-                if takeover {
-                    self.audio.release(running, playing);
-                } else if self.navi_format != Some((rate, channels)) {
-                    self.close_navi();
-                } else {
-                    self.hold_navi();
+                let format = (rate, channels);
+                if self.begin_guidance() {
+                    let step = if self.navi_format == Some(format) {
+                        ArmTts(TTS_HOLD, None)
+                    } else {
+                        TtsEnd
+                    };
+                    self.audio.queue.push_back(step);
                 }
-                self.navi_format = Some((rate, channels));
+                self.navi_format = Some(format);
             }
             Navi::Pcm { timestamp_ms, data } => {
                 let cap = frame::max_body(frame::TTS);
@@ -32,17 +44,28 @@ impl<W: Sender> Session<'_, W> {
                     );
                     return;
                 }
-                if takeover {
-                    self.audio.release(running, playing);
-                }
-                if takeover || matches!(self.prompt, Prompt::Closed) {
+                if !self.begin_guidance() {
                     self.audio.queue.push_back(TtsInit);
                 }
                 self.audio.queue.push_back(TtsData { timestamp_ms, data });
             }
-            Navi::Ended if takeover => {}
-            Navi::Ended => self.hold_navi(),
+            Navi::Ended => {
+                if self.audio.permits_navi() && self.prompt.playing() {
+                    self.audio.queue.push_back(ArmTts(TTS_HOLD, None));
+                }
+            }
         }
+    }
+
+    // Only a format or valid PCM can interrupt the assistant's final tail.
+    // Return whether the current Ch4 player belongs to navigation.
+    fn begin_guidance(&mut self) -> bool {
+        if self.audio.finishing() {
+            self.audio
+                .release(self.vr_module == proto::VR_RUNNING, self.prompt.playing());
+            return false;
+        }
+        self.prompt.playing()
     }
 
     pub(super) fn emit_tts_init(&mut self) {
@@ -50,7 +73,7 @@ impl<W: Sender> Session<'_, W> {
             tracing::warn!("EmitTtsInit without a pending prompt");
             return;
         }
-        self.prompt = Prompt::Writing;
+        self.prompt = Prompt::Open;
         let (rate, channels) = match &self.audio.state {
             AudioState::Call(_) => (16_000, 1),
             AudioState::Assistant(turn) => (turn.tts_rate().expect("TTS segment"), 1),
@@ -59,41 +82,9 @@ impl<W: Sender> Session<'_, W> {
         self.audio.queue.push_front(WriteTtsInit { rate, channels });
     }
 
-    fn hold_navi(&mut self) {
-        if matches!(self.prompt, Prompt::Playing { .. }) {
-            self.audio.queue.push_back(HoldTts { tail_rate: None });
-        }
-    }
-
     pub(super) fn close_navi(&mut self) {
-        if matches!(self.prompt, Prompt::Playing { .. }) {
+        if self.prompt.playing() {
             self.audio.queue.push_back(TtsEnd);
-        }
-    }
-
-    pub(super) fn prompt_deadline(&self) -> Option<Instant> {
-        match self.prompt {
-            Prompt::Playing { deadline, .. } => Some(deadline),
-            _ => None,
-        }
-    }
-
-    pub(super) fn prompt_timeout(&mut self) {
-        if self
-            .prompt_deadline()
-            .is_some_and(|at| at <= Instant::now())
-        {
-            if self.audio.finishing() {
-                let running = self.vr_module == proto::VR_RUNNING;
-                self.audio.release(running, true);
-                return;
-            }
-            self.close_navi();
-            if let AudioState::Assistant(turn) = &self.audio.state {
-                self.audio
-                    .queue
-                    .push_back(AssistantChanged(Some(turn.state(false))));
-            }
         }
     }
 }

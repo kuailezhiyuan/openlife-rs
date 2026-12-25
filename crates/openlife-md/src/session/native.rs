@@ -301,10 +301,7 @@ impl<W: Sender> Session<'_, W> {
                 self.close_navi();
             }
             self.host_command(None).await?;
-            if self.media_format.take().is_some() || self.media_streaming {
-                self.audio.queue.push_back(AudioStep::MediaStop);
-                self.media_streaming = false;
-            }
+            self.stop_music_for_takeover();
             if std::mem::take(&mut self.music_running) {
                 self.audio.queue.push_back(AudioStep::MusicIdle);
             }

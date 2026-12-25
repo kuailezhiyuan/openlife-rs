@@ -490,8 +490,7 @@ impl LoopSchedule {
             allow_host: poll_host && self.host_due < INPUT_QUOTA,
             allow_video: session.writes.idr.is_none(),
             allow_music: !session.audio.in_call() && session.writes.media.is_none(),
-            allow_navi: (session.audio.permits_navi() || session.audio.finishing())
-                && session.audio_ready(),
+            allow_navi: session.navigation_ready(),
         }
     }
 

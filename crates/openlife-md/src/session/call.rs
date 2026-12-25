@@ -89,22 +89,19 @@ impl Call {
             VrDuplex => {
                 steps.extend(mic);
                 steps.push(SetVrModule(Running));
-                steps.push(VrInit {
-                    rate: 16_000,
-                    channels: 1,
-                });
+                steps.push(VrInit);
             }
             Muted => {}
         }
         (call, steps)
     }
 
-    pub(super) fn microphone(&mut self, active: bool) -> Vec<Step> {
+    pub(super) fn microphone(&mut self, active: bool) -> Option<Step> {
         if active == self.microphone || !self.mode.allows_microphone() {
-            return Vec::new();
+            return None;
         }
         self.microphone = active;
-        vec![if active { MicStart } else { MicEnd }]
+        Some(if active { MicStart } else { MicEnd })
     }
 
     pub(super) fn end(self) -> Vec<Step> {
@@ -209,17 +206,7 @@ mod tests {
     #[test]
     fn vr_duplex_requests_recording_before_both_status_writes_and_playback() {
         let (call, steps) = start(VrDuplex, true);
-        assert_eq!(
-            steps,
-            [
-                MicStart,
-                SetVrModule(Running),
-                VrInit {
-                    rate: 16_000,
-                    channels: 1
-                },
-            ]
-        );
+        assert_eq!(steps, [MicStart, SetVrModule(Running), VrInit,]);
         assert_eq!(
             call.pcm(7_000, vec![0xaa, 0xbb]),
             Some(VrData {
@@ -238,18 +225,18 @@ mod tests {
             let (mut delayed, steps) = start(mode, false);
             opening.retain(|step| *step != MicStart);
             assert_eq!(steps, opening);
-            assert!(delayed.microphone(false).is_empty());
-            assert_eq!(delayed.microphone(true), [MicStart]);
-            assert!(delayed.microphone(true).is_empty());
-            assert_eq!(delayed.microphone(false), [MicEnd]);
-            assert_eq!(delayed.microphone(true), [MicStart]);
+            assert!(delayed.microphone(false).is_none());
+            assert_eq!(delayed.microphone(true), Some(MicStart));
+            assert!(delayed.microphone(true).is_none());
+            assert_eq!(delayed.microphone(false), Some(MicEnd));
+            assert_eq!(delayed.microphone(true), Some(MicStart));
             assert_eq!(delayed.end(), closing);
 
             closing.retain(|step| *step != MicEnd);
             assert_eq!(start(mode, false).0.end(), closing);
             let (mut stopped, _) = start(mode, true);
-            assert_eq!(stopped.microphone(false), [MicEnd]);
-            assert!(stopped.microphone(false).is_empty());
+            assert_eq!(stopped.microphone(false), Some(MicEnd));
+            assert!(stopped.microphone(false).is_none());
             assert_eq!(stopped.end(), closing);
         }
     }
@@ -258,8 +245,8 @@ mod tests {
     fn downlink_only_plays_tts_and_never_opens_a_microphone() {
         let (mut call, steps) = start(DownlinkOnly, true);
         assert_eq!(steps, [TtsInit]);
-        assert!(call.microphone(false).is_empty());
-        assert!(call.microphone(true).is_empty());
+        assert!(call.microphone(false).is_none());
+        assert!(call.microphone(true).is_none());
         assert_eq!(
             call.pcm(42, vec![1, 2]),
             Some(TtsData {
@@ -274,8 +261,8 @@ mod tests {
     fn muted_call_emits_nothing() {
         let (mut call, steps) = start(Muted, true);
         assert!(steps.is_empty());
-        assert!(call.microphone(false).is_empty());
-        assert!(call.microphone(true).is_empty());
+        assert!(call.microphone(false).is_none());
+        assert!(call.microphone(true).is_none());
         assert_eq!(call.pcm(42, vec![1, 2]), None);
         assert!(call.end().is_empty());
     }

@@ -45,11 +45,8 @@ pub(super) enum AudioStep {
     SetVrModule(VrStatus),
     /// Report MODULE_STATUS on Ch1 alone.
     ReportVrModule(VrStatus),
-    /// Announce a playback format without changing the microphone or module.
-    VrInit {
-        rate: u32,
-        channels: u16,
-    },
+    /// Both assistant and call playback use mono PCM16 at 16 kHz on Ch5.
+    VrInit,
     /// Signed little-endian 16-bit PCM in the announced format.
     VrData {
         timestamp_ms: u32,
@@ -76,11 +73,8 @@ pub(super) enum AudioStep {
         data: Vec<u8>,
     },
     TtsEnd,
-    HoldTts {
-        tail_rate: Option<u32>,
-    },
+    ArmTts(Duration, Option<u32>),
     DiscardNavi,
-    AssistantPcmWritten,
     PromptEnded,
     WaitNavi,
     Recording(bool),
@@ -136,6 +130,10 @@ impl<W: Sender> Session<'_, W> {
             && !matches!(self.prompt, Prompt::Waiting)
     }
 
+    pub(super) fn navigation_ready(&self) -> bool {
+        self.audio_ready() && (self.audio.permits_navi() || self.audio.finishing())
+    }
+
     pub(super) fn audio_deadline(&self) -> Option<Instant> {
         if !self.audio_ready() {
             return None;
@@ -144,7 +142,7 @@ impl<W: Sender> Session<'_, W> {
             AudioState::Assistant(turn) => turn.vr_stop_at,
             _ => None,
         };
-        self.prompt_deadline().into_iter().chain(stop).min()
+        self.prompt.deadline().into_iter().chain(stop).min()
     }
 
     pub(super) fn audio_timeout(&mut self) {
@@ -160,7 +158,19 @@ impl<W: Sender> Session<'_, W> {
                 }
             }
         }
-        self.prompt_timeout();
+        if self.prompt.deadline().is_some_and(|at| at <= now) {
+            if self.audio.finishing() {
+                self.audio
+                    .release(self.vr_module == proto::VR_RUNNING, true);
+            } else {
+                self.close_navi();
+                if let AudioState::Assistant(turn) = &self.audio.state {
+                    self.audio
+                        .queue
+                        .push_back(AssistantChanged(Some(turn.state(false))));
+                }
+            }
+        }
     }
 
     pub(super) fn mic_owner(&self) -> MicOwner {
@@ -173,7 +183,7 @@ impl<W: Sender> Session<'_, W> {
 
     pub(super) async fn host_command(&mut self, command: Option<HostCommand>) -> Result<()> {
         let running = self.vr_module == proto::VR_RUNNING;
-        let playing = matches!(self.prompt, Prompt::Playing { .. });
+        let playing = self.prompt.playing();
         if matches!(
             command,
             Some(HostCommand::Assistant(AssistantCommand::Start { .. }))
@@ -216,35 +226,31 @@ impl<W: Sender> Session<'_, W> {
             {
                 self.audio.release(running, playing);
                 self.close_navi();
-                let mut turn = Turn::new(self.behavior.audio_profile().assistant);
+                let turn = Turn::new(self.behavior.audio_profile().assistant);
                 self.audio
                     .queue
                     .push_back(AssistantChanged(Some(turn.state(false))));
+                self.audio.state = AudioState::Assistant(turn);
                 if microphone {
-                    turn.command(
+                    self.audio.assistant_command(
                         AssistantCommand::Microphone(true),
                         false,
                         &Prompt::Closed,
-                        &mut self.audio.queue,
                     );
                 }
-                self.audio.state = AudioState::Assistant(turn);
             }
             Some(HostCommand::Assistant(command)) => {
-                if let AudioState::Assistant(turn) = &mut self.audio.state {
-                    use AssistantCommand::*;
-                    match command {
-                        End => self.audio.release(running, playing),
-                        Finish if !turn.has_tail(playing) => {
-                            turn.finishing = true;
-                            self.audio.release(running, false);
-                        }
-                        _ => turn.command(command, running, &self.prompt, &mut self.audio.queue),
-                    }
-                }
+                self.audio.assistant_command(command, running, &self.prompt);
             }
         }
         Ok(())
+    }
+
+    pub(super) fn stop_music_for_takeover(&mut self) {
+        if self.media_format.take().is_some() || self.media_streaming {
+            self.media_streaming = false;
+            self.audio.queue.push_back(MediaStop);
+        }
     }
 
     fn plan_call(&mut self, command: CallCommand) {
@@ -261,7 +267,7 @@ impl<W: Sender> Session<'_, W> {
                     audio.muted_call = true;
                     return;
                 }
-                let playing = matches!(self.prompt, Prompt::Playing { .. });
+                let playing = self.prompt.playing();
                 if playing && audio.permits_navi() {
                     audio.queue.push_back(TtsEnd);
                 }
@@ -270,14 +276,12 @@ impl<W: Sender> Session<'_, W> {
                     turn.interrupt_vr(&mut audio.queue);
                 }
                 audio.release(self.vr_module == proto::VR_RUNNING, playing);
-                if self.media_format.take().is_some() || self.media_streaming {
-                    self.media_streaming = false;
-                    audio.queue.push_back(MediaStop);
-                }
+                self.stop_music_for_takeover();
                 let (call, steps) = Call::new(mode, microphone);
-                audio.state = AudioState::Call(call);
-                audio.queue.push_back(WaitMedia);
-                audio.queue.extend(steps);
+                self.audio.state = AudioState::Call(call);
+                // Media::Ended can still have a STOP in flight.
+                self.audio.queue.push_back(WaitMedia);
+                self.audio.queue.extend(steps);
             }
             CallCommand::Start { .. } => {}
             CallCommand::End if audio.muted_call => {
@@ -330,7 +334,6 @@ impl<W: Sender> Session<'_, W> {
                     self.behavior.call_changed(mode);
                     self.ports.delegate.call_changed(mode);
                 }
-                WaitMedia => {}
                 AssistantChanged(state) => self.ports.delegate.assistant_changed(state),
                 DiscardNavi => {
                     let mut lane = self.feeds.as_ref().unwrap().navi.lock().unwrap();
@@ -349,19 +352,11 @@ impl<W: Sender> Session<'_, W> {
                     self.notify_state_changed();
                     self.dispatch(SessionEvent::TtsStarting).await?;
                 }
-                // HeadSwap cancels the delayed stop on START or new PCM.
-                // Bound a START with no data too, so it cannot pin NAVI.
-                HoldTts { tail_rate } => {
+                ArmTts(after, tail_rate) => {
                     self.prompt = Prompt::Playing {
-                        deadline: Instant::now() + TTS_HOLD,
+                        deadline: Instant::now() + after,
                         tail_rate,
                     };
-                }
-                AssistantPcmWritten => {
-                    self.prompt = Prompt::Playing {
-                        deadline: Instant::now() + ASSISTANT_TTS_IDLE,
-                        tail_rate: None,
-                    }
                 }
                 PromptEnded => {
                     self.prompt = Prompt::Closed;
@@ -371,22 +366,20 @@ impl<W: Sender> Session<'_, W> {
                     // reopening capture, notifying the host or starting a call.
                     self.audio.queue.push_front(WaitNavi);
                 }
-                WaitNavi => {}
+                WaitNavi | WaitMedia => {}
                 WriteTtsInit { rate, channels } => {
-                    if self.audio.in_call() {
-                        self.prompt = Prompt::Call;
-                    }
                     self.audio_write(NAVI_TTS_INIT, 0, &proto::media_init(rate, channels))
                         .await?;
                 }
                 TtsData { timestamp_ms, data } => {
                     if !self.audio.in_call() {
-                        self.prompt = Prompt::Writing;
-                        self.audio.queue.push_front(if self.audio.permits_navi() {
-                            HoldTts { tail_rate: None }
+                        self.prompt = Prompt::Open;
+                        let idle = if self.audio.permits_navi() {
+                            TTS_HOLD
                         } else {
-                            AssistantPcmWritten
-                        });
+                            ASSISTANT_TTS_IDLE
+                        };
+                        self.audio.queue.push_front(ArmTts(idle, None));
                     }
                     self.audio_write(NAVI_TTS_DATA, timestamp_ms, &data).await?;
                 }
@@ -441,9 +434,9 @@ impl<W: Sender> Session<'_, W> {
                         self.behavior.vr_running_reported(Instant::now().into_std());
                     }
                 }
-                VrInit { rate, channels } => {
-                    self.audio_write(VR_INIT, 0, &proto::media_init(rate, channels))
-                        .await?;
+                VrInit => {
+                    self.audio_write(VR_INIT, 0, &proto::media_init(16_000, 1))
+                        .await?
                 }
                 VrData { timestamp_ms, data } => {
                     self.audio_write(VR_DATA, timestamp_ms, &data).await?

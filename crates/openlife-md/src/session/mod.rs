@@ -221,12 +221,12 @@ pub(crate) fn clamped(x: i32, y: i32, (width, height): (u32, u32)) -> (u16, u16)
 enum Prompt {
     Closed,
     Waiting,
-    Writing,
+    // No idle timer during a write or a call.
+    Open,
     Playing {
         deadline: Instant,
         tail_rate: Option<u32>,
     },
-    Call,
 }
 
 enum Encoder {

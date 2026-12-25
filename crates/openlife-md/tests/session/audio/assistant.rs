@@ -62,6 +62,36 @@ async fn duplex_directions_and_segments_change_independently() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn duplex_finish_stops_both_directions_without_a_segment_callback() {
+    let host = &Host::with_assistant_mode(VrFullDuplex);
+    host.connect(65536, |mut car, session, _| async move {
+        car.introduce("20062100").await;
+        for command in [Start { microphone: true }, Reply, Finish] {
+            session.send(Assistant(command)).await.unwrap();
+        }
+        let start = Instant::now();
+        for id in [
+            MODULE_STATUS,
+            MIC_RECOG_START,
+            VR_INIT,
+            VR_STOP,
+            MIC_RECORD_END,
+            MODULE_STATUS,
+        ] {
+            car.expect(id).await;
+        }
+        assert_eq!(start.elapsed(), Duration::ZERO);
+        car.expect_silence(Duration::from_millis(1)).await;
+        assert_eq!(*host.releases.lock().unwrap(), 1);
+        let turns = host.turns.lock().unwrap();
+        assert_eq!(turns.len(), 4);
+        assert_eq!(turns[3], None);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
 async fn cancelled_empty_turn_releases_without_vr_writes() {
     let host = &Host::with_assistant_mode(VrFullDuplex);
     host.connect(65536, |mut car, session, _| async move {
@@ -590,6 +620,7 @@ async fn finish_waits_for_confirmed_pcm_then_holds_once_and_releases_after_tts_e
             tail.send(Ok(())).unwrap();
             car.expect_silence(Duration::from_millis(800)).await;
             session.send(Assistant(Finish)).await.unwrap();
+            session.send(Assistant(ReplyEnded)).await.unwrap();
             car.expect(NAVI_TTS_END).await;
             assert_eq!(confirmed.elapsed(), Duration::from_millis(1500));
             assert!(host.states.lock().unwrap().last().unwrap().prompt_active);

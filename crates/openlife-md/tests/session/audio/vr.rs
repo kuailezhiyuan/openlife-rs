@@ -267,7 +267,7 @@ async fn navigation_preempts_a_vr_tail_without_ending_ch4_or_losing_the_first_pa
             let now = Instant::now();
             if send_format {
                 sink.navi(Navi::Format {
-                    rate: 16_000,
+                    rate: 24_000,
                     channels: 1,
                 });
             }
@@ -276,7 +276,11 @@ async fn navigation_preempts_a_vr_tail_without_ending_ch4_or_losing_the_first_pa
                 data: vec![4, 5],
             });
             car.expect(VR_STOP).await;
-            car.expect(NAVI_TTS_INIT).await;
+            let rate = if send_format { 24_000 } else { 16_000 };
+            assert_eq!(
+                car.expect(NAVI_TTS_INIT).await.body,
+                proto::media_init(rate, 1)
+            );
             assert_eq!(car.expect(NAVI_TTS_DATA).await.body, [4, 5]);
             assert_eq!(now.elapsed(), Duration::ZERO);
             assert_eq!(host.turns.lock().unwrap().last(), Some(&None));
