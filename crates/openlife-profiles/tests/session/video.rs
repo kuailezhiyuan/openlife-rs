@@ -241,9 +241,6 @@ async fn first_init_fixes_the_canvas_but_keeps_the_host_table_and_car_fps_rules(
                 expect(&mut hu, VIDEO_ENCODER_FRAME_RATE_CHANGE_DONE).await,
                 proto::frame_rate(changed)
             );
-            if channel != "20772104" {
-                identify(&mut hu, "20772104").await;
-            }
             send(
                 &mut hu,
                 TOUCH_ACTION,
@@ -294,17 +291,11 @@ async fn pause_keepalives_stop_on_start_or_either_foreground_signal() {
         sink.stream(true);
         replay(&ports, &Machine::default(), async |mut hu| {
             let epoch = Instant::now();
-            let late = signal == HU_VIDEO_ENCODER_START;
-            start(&mut hu, if late { "20062100" } else { "20772104" }).await;
+            start(&mut hu, "20772104").await;
             requests.recv().await.unwrap();
             tokio::time::advance(Duration::from_millis(123)).await;
             send(&mut hu, HU_VIDEO_ENCODER_PAUSE, &[]).await;
             let paused = Instant::now();
-            if late {
-                identify(&mut hu, "20062100").await;
-                tokio::time::advance(Duration::from_millis(750)).await;
-                identify(&mut hu, "20772104").await;
-            }
             for secs in [2, 4] {
                 let due = paused + Duration::from_secs(secs);
                 video_data(&mut hu, &[], (due - epoch).as_millis() as u32).await;

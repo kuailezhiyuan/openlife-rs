@@ -66,7 +66,12 @@ async fn a_partial_vr_write_releases_the_sender_without_cancelling_the_frame() {
             channel: VR,
             body: frame::encode(VR, VR_DATA, 0, &[1, 2]),
         };
-        let mut done = tx.start_confirmed(pcm.clone()).await.unwrap();
+        let mut done = tx
+            .start_confirmed(pcm.clone())
+            .await
+            .unwrap()
+            .into_pending()
+            .unwrap();
         let mut bytes = vec![0; pcm.body.len()];
         vr_peer.read_exact(&mut bytes[..1]).await.unwrap();
         let control = Chunk {

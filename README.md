@@ -104,6 +104,12 @@ Gear reporting remains unresolved.
 ## Session control
 
 Each connection gets a fresh `SessionBehavior` from `Delegate::behavior`.
+`ProfileBehavior::with_cached_channel` accepts the host's last persisted
+channel ID as a profile hint without affecting `MD_AUTHEN_RESULT` or
+`reported_channel`. The profile locks once at `Ready`; if a later
+`ChannelId` resolves to a different profile, the session returns
+`"profile mismatch after Ready; reconnect required"` so the host can save the
+real channel and reconnect once.
 The default `StandardBehavior` starts navigation prompts immediately, limits
 keyframe requests to one attempt every two seconds while the screen stream is
 open, and maps Ch1 `VR=1` to `Command::Siri` with 1500 ms VR echo suppression

@@ -158,7 +158,7 @@ impl<W: Sender> Session<'_, W> {
 
     /// One message from the car.
     pub(super) async fn handle(&mut self, chunk: frame::Chunk) -> Result<()> {
-        if let Some(native) = &mut self.native {
+        if let Some(native) = self.phase.native_mut() {
             if matches!(chunk.channel, frame::MEDIA | frame::TTS | frame::VR) {
                 frame::validate_inner(chunk.channel, &chunk.body)?;
                 native.deliver(chunk);
@@ -187,7 +187,7 @@ impl<W: Sender> Session<'_, W> {
             return Ok(());
         }
 
-        if let Some(native) = &mut self.native {
+        if let Some(native) = self.phase.native_mut() {
             match message.service_type {
                 HU_MODULE_CONTROL
                 | HU_PAUSE_MEDIA
@@ -306,7 +306,12 @@ impl<W: Sender> Session<'_, W> {
                     .await?;
                 self.dispatch(SessionEvent::ChannelId(self.car_channel.clone()))
                     .await?;
-                self.configure_video_queue();
+                if self.behavior.take_profile_mismatch() {
+                    anyhow::bail!("profile mismatch after Ready; reconnect required");
+                }
+                if !self.up || self.modules_due.is_some() {
+                    self.configure_video_queue();
+                }
             }
             HU_FEATURE_CONFIG_RESPONSE => {
                 let Some(list) = decode_body::<wire::FeatureConfigList>(&message) else {
@@ -828,7 +833,10 @@ impl<W: Sender> Session<'_, W> {
     }
 
     async fn send_panel_input(&mut self, input: PanelInput) {
-        if let Err(error) = self.ports.input.panel_input(input).await {
+        let deadline = self.input_deadline();
+        if let Err(error) =
+            super::writes::timed_input(deadline, self.ports.input.panel_input(input)).await
+        {
             tracing::warn!(?error, ?input, "carlife.input_send_failed");
         }
     }

@@ -342,6 +342,16 @@ async fn replay_host<F: Future<Output = ()>>(
     call_mode: Option<openlife_md::CallMode>,
     drive: impl FnOnce(DuplexStream, SessionHandle, Arc<AudioHost>) -> F,
 ) {
+    replay_host_result(bluetooth, call_mode, drive)
+        .await
+        .unwrap();
+}
+
+async fn replay_host_result<F: Future<Output = ()>>(
+    bluetooth: bool,
+    call_mode: Option<openlife_md::CallMode>,
+    drive: impl FnOnce(DuplexStream, SessionHandle, Arc<AudioHost>) -> F,
+) -> Result<(), String> {
     let (connected, mut handles) = mpsc::unbounded_channel();
     let host = Arc::new(AudioHost {
         connected,
@@ -380,7 +390,7 @@ async fn replay_host<F: Future<Output = ()>>(
     })
     .await
     .expect("audio replay timed out");
-    result.unwrap();
+    result.map_err(|e| e.to_string())
 }
 
 #[path = "session/calls.rs"]
@@ -388,6 +398,77 @@ mod calls;
 
 #[path = "session/music.rs"]
 mod music;
+
+#[tokio::test(start_paused = true)]
+async fn cached_channel_avoids_second_reconnect_after_mismatch() {
+    struct CachingHost {
+        cached: Mutex<Option<String>>,
+    }
+
+    impl Delegate for CachingHost {
+        fn behavior(&self) -> Box<dyn SessionBehavior> {
+            let hint = self.cached.lock().unwrap().clone();
+            Box::new(
+                ProfileBehavior::new(Subscriptions::default()).with_cached_channel(hint.as_deref()),
+            )
+        }
+
+        fn session(&self, _: bool) {}
+        fn screen_named(&self, _: u32, _: u32, _: u32) {}
+        fn channel_id(&self, channel: Option<&str>) {
+            *self.cached.lock().unwrap() = channel.map(str::to_owned);
+        }
+        fn screen_chosen(&self) -> ScreenOverride {
+            ScreenOverride::default()
+        }
+        fn channel_entry(&self, _: Option<&str>) -> ChannelEntry {
+            ChannelEntry::default()
+        }
+    }
+
+    let host = CachingHost {
+        cached: Mutex::new(None),
+    };
+    let ports = Ports {
+        delegate: &host,
+        input: Arc::new(Host),
+        location: Arc::new(Host),
+        voice: Arc::new(Host),
+        home: Default::default(),
+        outlet: Default::default(),
+        report: Default::default(),
+    };
+    let machine = Machine::default();
+
+    // Connection 1: no cache, HU reports 20772104 after Ready -> mismatch error, cache saved.
+    let (device, mut hu) = tokio::io::duplex(4096);
+    let peer = async move {
+        send(&mut hu, HU_PROTOCOL_VERSION, &[8, 2, 16, 0]).await;
+        for service in [MATCH_STATUS, FOREGROUND, SCREEN_ON, MD_INFO, MODULE_STATUS] {
+            expect(&mut hu, service).await;
+        }
+        identify(&mut hu, "20772104").await;
+    };
+    let (result, ()) = tokio::join!(session::run(device, &machine, None, &ports), peer);
+    assert!(result
+        .unwrap_err()
+        .to_string()
+        .contains("profile mismatch after Ready"));
+    assert_eq!(host.cached.lock().unwrap().as_deref(), Some("20772104"));
+
+    // Connection 2: cached 20772104 matches late HU report -> stays up cleanly.
+    let (device, mut hu) = tokio::io::duplex(4096);
+    let peer = async move {
+        send(&mut hu, HU_PROTOCOL_VERSION, &[8, 2, 16, 0]).await;
+        for service in [MATCH_STATUS, FOREGROUND, SCREEN_ON, MD_INFO, MODULE_STATUS] {
+            expect(&mut hu, service).await;
+        }
+        identify(&mut hu, "20772104").await;
+        sync_input(&mut hu).await;
+    };
+    let (result, ()) = tokio::join!(session::run(device, &machine, None, &ports), peer);
+    result.unwrap();
+}
 
 #[path = "session/siri.rs"]
 mod siri;

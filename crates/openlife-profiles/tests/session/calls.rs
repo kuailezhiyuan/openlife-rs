@@ -256,38 +256,53 @@ async fn media_call_retires_ch4_siri_then_waits_for_real_capture_demand() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_late_channel_id_only_changes_the_next_calls_navi_requirement() {
+async fn a_late_mismatching_channel_id_requests_reconnect() {
     for (first, next) in [("20772104", "20062100"), ("20062100", "20772104")] {
-        replay_call(first, CallMode::TtsMic, |mut hu, session, _| async move {
-            for channel in [first, next] {
-                session
-                    .send(Call(Start {
-                        muted: false,
-                        microphone: true,
-                    }))
-                    .await
-                    .unwrap();
-                status(&mut hu, proto::VR_MODULE, 1).await;
-                expect(&mut hu, MIC_RECOG_START).await;
-                if channel == "20772104" {
-                    status(&mut hu, proto::NAVI_MODULE, 1).await;
-                }
-                expect(&mut hu, NAVI_TTS_INIT).await;
-                if channel == first {
-                    identify(&mut hu, next).await;
-                }
-                session.send(Call(End)).await.unwrap();
-                expect(&mut hu, NAVI_TTS_END).await;
-                if channel == "20772104" {
-                    status(&mut hu, proto::NAVI_MODULE, 0).await;
-                }
-                expect(&mut hu, MIC_RECORD_END).await;
-                status(&mut hu, proto::VR_MODULE, 0).await;
-            }
-            sync_input(&mut hu).await;
+        let result = replay_host_result(false, Some(CallMode::TtsMic), |mut hu, _, _| async move {
+            identify(&mut hu, first).await;
+            expect(&mut hu, MODULE_STATUS).await;
+            identify(&mut hu, next).await;
         })
         .await;
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("profile mismatch after Ready"),
+            "{first} -> {next}"
+        );
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn standalone_honda_prompt_releases_navi_before_native_grant() {
+    replay("20772104", |mut hu, session, host| async move {
+        let sink = host.outlet.sink();
+        sink.navi(openlife_md::Navi::Pcm {
+            timestamp_ms: 0,
+            data: vec![1, 2],
+        });
+        status(&mut hu, proto::NAVI_MODULE, proto::NAVI_RUNNING).await;
+        expect(&mut hu, NAVI_TTS_INIT).await;
+        expect(&mut hu, NAVI_TTS_DATA).await;
+
+        let native = session.acquire_native();
+        let ((), native) = tokio::join!(
+            async {
+                expect(&mut hu, NAVI_TTS_END).await;
+                status(&mut hu, proto::NAVI_MODULE, proto::NAVI_IDLE).await;
+            },
+            native,
+        );
+        let native = native.unwrap();
+        native.release().await.unwrap();
+        for _ in 0..6 {
+            let chunk = frame::read_chunk(&mut hu).await.unwrap().unwrap();
+            let _ = frame::decode(chunk.channel, &chunk.body).unwrap();
+        }
+        sync_input(&mut hu).await;
+    })
+    .await;
 }
 
 #[tokio::test(start_paused = true)]

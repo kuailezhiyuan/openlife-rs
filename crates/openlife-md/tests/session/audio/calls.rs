@@ -348,6 +348,7 @@ async fn muted_call_preserves_music_and_recording_then_live_call_waits_for_all_t
                 data: vec![9; 4],
             });
             assert_eq!(car.expect(MEDIA_DATA).await.body, [9; 4]);
+            gates.recv().await.unwrap().send(Ok(())).unwrap();
             sink.navi(Navi::Pcm {
                 timestamp_ms: 0,
                 data: vec![7; 2],

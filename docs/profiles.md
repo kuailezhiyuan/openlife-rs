@@ -85,8 +85,9 @@ CarLife 车机在握手阶段会发送 `HU_INFO` 与 `HU_STATISTIC_INFO`。由�
 | 订阅能力声明 | 不可（实车曾早于 `channel` 0.652 ms 到达） | 必须在连接创建 `ProfileBehavior::new(subscriptions)` 时传入 |
 | `AUDIO_TRANSMISSION_MODE=1` | 无论早到/晚到均可生效 | 在 `feature_configs()` 中用 `self.bluetooth_music \|= ...` 锁存整场会话 |
 | 视频画布尺寸 | 首次 `HU_VIDEO_ENCODER_INIT` 前有效 | 首次 `INIT` 后 `init_format` 锁定；之后再收到新 `ChannelId` 或重复 `INIT` 不改画布 |
-| 视频队列预算与关键帧恢复 | 支持动态更新 | 收到 `ChannelId` 触发 `standard.set_video_recovery(...)` 与 `Session::configure_video_queue()`；尚未完成的 `EncoderReset` 需求会保留 |
-| 活动路线、Ch4 播报与 TBT 订阅 | 支持平滑衔接 | 迟报 `ChannelId` 时保留 `hud.route`、`hud.tts_holds_navi` 与 `tbt_active`；若切换回不支持 `hud` 的 Profile 且仅 TTS 持有导航，自动补发 `NAVI=0` |
+| 视频队列预算与关键帧恢复 | `Ready` 前有效 | 建连时、`Ready` 前收到 `ChannelId` 时与 `Ready` 锁定时调用 `Session::configure_video_queue()`；`Ready` 后 Profile 锁定不可变，若迟到 `ChannelId` 解析出不同 Profile 则报错触发单次重连 |
+| 活动路线、Ch4 播报与 TBT 订阅 | 仅 `Ready` 前平滑衔接 | 播报资格在 `TtsStarting` 无条件记录（`tts_holds_navi`），在 `TtsEnded` 或活动路线结束/切源时清除；`Ready` 前收到 `ChannelId` 会即时 `reconcile_navi()`；`Ready` 后锁定不再热切换 |
+| 宿主渠道号缓存提示 | 仅作初始 Profile 提示 | 宿主在 `Delegate::channel_id()` 持久化真实上报值，下次建连经 `ProfileBehavior::with_cached_channel()` 传入；不会写入 `reported_channel`，也不影响 `MD_AUTHEN_RESULT` 鉴权校验 |
 | 助手轮次与通话音频（`AudioProfile`） | 每轮 / 每通开始时冻结 | `openlife-md` 在 `AssistantCommand::Start` 或非静音 `CallCommand::Start` 时读取一次 `SessionBehavior::audio_profile()`（含 `ProfileBehavior::with_audio_config` 闭包覆盖）并冻结到本轮/本通结束；新的 `ChannelId` 或配置变化仅从下一轮/下一通生效 |
 | 重复 `ChannelId` 变更 | 仅配置变化时重置局部状态 | 仅当 `resolve(channel) != self.profile` 时清空 `held` 与 `hud` 转向缓存；`StandardBehavior` 内的语音键去抖与 VR 回声时间窗跨车型识别保持 |
 

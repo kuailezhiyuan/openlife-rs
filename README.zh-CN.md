@@ -116,11 +116,16 @@ struct AppHost {
 
 impl Delegate for AppHost {
     fn behavior(&self) -> Box<dyn SessionBehavior> {
-        // 每次连接创建全新实例；并在连接建立之初即声明真实支持的数据订阅能力
-        Box::new(ProfileBehavior::new(Subscriptions {
-            navigation: true,
-            media: false,
-        }))
+        // 每次连接创建全新实例；并在连接建立之初即声明真实支持的数据订阅能力。
+        // 若宿主缓存了上次车机渠道号，可通过 `.with_cached_channel(...)` 作为初始提示传入
+        //（仅用于选定 Profile，不影响鉴权校验与真实上报值）。
+        Box::new(
+            ProfileBehavior::new(Subscriptions {
+                navigation: true,
+                media: false,
+            })
+            .with_cached_channel(None /* 替换为宿主持久化的上次渠道号 */),
+        )
     }
 
     fn connected(&self, session: SessionHandle) {
@@ -138,7 +143,7 @@ impl Delegate for AppHost {
     }
 
     fn channel_id(&self, channel: Option<&str>) {
-        // 仅用于宿主展示或记录，车机兼容行为由 ProfileBehavior 自动按 channel 切换
+        // 记录车机真实上报的渠道号，供下次建连作为 Profile 初始提示缓存
         let _ = channel;
     }
 
@@ -263,7 +268,7 @@ async fn run_example() -> anyhow::Result<()> {
 OpenLife 将所有非标准车机兼容逻辑收口在 [`openlife-profiles`](crates/openlife-profiles) 中，核心策略为：
 
 1. **三层静态配置继承**：`Profile::generic()`（标准 CarLife 默认基线） → `<brand>::base()`（品牌共性基线，如 `honda::base()`） → `<brand>::hu_<channel>()`（具体渠道号覆盖，如 `honda::hu_20772104()`）。
-2. **运行时单一状态机**：每条连接由 `Delegate::behavior()` 创建唯一的 `ProfileBehavior`，内部组合已解析的 `Profile` 与标准 `StandardBehavior`；收到 `HU_STATISTIC_INFO` 后通过 `openlife_profiles::resolve(channel)` 热切换配置，绝不为不同车型拆分独立任务或多套状态机实现。
+2. **运行时单一状态机（`Ready` 定型）**：每条连接由 `Delegate::behavior()` 创建唯一的 `ProfileBehavior`，内部组合已解析的 `Profile` 与标准 `StandardBehavior`；在 `500ms` 握手窗口内收到 `HU_STATISTIC_INFO` 可直接切到目标 Profile，进入 `Ready` 后锁定不可变。若 `Ready` 后才收到解析结果不同的渠道号，会话返回 `"profile mismatch after Ready; reconnect required"`，宿主保存真实渠道号后重连一次即可命中缓存（可用 `ProfileBehavior::with_cached_channel` 传入）。
 3. **跨层屏幕参数优先级**：
    - 分辨率：`Profile.video.fixed_size` > `Machine.screen.size` > `ChannelEntry.preset` > 车机请求（缺省 `1280×720`）
    - 帧率：`Machine.screen.fps` > `ChannelEntry.preset.fps` > 车机请求（`3..=60`，缺省 `30`）

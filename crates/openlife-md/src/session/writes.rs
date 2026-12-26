@@ -1,13 +1,15 @@
 //! Independent local write confirmations. Only the session polls these
 //! futures, and each lane holds at most one outstanding confirmation.
-use super::audio::AudioState;
+use super::audio::{AfterAudio, AudioState};
 use super::behavior::{NavigationStatus, SessionAction, SessionEvent};
+use super::native::{Written, WRITE_LIMIT};
 use super::Session;
-use crate::{frame, proto, Command};
+use crate::{frame, proto};
 use anyhow::{Context, Result};
 use openlife_proto::service::{MEDIA_DATA, MODULE_STATUS, NEXT_TURN, VIDEO_DATA};
-use openlife_proto::transport::{Sender, WriteCompletion};
+use openlife_proto::transport::{Sender, WriteCompletion, WriteStart};
 use std::collections::VecDeque;
+use std::io;
 use tokio::time::Instant;
 
 // Bound plugin output when inbound events keep arriving on a stalled lane.
@@ -15,8 +17,9 @@ const MAX_DEFERRED_ACTIONS: usize = 64;
 
 #[derive(Default)]
 pub(super) struct Writes {
+    pub native: Option<Pending<Written>>,
     pub greeting: Option<Pending<std::vec::IntoIter<super::handshake::HandshakeStep>>>,
-    pub audio: Option<Pending<()>>,
+    pub audio: Option<Pending<AfterAudio>>,
     pub module: Option<Pending<()>>,
     pub media: Option<Pending<()>>,
     pub idr: Option<Pending<usize>>,
@@ -25,7 +28,19 @@ pub(super) struct Writes {
 }
 
 impl Writes {
-    fn enqueue(&mut self, action: SessionAction, module_busy: bool) -> Result<()> {
+    pub fn deadline(&self) -> Option<Instant> {
+        self.native
+            .as_ref()
+            .map(Pending::deadline)
+            .into_iter()
+            .chain(self.greeting.as_ref().map(Pending::deadline))
+            .chain(self.audio.as_ref().map(Pending::deadline))
+            .chain(self.module.as_ref().map(Pending::deadline))
+            .chain(self.media.as_ref().map(Pending::deadline))
+            .chain(self.idr.as_ref().map(Pending::deadline))
+            .min()
+    }
+    fn enqueue(&mut self, action: SessionAction) -> Result<()> {
         if matches!(action, SessionAction::SendNextTurn(_)) {
             let barrier = self
                 .actions
@@ -39,7 +54,7 @@ impl Writes {
                 keep
             });
         }
-        if module_busy {
+        if self.module.is_some() {
             anyhow::ensure!(
                 self.actions.len() < MAX_DEFERRED_ACTIONS,
                 "navigation module write stalled with too many pending behavior actions"
@@ -52,37 +67,35 @@ impl Writes {
 
 pub(super) struct Pending<T> {
     service: u32,
+    deadline: Instant,
     completion: WriteCompletion,
     after: T,
 }
 
 impl Pending<()> {
-    pub fn media(completion: WriteCompletion) -> Self {
-        Self {
-            service: MEDIA_DATA,
-            completion,
-            after: (),
-        }
+    pub fn media(deadline: Instant, completion: WriteCompletion) -> Self {
+        Self::new_at(MEDIA_DATA, deadline, completion, ())
     }
 }
 
 impl Pending<usize> {
-    pub fn idr(completion: WriteCompletion, generation: usize) -> Self {
-        Self {
-            service: VIDEO_DATA,
-            completion,
-            after: generation,
-        }
+    pub fn idr(deadline: Instant, completion: WriteCompletion, generation: usize) -> Self {
+        Self::new_at(VIDEO_DATA, deadline, completion, generation)
     }
 }
 
 impl<T> Pending<T> {
-    pub fn new(service: u32, completion: WriteCompletion, after: T) -> Self {
+    pub fn new_at(service: u32, deadline: Instant, completion: WriteCompletion, after: T) -> Self {
         Self {
             service,
+            deadline,
             completion,
             after,
         }
+    }
+
+    pub fn deadline(&self) -> Instant {
+        self.deadline
     }
 
     // Keep the waiter in its slot if another select branch wins.
@@ -100,23 +113,65 @@ impl<T> Pending<T> {
 }
 
 impl<W: Sender> Session<'_, W> {
+    pub(super) fn pending_deadline(&self) -> Option<Instant> {
+        self.phase
+            .preparing_deadline()
+            .into_iter()
+            .chain(self.writes.deadline())
+            .min()
+    }
+
+    pub(super) fn input_deadline(&self) -> Instant {
+        let own = Instant::now() + WRITE_LIMIT;
+        self.pending_deadline().map_or(own, |d| d.min(own))
+    }
+
+    pub(super) async fn send_chunk(&mut self, chunk: frame::Chunk) -> io::Result<()> {
+        let own = Instant::now() + WRITE_LIMIT;
+        let deadline = self.pending_deadline().map_or(own, |d| d.min(own));
+        tokio::time::timeout_at(deadline, self.writer.send(chunk))
+            .await
+            .map_err(|elapsed| io::Error::new(io::ErrorKind::TimedOut, elapsed))?
+    }
+
+    pub(super) async fn start_confirmed_chunk(
+        &mut self,
+        chunk: frame::Chunk,
+    ) -> io::Result<(Instant, WriteStart)> {
+        let own = Instant::now() + WRITE_LIMIT;
+        let deadline = self.pending_deadline().map_or(own, |d| d.min(own));
+        let start = tokio::time::timeout_at(deadline, self.writer.start_confirmed(chunk))
+            .await
+            .map_err(|elapsed| io::Error::new(io::ErrorKind::TimedOut, elapsed))??;
+        Ok((own, start))
+    }
+
+    pub(super) async fn submit_confirmed(
+        &mut self,
+        service: u32,
+        timestamp: u32,
+        body: &[u8],
+    ) -> Result<(Instant, WriteStart)> {
+        let channel = service >> 16;
+        self.start_confirmed_chunk(frame::Chunk {
+            channel,
+            body: frame::encode(channel, service, timestamp, body),
+        })
+        .await
+        .with_context(|| format!("submit write {service:#010x}"))
+    }
+
     pub(super) async fn start_write<T>(
         &mut self,
         service: u32,
         timestamp: u32,
         body: &[u8],
         after: T,
-    ) -> Result<Pending<T>> {
-        let channel = service >> 16;
-        let completion = self
-            .writer
-            .start_confirmed(frame::Chunk {
-                channel,
-                body: frame::encode(channel, service, timestamp, body),
-            })
-            .await
-            .with_context(|| format!("submit write {service:#010x}"))?;
-        Ok(Pending::new(service, completion, after))
+    ) -> Result<Option<Pending<T>>> {
+        let (deadline, start) = self.submit_confirmed(service, timestamp, body).await?;
+        Ok(start
+            .into_pending()
+            .map(|done| Pending::new_at(service, deadline, done, after)))
     }
 
     /// Run the synchronous decision first, then complete its actions in order.
@@ -127,31 +182,36 @@ impl<W: Sender> Session<'_, W> {
                 .actions
                 .retain(|action| !matches!(action, SessionAction::SendNextTurn(_)));
         }
-        let independent_prompt = matches!(event, SessionEvent::TtsStarting)
-            && !matches!(self.audio.state, AudioState::Assistant(_))
-            && !self.behavior.tts_requires_navi();
-        if matches!(event, SessionEvent::TtsEnded) && self.writes.assistant_raised_navi {
-            self.writes.enqueue(
-                SessionAction::SetNaviModule(NavigationStatus::Idle),
-                self.writes.module.is_some(),
-            )?;
-        }
+        // Session owns Ch4 init ordering: on TtsStarting, strip any explicit
+        // EmitTtsInit and schedule exactly one after any NAVI action.
+        let is_tts_starting = matches!(event, SessionEvent::TtsStarting);
+        let is_tts_ended = matches!(event, SessionEvent::TtsEnded);
         let actions = self.behavior.on_event(Instant::now().into_std(), event);
-        if actions.is_empty() && self.writes.actions.is_empty() {
-            return Ok(());
+        if is_tts_ended && self.writes.assistant_raised_navi {
+            self.writes
+                .enqueue(SessionAction::SetNaviModule(NavigationStatus::Idle))?;
         }
+        let mut queues_navi = false;
         for action in actions {
             match action {
                 SessionAction::RequestKeyframe => self.press_keyframe().await?,
-                _ if self.native.is_some() => continue,
+                SessionAction::EmitTtsInit => {}
+                _ if self.phase.is_native() => continue,
                 SessionAction::ResendNowPlaying => self.write_media().await?,
-                SessionAction::EmitTtsInit if independent_prompt => {
-                    self.emit_tts_init();
-                }
                 other => {
-                    let module_busy = self.writes.module.is_some();
-                    self.writes.enqueue(other, module_busy)?;
+                    queues_navi |= matches!(other, SessionAction::SetNaviModule(_));
+                    self.writes.enqueue(other)?;
                 }
+            }
+        }
+        if is_tts_starting && !self.phase.is_native() {
+            let wait_for_navi = queues_navi
+                || self.behavior.tts_requires_navi()
+                || matches!(self.audio.state, AudioState::Assistant(_));
+            if wait_for_navi {
+                self.writes.enqueue(SessionAction::EmitTtsInit)?;
+            } else {
+                self.emit_tts_init();
             }
         }
         self.flush_actions().await
@@ -159,7 +219,7 @@ impl<W: Sender> Session<'_, W> {
 
     async fn write_navi(&mut self, state: i32) -> Result<()> {
         let body = proto::module_status(proto::NAVI_MODULE, state);
-        self.writes.module = Some(self.start_write(MODULE_STATUS, 0, &body, ()).await?);
+        self.writes.module = self.start_write(MODULE_STATUS, 0, &body, ()).await?;
         self.navi_module = state;
         Ok(())
     }
@@ -187,7 +247,6 @@ impl<W: Sender> Session<'_, W> {
                         self.send(NEXT_TURN, &turn.encode()).await?;
                     }
                 }
-                SessionAction::RequestKeyframe => self.press_keyframe().await?,
                 SessionAction::EmitTtsInit
                     if matches!(self.audio.state, AudioState::Assistant(_))
                         && self.navi_module != proto::NAVI_RUNNING =>
@@ -197,18 +256,32 @@ impl<W: Sender> Session<'_, W> {
                     self.writes.actions.push_front(SessionAction::EmitTtsInit);
                 }
                 SessionAction::EmitTtsInit => self.emit_tts_init(),
-                SessionAction::ResendNowPlaying => self.write_media().await?,
+                SessionAction::RequestKeyframe | SessionAction::ResendNowPlaying => {
+                    unreachable!("immediate actions execute in dispatch")
+                }
             }
         }
         Ok(())
     }
 
     async fn press_keyframe(&mut self) -> Result<()> {
-        if let Err(error) = self.ports.input.press(Command::KeyFrame).await {
+        let deadline = self.input_deadline();
+        if let Err(error) =
+            timed_input(deadline, self.ports.input.press(crate::Command::KeyFrame)).await
+        {
             tracing::warn!(%error, "carlife.video.keyframe_request_failed");
         }
         Ok(())
     }
+}
+
+pub(super) async fn timed_input<T>(
+    deadline: Instant,
+    operation: impl std::future::Future<Output = io::Result<T>>,
+) -> io::Result<T> {
+    tokio::time::timeout_at(deadline, operation)
+        .await
+        .map_err(|elapsed| io::Error::new(io::ErrorKind::TimedOut, elapsed))?
 }
 
 #[cfg(test)]
@@ -231,18 +304,12 @@ mod tests {
     fn send_next_turn_coalesces_while_module_write_is_pending() {
         let mut writes = Writes::default();
         writes
-            .enqueue(
-                SessionAction::SetNaviModule(NavigationStatus::Running),
-                true,
-            )
+            .enqueue(SessionAction::SetNaviModule(NavigationStatus::Running))
             .unwrap();
 
         for i in 0..(MAX_DEFERRED_ACTIONS + 20) {
             writes
-                .enqueue(
-                    SessionAction::SendNextTurn(sample_turn("Road", i as i32)),
-                    true,
-                )
+                .enqueue(SessionAction::SendNextTurn(sample_turn("Road", i as i32)))
                 .unwrap();
         }
 
@@ -263,25 +330,16 @@ mod tests {
     fn send_next_turn_coalescing_does_not_cross_set_navi_module_barrier() {
         let mut writes = Writes::default();
         writes
-            .enqueue(SessionAction::SendNextTurn(sample_turn("目的地", 0)), true)
+            .enqueue(SessionAction::SendNextTurn(sample_turn("目的地", 0)))
             .unwrap();
         writes
-            .enqueue(
-                SessionAction::SetNaviModule(NavigationStatus::Stopped),
-                true,
-            )
+            .enqueue(SessionAction::SetNaviModule(NavigationStatus::Stopped))
             .unwrap();
         writes
-            .enqueue(
-                SessionAction::SendNextTurn(sample_turn("New St", 300)),
-                true,
-            )
+            .enqueue(SessionAction::SendNextTurn(sample_turn("New St", 300)))
             .unwrap();
         writes
-            .enqueue(
-                SessionAction::SendNextTurn(sample_turn("New St", 150)),
-                true,
-            )
+            .enqueue(SessionAction::SendNextTurn(sample_turn("New St", 150)))
             .unwrap();
 
         assert_eq!(writes.actions.len(), 3);

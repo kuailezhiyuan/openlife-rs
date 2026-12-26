@@ -62,7 +62,8 @@ pub enum SessionEvent {
     /// This is not a decoder ACK.
     VideoIdrSent,
     VideoKeyframeDemand(KeyframeReason),
-    /// Hold the first prompt frame or the Ch4 call until EmitTtsInit.
+    /// Open the first prompt frame or Ch4 call after any NAVI write ordered by
+    /// `TtsStarting` (never deferred behind an arbitrary timer).
     TtsStarting,
     /// The local write of NAVI_TTS_END completed.
     TtsEnded,
@@ -85,10 +86,12 @@ pub enum SessionAction {
 
 /// All callbacks run synchronously in the writer loop. Do not block or wait
 /// for a command. Use the supplied monotonic clock for absolute deadlines.
-/// The default event hook opens Ch4 immediately. Forward unhandled events to a
+/// On [SessionEvent::TtsStarting], Ch4 opens immediately after any
+/// [SessionAction::SetNaviModule] returned by the behavior (or already in
+/// flight when `tts_requires_navi()` is true); behaviors cannot indefinitely
+/// defer [SessionAction::EmitTtsInit]. Forward unhandled events to a
 /// per-connection [StandardBehavior] to retain standard navigation, video
-/// and prompt handling. A behavior delaying Ch4 must eventually return
-/// [SessionAction::EmitTtsInit] or the prompt feed will remain paused.
+/// and prompt handling.
 pub trait SessionBehavior: Send {
     /// Choose the opening sequence before a channel ID is necessarily available.
     /// Authentication challenges always use the session's advertised identity.
@@ -146,7 +149,8 @@ pub trait SessionBehavior: Send {
 
     /// Video sizing, pause keepalive, foreground recovery, frame cap and queue limits.
     /// `fixed_size` overrides the first INIT independently of frame rate;
-    /// `queue` is sampled at connection and after each channel identification.
+    /// `queue` is sampled at connection, on pre-`Ready` channel identification, and
+    /// once when locking the profile at `Ready`.
     /// `recovery` is not read by `Session` from this method; configure keyframe recovery
     /// via `StandardBehavior::set_video_recovery` (or `ProfileBehavior`).
     fn video_profile(&self) -> crate::VideoProfile {
@@ -166,6 +170,16 @@ pub trait SessionBehavior: Send {
             SessionEvent::TtsStarting => vec![SessionAction::EmitTtsInit],
             _ => Vec::new(),
         }
+    }
+
+    /// Called once as the session leaves handshake and enters `Ready`.
+    /// After this point, profile settings stay fixed for the connection.
+    fn lock_profile(&mut self) {}
+
+    /// Return `true` if a `ChannelId` reported after `lock_profile()` resolves
+    /// to a different profile and the host should reconnect cleanly.
+    fn take_profile_mismatch(&mut self) -> bool {
+        false
     }
 
     /// Return a new deadline or None after consuming a Tick.

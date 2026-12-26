@@ -314,13 +314,9 @@ async fn ch5_direct_reply_skips_mic_end_and_stops_before_capture() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn late_identification_preserves_the_default_ch4_turn_and_voice_debounce() {
-    replay_audio(false, |mut hu, session, host| async move {
+async fn late_identification_after_ready_requests_reconnect_without_mutating_turn() {
+    let result = replay_host_result(false, None, |mut hu, session, _| async move {
         expect(&mut hu, MODULE_STATUS).await;
-        send(&mut hu, TOUCH_HARD_KEY, &[8, 0x21]).await;
-
-        sync_input(&mut hu).await;
-
         for cmd in [Start { microphone: false }, Reply, sample()] {
             session.try_send(Assistant(cmd)).unwrap();
         }
@@ -331,24 +327,12 @@ async fn late_identification_preserves_the_default_ch4_turn_and_voice_debounce()
         expect(&mut hu, NAVI_TTS_INIT).await;
         expect(&mut hu, NAVI_TTS_DATA).await;
         identify(&mut hu, "20772104").await;
-        send(&mut hu, HU_MODULE_CONTROL, &[8, 4, 16, 1]).await;
-        sync_input(&mut hu).await;
-        assert_eq!(*host.presses.lock().unwrap(), [Command::Siri]);
-        session.try_send(Assistant(End)).unwrap();
-        expect(&mut hu, NAVI_TTS_END).await;
-        assert_eq!(
-            expect(&mut hu, MODULE_STATUS).await,
-            proto::module_status(2, 0)
-        );
-        for cmd in [Start { microphone: false }, Reply, sample(), End] {
-            session.try_send(Assistant(cmd)).unwrap();
-        }
-        vr_reply(&mut hu).await;
-        expect(&mut hu, VR_DATA).await;
-        vr_finish(&mut hu).await;
-        sync_input(&mut hu).await;
     })
     .await;
+    assert!(result
+        .unwrap_err()
+        .to_string()
+        .contains("profile mismatch after Ready"));
 }
 
 #[tokio::test(start_paused = true)]

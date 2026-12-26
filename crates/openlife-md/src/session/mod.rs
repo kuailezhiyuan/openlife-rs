@@ -237,7 +237,7 @@ enum Encoder {
 
 struct Session<'a, W: Sender> {
     behavior: Box<dyn SessionBehavior>,
-    native: Option<native::Native>,
+    phase: native::Phase,
     host_rx: mpsc::Receiver<HostCommand>,
     writes: Writes,
     audio: Audio,
@@ -362,7 +362,7 @@ impl<W: Sender> Session<'_, W> {
         let Some(chunk) = outgoing(service, timestamp, body) else {
             return Ok(());
         };
-        match self.writer.send(chunk).await {
+        match self.send_chunk(chunk).await {
             Err(error)
                 if matches!(service, VIDEO_HEARTBEAT | VIDEO_DATA)
                     && error.kind() == std::io::ErrorKind::WouldBlock =>

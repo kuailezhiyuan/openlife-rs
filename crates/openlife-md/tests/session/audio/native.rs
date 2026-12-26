@@ -223,6 +223,8 @@ async fn release_bypasses_full_fifo_but_waits_for_local_completion() {
                 let mut written = tx
                     .start_confirmed(raw(MIC_RECOG_START, 0, &[]))
                     .await
+                    .unwrap()
+                    .into_pending()
                     .unwrap();
                 car.expect(MIC_RECOG_START).await;
                 let gate = gates.recv().await.unwrap();
@@ -311,13 +313,15 @@ async fn mic_end_discards_queued_and_in_flight_audio_before_confirmation() {
                     .unwrap();
                 car.expect(MIC_RECOG_START).await;
                 gates.recv().await.unwrap().send(Ok(())).unwrap();
-                start.await.unwrap();
+                start.wait().await.unwrap();
 
                 // Queue a sample before END and check it before the writer runs again.
                 mic_block(&mut car, &[3, 4]).await;
                 let mut end = tx
                     .start_confirmed(raw(MIC_RECORD_END, 0, &[]))
                     .await
+                    .unwrap()
+                    .into_pending()
                     .unwrap();
                 assert!(rx.recv().now_or_never().is_none());
                 car.expect(MIC_RECORD_END).await;
@@ -454,7 +458,13 @@ async fn ended_music_only_needs_module_idle_on_takeover() {
 
 fn assert_timeout(result: Result<()>) {
     let err = result.unwrap_err();
-    assert!(err.is::<tokio::time::error::Elapsed>(), "{err:#}");
+    let timed_out = err.chain().any(|cause| {
+        cause.is::<tokio::time::error::Elapsed>()
+            || cause
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|e| e.kind() == std::io::ErrorKind::TimedOut)
+    });
+    assert!(timed_out, "{err:#}");
 }
 
 #[tokio::test(start_paused = true)]
@@ -534,7 +544,7 @@ async fn blocked_video_write(data: &[u8]) {
         handle.closed().await;
     };
     // The heartbeat interval plus the write limit exceeds Host::connect's budget.
-    tokio::time::timeout(Duration::from_secs(6), async {
+    tokio::time::timeout(Duration::from_secs(8), async {
         let (result, ()) =
             tokio::join!(biased; run_transport(Multiplexed(device), &settings, None, &ports), peer);
         assert_timeout(result);
@@ -571,7 +581,7 @@ async fn cancelled_end_keeps_capture_but_overflow_revokes_it_before_reset() {
                     .unwrap();
                 car.expect(MIC_RECOG_START).await;
                 gates.recv().await.unwrap().send(Ok(())).unwrap();
-                start.await.unwrap();
+                start.wait().await.unwrap();
                 tx.send(raw(VR_DATA, 0, &[1, 2])).await.unwrap();
                 car.expect(VR_DATA).await;
                 let blocked = gates.recv().await.unwrap();
@@ -624,4 +634,132 @@ async fn hfp_call_blocks_native_until_phone_inactive() {
         })
         .await
         .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn idle_native_session_survives_past_write_limit() {
+    Host::default()
+        .connect(65536, |mut car, handle, _| async move {
+            ready(&mut car).await;
+            let native = claim(&handle, &mut car).await;
+            tokio::time::sleep(Duration::from_millis(5200)).await;
+            native.release().await.unwrap();
+            for service in [
+                MIC_RECORD_END,
+                VR_STOP,
+                NAVI_TTS_END,
+                MEDIA_STOP,
+                VR_MODULE_STATUS,
+                MODULE_STATUS,
+            ] {
+                car.expect(service).await;
+            }
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn managed_blocked_serial_write_times_out() {
+    let host = Watched::default();
+    let ports = ports(
+        Arc::new(Outlet::new()),
+        &host,
+        home(),
+        Arc::new(Report::new()),
+        no_location(),
+    );
+    let sink = ports.outlet.sink();
+    let (device, pipe) = tokio::io::duplex(64);
+    let settings = Machine::default();
+    let peer = async move {
+        let mut car = Car { pipe };
+        car.introduce("20062100").await;
+        // Stop reading so the tiny duplex buffer fills on managed audio writes.
+        sink.navi(Navi::Format {
+            rate: 16_000,
+            channels: 1,
+        });
+        for i in 0..8 {
+            sink.navi(Navi::Pcm {
+                timestamp_ms: i,
+                data: vec![i as u8; 64],
+            });
+        }
+        // Keep the pipe open without reading until the session times out.
+        let _keep = car;
+        std::future::pending::<()>().await;
+    };
+    let result = tokio::time::timeout(Duration::from_secs(7), async {
+        tokio::select! {
+            biased;
+            res = run_transport(Multiplexed(device), &settings, None, &ports) => res,
+            () = peer => unreachable!(),
+        }
+    })
+    .await
+    .expect("managed blocked serial write must time out");
+    assert_timeout(result);
+}
+
+#[tokio::test(start_paused = true)]
+async fn concurrent_acquire_returns_busy_immediately_during_preparing() {
+    let host = Host::default();
+    let (tx, mut gates) = mpsc::channel(2);
+    host.connect_with(
+        65536,
+        |pipe| Gated(pipe, tx),
+        |mut car, handle, _| async move {
+            let info = gated_info(&mut car, &mut gates).await;
+            confirm_info(&mut car, info).await;
+            handle.send(HostCommand::Microphone(true)).await.unwrap();
+            car.expect(MODULE_STATUS).await;
+            gates.recv().await.unwrap().send(Ok(())).unwrap();
+            car.expect(MIC_RECOG_START).await;
+            let mic_start = gates.recv().await.unwrap();
+
+            // Finish MIC_START so prepare_native accepts the first request,
+            // then stall MIC_END so the first request stays in Phase::Preparing.
+            mic_start.send(Ok(())).unwrap();
+            tokio::task::yield_now().await;
+            let first = handle.acquire_native();
+            tokio::pin!(first);
+            assert!(first.as_mut().now_or_never().is_none());
+            // SourceChanged emits NAVI=0 on writes.module and release emits
+            // MIC_RECORD_END on writes.audio simultaneously; stall both.
+            car.expect(MODULE_STATUS).await;
+            let navi_idle = gates.recv().await.unwrap();
+            car.expect(MIC_RECORD_END).await;
+            let mic_end = gates.recv().await.unwrap();
+            // Bypass `try_read()` to verify the session loop itself rejects
+            // queued requests with Busy while `Phase::Preparing` is active.
+            let (grant_tx, grant_rx) = tokio::sync::oneshot::channel();
+            handle.acquire.try_send(grant_tx).unwrap();
+            let err = tokio::time::timeout(Duration::from_millis(50), grant_rx)
+                .await
+                .expect("second acquire must not block while preparing")
+                .unwrap()
+                .unwrap_err();
+            assert_eq!(err, NativeError::Busy);
+            navi_idle.send(Ok(())).unwrap();
+            mic_end.send(Ok(())).unwrap();
+            car.expect(MODULE_STATUS).await;
+            gates.recv().await.unwrap().send(Ok(())).unwrap();
+            let native = first.await.unwrap();
+            drop(native);
+            for service in [
+                MIC_RECORD_END,
+                VR_STOP,
+                NAVI_TTS_END,
+                MEDIA_STOP,
+                VR_MODULE_STATUS,
+                MODULE_STATUS,
+            ] {
+                car.expect(service).await;
+                gates.recv().await.unwrap().send(Ok(())).unwrap();
+            }
+        },
+    )
+    .await
+    .unwrap();
 }

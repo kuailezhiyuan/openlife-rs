@@ -125,15 +125,21 @@ impl<W: Sender> Session<'_, W> {
                         self.send(MD_INFO, &info).await?;
                     } else {
                         ensure!(self.writes.greeting.is_none(), "overlapping MD_INFO writes");
-                        self.writes.greeting =
-                            Some(self.start_write(MD_INFO, 0, &info, steps).await?);
-                        return Ok(());
+                        let (deadline, start) = self.submit_confirmed(MD_INFO, 0, &info).await?;
+                        if let Some(done) = start.into_pending() {
+                            self.writes.greeting = Some(super::writes::Pending::new_at(
+                                MD_INFO, deadline, done, steps,
+                            ));
+                            return Ok(());
+                        }
                     }
                 }
                 JudgeChannel => self.judge().await?,
                 RequestFeatures => self.send(FEATURE_CONFIG_REQUEST, &[]).await?,
                 SubscribeVehicles => self.send(CAR_DATA_SUBSCRIBE, &[]).await?,
                 ModulesAtRest => {
+                    self.behavior.lock_profile();
+                    self.configure_video_queue();
                     self.send(MODULE_STATUS, &proto::modules_at_rest()).await?;
                     if !self.up {
                         self.online();

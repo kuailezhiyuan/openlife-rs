@@ -1,8 +1,7 @@
 use crate::{explain_profile, honda, resolve, Hud, Profile, VideoProfile};
 use openlife_md::{
-    AudioProfile, CallMode, Command, HostNavigation, InputEvent, ModuleControl, NavigationStatus,
-    NextTurn, Point, RouteId, SessionAction, SessionBehavior, SessionEvent, StandardBehavior,
-    Subscriptions,
+    AudioProfile, Command, HostNavigation, InputEvent, ModuleControl, NavigationStatus, NextTurn,
+    Point, RouteId, SessionAction, SessionBehavior, SessionEvent, StandardBehavior, Subscriptions,
 };
 use std::time::{Duration, Instant};
 
@@ -11,13 +10,14 @@ use std::time::{Duration, Instant};
 pub struct ProfileBehavior {
     profile: Profile,
     reported_channel: Option<String>,
+    profile_locked: bool,
+    profile_mismatch: bool,
     standard: StandardBehavior,
     subscriptions: Subscriptions,
     held: Option<(Point, Instant)>,
     hud: HudState,
     video_config: Option<Box<VideoConfig>>,
     audio_config: Option<Box<AudioConfig>>,
-    call_navi: Option<bool>,
     bluetooth_music: bool,
 }
 
@@ -141,15 +141,30 @@ impl ProfileBehavior {
         Self {
             profile: Profile::generic(),
             reported_channel: None,
+            profile_locked: false,
+            profile_mismatch: false,
             standard: StandardBehavior::default(),
             subscriptions,
             held: None,
             hud: HudState::default(),
             video_config: None,
             audio_config: None,
-            call_navi: None,
             bluetooth_music: false,
         }
+    }
+
+    /// Pre-select a profile using the host's last cached channel ID as a hint.
+    /// Does not set `reported_channel`, so wire identification and auth checks
+    /// continue to use only what the head unit actually reports.
+    pub fn with_cached_channel(mut self, channel: Option<&str>) -> Self {
+        let mut profile = resolve(channel);
+        if let Some(configure) = &self.video_config {
+            configure(&mut profile.video);
+        }
+        self.profile = profile;
+        self.standard
+            .set_video_recovery(self.profile.video.recovery);
+        self
     }
 
     /// Apply host video settings after selecting the channel's [`Profile`].
@@ -203,6 +218,12 @@ impl ProfileBehavior {
         let mut profile = resolve(channel);
         if let Some(configure) = &self.video_config {
             configure(&mut profile.video);
+        }
+        if self.profile_locked {
+            if profile != self.profile {
+                self.profile_mismatch = true;
+            }
+            return;
         }
         if profile != self.profile {
             self.held = None;
@@ -300,14 +321,6 @@ impl SessionBehavior for ProfileBehavior {
         audio
     }
 
-    fn call_changed(&mut self, mode: Option<CallMode>) {
-        // Pin only the Ch4 call's NAVI requirement. Other profile settings,
-        // including real route guidance, still follow new channel reports.
-        self.call_navi = mode
-            .filter(|m| matches!(m, CallMode::DownlinkOnly | CallMode::TtsMic))
-            .map(|_| self.profile.hud.is_some());
-    }
-
     fn media_max_age(&self) -> Option<Duration> {
         self.profile.media_max_age
     }
@@ -325,7 +338,7 @@ impl SessionBehavior for ProfileBehavior {
     }
 
     fn tts_requires_navi(&self) -> bool {
-        self.call_navi.unwrap_or(self.profile.hud.is_some())
+        self.profile.hud.is_some()
     }
 
     fn accept_input(&mut self, now: Instant, event: &InputEvent) -> bool {
@@ -369,15 +382,27 @@ impl SessionBehavior for ProfileBehavior {
             .min()
     }
 
+    fn lock_profile(&mut self) {
+        self.profile_locked = true;
+    }
+
+    fn take_profile_mismatch(&mut self) -> bool {
+        std::mem::take(&mut self.profile_mismatch)
+    }
+
     fn on_event(&mut self, now: Instant, event: SessionEvent) -> Vec<SessionAction> {
         use HostNavigation::*;
         use SessionEvent::*;
 
-        // Carry prompts across late identification so Ch4 can acquire NAVI
-        // on a head unit that needs it.
         let was_active = self.navi_active();
         if let ChannelId(channel) = &event {
             self.on_channel_id(channel.as_deref());
+            // Before Ready, reconcile an active prompt if identification swaps
+            // between generic and a profile that requires NAVI.
+            if !self.profile_locked {
+                return self.reconcile_navi(was_active, false);
+            }
+            return Vec::new();
         }
         match &event {
             Host(RouteStarted(route)) => self.hud.set_route(Some(*route)),
@@ -399,12 +424,14 @@ impl SessionBehavior for ProfileBehavior {
                 };
                 return self.standard.end_navigation(road);
             }
-            TtsStarting => self.hud.tts_holds_navi = self.call_navi != Some(false),
+            // Track prompt eligibility independently of the current profile so
+            // pre-Ready identification can still acquire NAVI for this prompt.
+            TtsStarting => self.hud.tts_holds_navi = true,
             TtsEnded => self.hud.tts_holds_navi = false,
             _ => {}
         }
-        let controls_navi = self.profile.hud.is_some() || self.call_navi == Some(true);
-        if matches!(event, ChannelId(_) | TtsStarting | TtsEnded)
+        let controls_navi = self.profile.hud.is_some();
+        if matches!(event, TtsStarting | TtsEnded)
             || (controls_navi
                 && matches!(event, Host(RouteStarted(_) | RouteEnded(_) | SourceChanged)))
         {
