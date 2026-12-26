@@ -252,11 +252,7 @@ impl Transport for Connection {
         for (index, socket) in self.0.into_iter().enumerate() {
             let channel = index as u32 + 1;
             let (mut reader, writer) = socket.into_split();
-            let (rx_depth, tx_depth) = if channel == VIDEO {
-                (2, 2)
-            } else {
-                (16, 16)
-            };
+            let (rx_depth, tx_depth) = if channel == VIDEO { (2, 2) } else { (16, 16) };
             let (received, rx) = mpsc::channel(rx_depth);
             let (tx, pending) = mpsc::channel(tx_depth);
             workers.spawn(async move {

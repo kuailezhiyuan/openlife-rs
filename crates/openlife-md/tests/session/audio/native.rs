@@ -629,3 +629,26 @@ async fn hfp_call_blocks_native_until_phone_inactive() {
         .await
         .unwrap();
 }
+
+#[tokio::test(start_paused = true)]
+async fn idle_native_session_survives_past_write_limit() {
+    Host::default()
+        .connect(65536, |mut car, handle, _| async move {
+            ready(&mut car).await;
+            let native = claim(&handle, &mut car).await;
+            tokio::time::sleep(Duration::from_millis(5200)).await;
+            native.release().await.unwrap();
+            for service in [
+                MIC_RECORD_END,
+                VR_STOP,
+                NAVI_TTS_END,
+                MEDIA_STOP,
+                VR_MODULE_STATUS,
+                MODULE_STATUS,
+            ] {
+                car.expect(service).await;
+            }
+        })
+        .await
+        .unwrap();
+}

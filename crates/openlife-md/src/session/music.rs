@@ -49,7 +49,7 @@ impl<W: Sender> Session<'_, W> {
     /// same player announced twice, and says nothing: a stream that opens after
     /// a silence — which is every start, since the silence put the format down —
     /// is the case this is here for.
-    pub(super) async fn send_media(&mut self, item: Media, confirm: bool) -> Result<()> {
+    pub(super) async fn send_media(&mut self, item: Media, confirm_end: bool) -> Result<()> {
         if !self.behavior.carlife_music() {
             // A late Bluetooth selection mutes future music. The player already
             // opened on the wire still needs STOP before a call takes over.
@@ -85,7 +85,6 @@ impl<W: Sender> Session<'_, W> {
                 }
                 // Single-in-flight local write confirmation keeps stale PCM out
                 // of TCP socket buffers and preserves backpressure isolation.
-                let _ = confirm;
                 if let Some(chunk) = outgoing(MEDIA_DATA, timestamp_ms, &data) {
                     let write = self
                         .writer
@@ -101,7 +100,7 @@ impl<W: Sender> Session<'_, W> {
             Media::Ended => {
                 self.media_format = None;
                 self.media_streaming = false;
-                if !confirm {
+                if !confirm_end {
                     return self.send(MEDIA_STOP, &[]).await;
                 }
                 // A following call may start on another socket. Keep the local
@@ -241,8 +240,16 @@ impl<W: Sender> Session<'_, W> {
     /// side by side. During song start (`start_song`), Ch3 player init runs
     /// first and these Ch1 status updates follow last.
     pub(super) async fn report_music(&mut self, state: i32) -> Result<()> {
+        tracing::info!(
+            "carlife.msg.send service_type={} cnt=1 moduleID_0={}({}) statusID_0={state}({})",
+            names::ServiceType(MODULE_STATUS),
+            proto::MUSIC_MODULE,
+            names::module(proto::MUSIC_MODULE),
+            names::module_state(proto::MUSIC_MODULE, state)
+        );
         self.music_running = state == proto::MUSIC_RUNNING;
-        self.send_module_status(proto::MUSIC_MODULE, state).await
+        let body = proto::module_status(proto::MUSIC_MODULE, state);
+        self.send(MODULE_STATUS, &body).await
     }
 
     /// Puts the song on the status page, which is the one place anyone but the

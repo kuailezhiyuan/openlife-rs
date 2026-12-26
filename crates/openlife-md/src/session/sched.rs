@@ -197,9 +197,6 @@ pub(crate) async fn serve(
                     }
                 }
             }
-            _ = tokio::time::sleep_until(pending_deadline.unwrap_or_else(Instant::now)), if pending_deadline.is_some() => {
-                anyhow::bail!("session write timed out");
-            }
             changed = session.streaming.changed() => {
                 changed.context("screen stream publisher disconnected")?;
                 session.observe_stream().await?;
@@ -210,6 +207,9 @@ pub(crate) async fn serve(
                 &mut session.writes.module,
             ) => {
                 session.on_write_done(done).await?;
+            }
+            _ = tokio::time::sleep_until(pending_deadline.unwrap_or_else(Instant::now)), if pending_deadline.is_some() => {
+                anyhow::bail!("session write timed out");
             }
             _ = &mut modules_sleep, if modules_armed.is_some() => {
                 modules_armed = None;
@@ -325,14 +325,14 @@ pub(crate) async fn serve(
                         tracing::debug!(age_ms = queued_at.elapsed().as_millis(), "carlife.media_expired");
                     } else {
                         sched.prefer_music = false;
-                        let confirm = match item {
+                        let confirm_end = match item {
                             Media::Ended => {
                                 !session.host_rx.is_closed()
                                     || !session.host_rx.is_empty()
                             }
-                            _ => true,
+                            _ => false,
                         };
-                        session.send_media(item, confirm).await?;
+                        session.send_media(item, confirm_end).await?;
                     }
                 }
                 Either::Left(None) => feeds.media = None,
@@ -382,18 +382,15 @@ async fn run_native<W: Sender, S: Stream<Item = std::io::Result<openlife_proto::
         if preparing.is_none() && session.native.is_none() {
             return Ok(false);
         }
-        let pending_deadline = Some(write_deadline)
+        let write_pending = preparing.is_some() || writing.is_some();
+        let pending_deadline = write_pending
+            .then_some(write_deadline)
             .into_iter()
             .chain(session.writes.deadline())
-            .min()
-            .expect("native phase always tracks a write deadline");
+            .min();
         let plugin_deadline = session.behavior.next_deadline().map(Instant::from_std);
         sync_timer(plugin_sleep.as_mut(), plugin_armed, plugin_deadline);
-        sync_lazy_timer(
-            video_sleep.as_mut(),
-            video_armed,
-            session.video_deadline(),
-        );
+        sync_lazy_timer(video_sleep.as_mut(), video_armed, session.video_deadline());
 
         let due = plugin_deadline.is_some_and(|at| at <= Instant::now());
         if !due {
@@ -416,9 +413,6 @@ async fn run_native<W: Sender, S: Stream<Item = std::io::Result<openlife_proto::
 
         tokio::select! {
             biased;
-            _ = tokio::time::sleep_until(pending_deadline) => {
-                anyhow::bail!("native session write timed out");
-            }
             written = Pending::finish(&mut writing) => {
                 session.native.as_mut().unwrap().written(written?);
             }
@@ -433,10 +427,13 @@ async fn run_native<W: Sender, S: Stream<Item = std::io::Result<openlife_proto::
             ) => {
                 session.on_write_done(done).await?;
             }
+            _ = tokio::time::sleep_until(pending_deadline.unwrap_or(write_deadline)), if pending_deadline.is_some() => {
+                anyhow::bail!("native session write timed out");
+            }
             chunk = recv_incoming(incoming.as_mut(), allow_incoming) => match chunk {
                 Some(Ok(chunk)) => {
                     sched.on_incoming(due);
-                    car_io(Some(pending_deadline), session.handle(chunk)).await?;
+                    car_io(pending_deadline, session.handle(chunk)).await?;
                 }
                 Some(Err(e)) => return Err(e.into()),
                 None => return Ok(true),
@@ -459,14 +456,14 @@ async fn run_native<W: Sender, S: Stream<Item = std::io::Result<openlife_proto::
                 }
             }
             _ = home.notified() => {
-                car_io(Some(pending_deadline), session.send(GO_TO_DESKTOP, &[])).await?;
+                car_io(pending_deadline, session.send(GO_TO_DESKTOP, &[])).await?;
             }
             _ = &mut video_sleep, if video_armed.is_some() => {
                 *video_armed = None;
                 let now = Instant::now();
                 if let Some(target) = session.video_deadline() {
                     if target <= now {
-                        car_io(Some(pending_deadline), session.tick()).await?;
+                        car_io(pending_deadline, session.tick()).await?;
                         session.next_tick = Instant::now() + HEARTBEAT;
                     } else {
                         *video_armed = Some(target);
@@ -495,7 +492,7 @@ async fn run_native<W: Sender, S: Stream<Item = std::io::Result<openlife_proto::
                     }
                 }
                 Either::Right((generation, frame)) => {
-                    session.submit_video(sched, Some(pending_deadline), generation, frame).await?;
+                    session.submit_video(sched, pending_deadline, generation, frame).await?;
                 }
             },
             _ = std::future::ready(()), if yield_input => {}
@@ -666,10 +663,8 @@ impl LoopSchedule {
         }
         // A queued host cancellation is still ahead of Tick while the
         // preceding FIFO write is pending. Its completion wakes this loop.
-        let blocked_host = !poll_host
-            && session.up
-            && modules_due.is_none()
-            && self.host_due < INPUT_QUOTA;
+        let blocked_host =
+            !poll_host && session.up && modules_due.is_none() && self.host_due < INPUT_QUOTA;
         let defer_tick = self.should_defer_tick(&session.host_rx, blocked_host);
         let host_waiting = !session.host_rx.is_empty();
         // Continuous HU input must yield to outgoing feeds. A queued host

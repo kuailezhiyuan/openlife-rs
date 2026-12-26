@@ -197,19 +197,6 @@ impl<W: Sender> Session<'_, W> {
         self.flush_actions().await
     }
 
-    // All Ch1 MODULE_STATUS updates from writes/music/handshake share one
-    // encoder and log convention; `write_navi` is the confirmed NAVI entry.
-    pub(super) async fn send_module_status(&mut self, module: i32, state: i32) -> Result<()> {
-        tracing::info!(
-            "carlife.msg.send service_type={} cnt=1 moduleID_0={module}({}) statusID_0={state}({})",
-            crate::names::ServiceType(MODULE_STATUS),
-            crate::names::module(module),
-            crate::names::module_state(module, state)
-        );
-        let body = proto::module_status(module, state);
-        self.send(MODULE_STATUS, &body).await
-    }
-
     async fn write_navi(&mut self, state: i32) -> Result<()> {
         let body = proto::module_status(proto::NAVI_MODULE, state);
         self.writes.module = self.start_write(MODULE_STATUS, 0, &body, ()).await?;

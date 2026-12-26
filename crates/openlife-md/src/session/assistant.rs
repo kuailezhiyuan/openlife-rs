@@ -325,19 +325,13 @@ impl VrHalfTurn {
                 steps.extend([MicStart, ReportVrModule(Running)]);
                 self.listening = true;
             }
-            Microphone(false) if self.listening => {
-                self.listening = false;
-                steps.extend([MicEnd, ReportVrModule(Idle), VoiceReleased]);
-            }
+            Microphone(false) if self.listening => self.stop_listening(steps),
             ReplyAt { rate } => {
                 tracing::warn!(rate, mode = ?VrHalfDuplex, "invalid assistant reply format");
                 return false;
             }
             Reply if self.reply == VrHalfReply::Idle => {
-                if self.listening {
-                    self.listening = false;
-                    steps.extend([MicEnd, ReportVrModule(Idle), VoiceReleased]);
-                }
+                self.stop_listening(steps);
                 self.reply = VrHalfReply::AwaitingPcm;
             }
             Data { timestamp_ms, data } if self.reply != VrHalfReply::Idle => {
@@ -359,6 +353,13 @@ impl VrHalfTurn {
             _ => return false,
         }
         true
+    }
+
+    fn stop_listening(&mut self, steps: &mut VecDeque<AudioStep>) {
+        if self.listening {
+            self.listening = false;
+            steps.extend([MicEnd, ReportVrModule(Idle), VoiceReleased]);
+        }
     }
 
     fn stop_reply(&mut self, playing: bool, steps: &mut VecDeque<AudioStep>) {

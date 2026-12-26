@@ -397,6 +397,11 @@ impl SessionBehavior for ProfileBehavior {
         let was_active = self.navi_active();
         if let ChannelId(channel) = &event {
             self.on_channel_id(channel.as_deref());
+            // Reconcile an early pre-Ready prompt if identification arrives
+            // during the handshake window before the profile is locked.
+            if !self.profile_locked && self.hud.tts_holds_navi {
+                return self.reconcile_navi(was_active, false);
+            }
             return Vec::new();
         }
         match &event {

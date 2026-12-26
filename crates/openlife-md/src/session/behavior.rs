@@ -62,7 +62,8 @@ pub enum SessionEvent {
     /// This is not a decoder ACK.
     VideoIdrSent,
     VideoKeyframeDemand(KeyframeReason),
-    /// Hold the first prompt frame or the Ch4 call until EmitTtsInit.
+    /// Open the first prompt frame or Ch4 call after any NAVI write ordered by
+    /// `TtsStarting` (never deferred behind an arbitrary timer).
     TtsStarting,
     /// The local write of NAVI_TTS_END completed.
     TtsEnded,
@@ -148,7 +149,8 @@ pub trait SessionBehavior: Send {
 
     /// Video sizing, pause keepalive, foreground recovery, frame cap and queue limits.
     /// `fixed_size` overrides the first INIT independently of frame rate;
-    /// `queue` is sampled at connection and after each channel identification.
+    /// `queue` is sampled at connection, on pre-`Ready` channel identification, and
+    /// once when locking the profile at `Ready`.
     /// `recovery` is not read by `Session` from this method; configure keyframe recovery
     /// via `StandardBehavior::set_video_recovery` (or `ProfileBehavior`).
     fn video_profile(&self) -> crate::VideoProfile {
