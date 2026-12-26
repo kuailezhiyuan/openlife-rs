@@ -731,9 +731,14 @@ async fn concurrent_acquire_returns_busy_immediately_during_preparing() {
             let navi_idle = gates.recv().await.unwrap();
             car.expect(MIC_RECORD_END).await;
             let mic_end = gates.recv().await.unwrap();
-            let err = tokio::time::timeout(Duration::from_millis(50), handle.acquire_native())
+            // Bypass `try_read()` to verify the session loop itself rejects
+            // queued requests with Busy while `Phase::Preparing` is active.
+            let (grant_tx, grant_rx) = tokio::sync::oneshot::channel();
+            handle.acquire.try_send(grant_tx).unwrap();
+            let err = tokio::time::timeout(Duration::from_millis(50), grant_rx)
                 .await
                 .expect("second acquire must not block while preparing")
+                .unwrap()
                 .unwrap_err();
             assert_eq!(err, NativeError::Busy);
             navi_idle.send(Ok(())).unwrap();
