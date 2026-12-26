@@ -60,7 +60,7 @@ pub fn resolve(channel: Option<&str>) -> Profile {
 /// so an override that sets the same value as its base reports the underlying layer.
 pub fn explain_profile(reported_channel: Option<&str>, effective: &Profile) -> String {
     let generic = Profile::generic();
-    let (brand, headunit, matched) = match reported_channel {
+    let (brand, headunit, matched) = match effective.channel {
         Some(honda::CHANNEL_20772104) => (honda::base(), honda::hu_20772104(), "honda/20772104"),
         _ => (generic, generic, "generic"),
     };

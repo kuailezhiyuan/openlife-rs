@@ -291,16 +291,48 @@ fn late_honda_identification_stops_the_route_even_during_a_prompt() {
 }
 
 #[test]
-fn late_honda_identification_adopts_a_prompt_without_restarting_it() {
+fn late_honda_identification_after_lock_flags_mismatch_without_mutating() {
     let now = Instant::now();
     let mut b = ProfileBehavior::new(Subscriptions::default());
+    b.lock_profile();
     assert_eq!(b.on_event(now, TtsStarting), [EmitTtsInit]);
-    let identify = ChannelId(Some("20772104".into()));
-    assert_eq!(b.on_event(now, identify.clone()), [SetNaviModule(Running)]);
-    assert!(b.on_event(now, identify).is_empty());
-    assert!(b.on_event(now, Host(RouteStarted(ROUTE))).is_empty());
-    assert!(b.on_event(now, TtsEnded).is_empty());
-    assert_eq!(b.on_event(now, Host(SourceChanged)), [SetNaviModule(Idle)]);
+    assert!(b
+        .on_event(now, ChannelId(Some("20772104".into())))
+        .is_empty());
+    assert!(b.take_profile_mismatch());
+    assert!(!b.take_profile_mismatch());
+    assert!(!b.tts_requires_navi());
+    assert_eq!(b.profile().channel, None);
+}
+
+#[test]
+fn cached_channel_hint_pins_profile_without_spoofing_reported_channel() {
+    let mut b =
+        ProfileBehavior::new(Subscriptions::default()).with_cached_channel(Some("20772104"));
+    b.lock_profile();
+    assert_eq!(b.profile().channel, Some("20772104"));
+    assert!(b.tts_requires_navi());
+    assert!(b
+        .explain()
+        .contains("reported_channel=<none> matched_profile=honda/20772104"));
+
+    b.on_event(Instant::now(), ChannelId(Some("20772104".into())));
+    assert!(!b.take_profile_mismatch());
+    assert!(b
+        .explain()
+        .contains("reported_channel=20772104 matched_profile=honda/20772104"));
+
+    // Two unknown IDs resolve to the same generic profile; no reconnect needed.
+    let mut generic =
+        ProfileBehavior::new(Subscriptions::default()).with_cached_channel(Some("11111111"));
+    generic.lock_profile();
+    generic.on_event(Instant::now(), ChannelId(Some("22222222".into())));
+    assert!(!generic.take_profile_mismatch());
+
+    // A conflicting headunit profile flags mismatch for one reconnect.
+    generic.on_event(Instant::now(), ChannelId(Some("20772104".into())));
+    assert!(generic.take_profile_mismatch());
+    assert_eq!(generic.profile().channel, None);
 }
 
 #[test]

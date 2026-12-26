@@ -306,7 +306,12 @@ impl<W: Sender> Session<'_, W> {
                     .await?;
                 self.dispatch(SessionEvent::ChannelId(self.car_channel.clone()))
                     .await?;
-                self.configure_video_queue();
+                if self.behavior.take_profile_mismatch() {
+                    anyhow::bail!("profile mismatch after Ready; reconnect required");
+                }
+                if !self.up || self.modules_due.is_some() {
+                    self.configure_video_queue();
+                }
             }
             HU_FEATURE_CONFIG_RESPONSE => {
                 let Some(list) = decode_body::<wire::FeatureConfigList>(&message) else {

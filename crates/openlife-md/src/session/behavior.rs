@@ -168,6 +168,16 @@ pub trait SessionBehavior: Send {
         }
     }
 
+    /// Called once as the session leaves handshake and enters `Ready`.
+    /// After this point, profile settings stay fixed for the connection.
+    fn lock_profile(&mut self) {}
+
+    /// Return `true` if a `ChannelId` reported after `lock_profile()` resolves
+    /// to a different profile and the host should reconnect cleanly.
+    fn take_profile_mismatch(&mut self) -> bool {
+        false
+    }
+
     /// Return a new deadline or None after consuming a Tick.
     fn next_deadline(&self) -> Option<Instant> {
         None

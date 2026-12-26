@@ -140,6 +140,8 @@ impl<W: Sender> Session<'_, W> {
                 RequestFeatures => self.send(FEATURE_CONFIG_REQUEST, &[]).await?,
                 SubscribeVehicles => self.send(CAR_DATA_SUBSCRIBE, &[]).await?,
                 ModulesAtRest => {
+                    self.behavior.lock_profile();
+                    self.configure_video_queue();
                     self.send(MODULE_STATUS, &proto::modules_at_rest()).await?;
                     if !self.up {
                         self.online();

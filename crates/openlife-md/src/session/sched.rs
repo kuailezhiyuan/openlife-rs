@@ -231,6 +231,8 @@ pub(crate) async fn serve(
             _ = &mut modules_sleep, if modules_armed.is_some() => {
                 modules_armed = None;
                 sched.incoming_run = 0;
+                session.behavior.lock_profile();
+                session.configure_video_queue();
                 session.initial_modules().await?;
                 session.dispatch(SessionEvent::Ready).await?;
             }

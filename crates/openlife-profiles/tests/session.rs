@@ -342,6 +342,16 @@ async fn replay_host<F: Future<Output = ()>>(
     call_mode: Option<openlife_md::CallMode>,
     drive: impl FnOnce(DuplexStream, SessionHandle, Arc<AudioHost>) -> F,
 ) {
+    replay_host_result(bluetooth, call_mode, drive)
+        .await
+        .unwrap();
+}
+
+async fn replay_host_result<F: Future<Output = ()>>(
+    bluetooth: bool,
+    call_mode: Option<openlife_md::CallMode>,
+    drive: impl FnOnce(DuplexStream, SessionHandle, Arc<AudioHost>) -> F,
+) -> Result<(), String> {
     let (connected, mut handles) = mpsc::unbounded_channel();
     let host = Arc::new(AudioHost {
         connected,
@@ -380,7 +390,7 @@ async fn replay_host<F: Future<Output = ()>>(
     })
     .await
     .expect("audio replay timed out");
-    result.unwrap();
+    result.map_err(|e| e.to_string())
 }
 
 #[path = "session/calls.rs"]
