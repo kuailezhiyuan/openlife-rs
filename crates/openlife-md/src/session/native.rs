@@ -346,7 +346,13 @@ impl<W: Sender> Session<'_, W> {
         } else if !self.host_rx.is_empty() || !self.audio_ready() || self.writes.module.is_some() {
             NativeError::Busy
         } else if let Some(guard) = guard {
+            // Enter Preparing first so every teardown write (hide card, NAVI=0,
+            // MEDIA_STOP, MusicIdle, TTS_END) shares the single 5s handoff budget.
             let deadline = Instant::now() + WRITE_LIMIT;
+            self.phase = Phase::Preparing {
+                grant: Grant { grant, guard },
+                deadline,
+            };
             if self.audio.permits_navi() {
                 self.close_navi();
             }
@@ -365,10 +371,6 @@ impl<W: Sender> Session<'_, W> {
             self.status.with(|s| s.carlife.media = None);
             self.dispatch(SessionEvent::Host(HostNavigation::SourceChanged))
                 .await?;
-            self.phase = Phase::Preparing {
-                grant: Grant { grant, guard },
-                deadline,
-            };
             return Ok(());
         } else {
             NativeError::Busy

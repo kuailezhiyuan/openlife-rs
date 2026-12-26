@@ -121,6 +121,11 @@ impl<W: Sender> Session<'_, W> {
             .min()
     }
 
+    pub(super) fn input_deadline(&self) -> Instant {
+        let own = Instant::now() + WRITE_LIMIT;
+        self.pending_deadline().map_or(own, |d| d.min(own))
+    }
+
     pub(super) async fn send_chunk(&mut self, chunk: frame::Chunk) -> io::Result<()> {
         let own = Instant::now() + WRITE_LIMIT;
         let deadline = self.pending_deadline().map_or(own, |d| d.min(own));
@@ -191,7 +196,7 @@ impl<W: Sender> Session<'_, W> {
             match action {
                 SessionAction::RequestKeyframe => self.press_keyframe().await?,
                 SessionAction::EmitTtsInit => {}
-                _ if !self.phase.is_managed() => continue,
+                _ if self.phase.is_native() => continue,
                 SessionAction::ResendNowPlaying => self.write_media().await?,
                 other => {
                     queues_navi |= matches!(other, SessionAction::SetNaviModule(_));
@@ -199,7 +204,7 @@ impl<W: Sender> Session<'_, W> {
                 }
             }
         }
-        if is_tts_starting && self.phase.is_managed() {
+        if is_tts_starting && !self.phase.is_native() {
             let wait_for_navi = queues_navi
                 || self.behavior.tts_requires_navi()
                 || matches!(self.audio.state, AudioState::Assistant(_));
@@ -260,11 +265,23 @@ impl<W: Sender> Session<'_, W> {
     }
 
     async fn press_keyframe(&mut self) -> Result<()> {
-        if let Err(error) = self.ports.input.press(crate::Command::KeyFrame).await {
+        let deadline = self.input_deadline();
+        if let Err(error) =
+            timed_input(deadline, self.ports.input.press(crate::Command::KeyFrame)).await
+        {
             tracing::warn!(%error, "carlife.video.keyframe_request_failed");
         }
         Ok(())
     }
+}
+
+pub(super) async fn timed_input<T>(
+    deadline: Instant,
+    operation: impl std::future::Future<Output = io::Result<T>>,
+) -> io::Result<T> {
+    tokio::time::timeout_at(deadline, operation)
+        .await
+        .map_err(|elapsed| io::Error::new(io::ErrorKind::TimedOut, elapsed))?
 }
 
 #[cfg(test)]

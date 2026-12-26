@@ -703,20 +703,58 @@ async fn managed_blocked_serial_write_times_out() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn concurrent_acquire_returns_busy_immediately_during_native() {
-    Host::default()
-        .connect(65536, |mut car, handle, _| async move {
-            ready(&mut car).await;
-            let native = claim(&handle, &mut car).await;
-            assert_eq!(
-                tokio::time::timeout(Duration::from_millis(50), handle.acquire_native())
-                    .await
-                    .expect("second acquire must not block")
-                    .unwrap_err(),
-                NativeError::Busy
-            );
-            native.release().await.unwrap();
-        })
-        .await
-        .unwrap();
+async fn concurrent_acquire_returns_busy_immediately_during_preparing() {
+    let host = Host::default();
+    let (tx, mut gates) = mpsc::channel(2);
+    host.connect_with(
+        65536,
+        |pipe| Gated(pipe, tx),
+        |mut car, handle, _| async move {
+            let info = gated_info(&mut car, &mut gates).await;
+            confirm_info(&mut car, info).await;
+            handle.send(HostCommand::Microphone(true)).await.unwrap();
+            car.expect(MODULE_STATUS).await;
+            gates.recv().await.unwrap().send(Ok(())).unwrap();
+            car.expect(MIC_RECOG_START).await;
+            let mic_start = gates.recv().await.unwrap();
+
+            // Finish MIC_START so prepare_native accepts the first request,
+            // then stall MIC_END so the first request stays in Phase::Preparing.
+            mic_start.send(Ok(())).unwrap();
+            tokio::task::yield_now().await;
+            let first = handle.acquire_native();
+            tokio::pin!(first);
+            assert!(first.as_mut().now_or_never().is_none());
+            // SourceChanged emits NAVI=0 on writes.module and release emits
+            // MIC_RECORD_END on writes.audio simultaneously; stall both.
+            car.expect(MODULE_STATUS).await;
+            let navi_idle = gates.recv().await.unwrap();
+            car.expect(MIC_RECORD_END).await;
+            let mic_end = gates.recv().await.unwrap();
+            let err = tokio::time::timeout(Duration::from_millis(50), handle.acquire_native())
+                .await
+                .expect("second acquire must not block while preparing")
+                .unwrap_err();
+            assert_eq!(err, NativeError::Busy);
+            navi_idle.send(Ok(())).unwrap();
+            mic_end.send(Ok(())).unwrap();
+            car.expect(MODULE_STATUS).await;
+            gates.recv().await.unwrap().send(Ok(())).unwrap();
+            let native = first.await.unwrap();
+            drop(native);
+            for service in [
+                MIC_RECORD_END,
+                VR_STOP,
+                NAVI_TTS_END,
+                MEDIA_STOP,
+                VR_MODULE_STATUS,
+                MODULE_STATUS,
+            ] {
+                car.expect(service).await;
+                gates.recv().await.unwrap().send(Ok(())).unwrap();
+            }
+        },
+    )
+    .await
+    .unwrap();
 }

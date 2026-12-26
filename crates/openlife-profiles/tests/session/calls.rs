@@ -275,6 +275,37 @@ async fn a_late_mismatching_channel_id_requests_reconnect() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn standalone_honda_prompt_releases_navi_before_native_grant() {
+    replay("20772104", |mut hu, session, host| async move {
+        let sink = host.outlet.sink();
+        sink.navi(openlife_md::Navi::Pcm {
+            timestamp_ms: 0,
+            data: vec![1, 2],
+        });
+        status(&mut hu, proto::NAVI_MODULE, proto::NAVI_RUNNING).await;
+        expect(&mut hu, NAVI_TTS_INIT).await;
+        expect(&mut hu, NAVI_TTS_DATA).await;
+
+        let native = session.acquire_native();
+        let ((), native) = tokio::join!(
+            async {
+                expect(&mut hu, NAVI_TTS_END).await;
+                status(&mut hu, proto::NAVI_MODULE, proto::NAVI_IDLE).await;
+            },
+            native,
+        );
+        let native = native.unwrap();
+        native.release().await.unwrap();
+        for _ in 0..6 {
+            let chunk = frame::read_chunk(&mut hu).await.unwrap().unwrap();
+            let _ = frame::decode(chunk.channel, &chunk.body).unwrap();
+        }
+        sync_input(&mut hu).await;
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn changing_call_mode_mid_call_only_affects_the_next_call() {
     replay("20772104", |mut hu, session, host| async move {
         let start = || {

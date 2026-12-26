@@ -833,8 +833,12 @@ impl<W: Sender> Session<'_, W> {
     }
 
     async fn send_panel_input(&mut self, input: PanelInput) {
-        if let Err(error) = self.ports.input.panel_input(input).await {
-            tracing::warn!(?error, ?input, "carlife.input_send_failed");
+        let deadline = self.input_deadline();
+        let summary = format!("{input:?}");
+        if let Err(error) =
+            super::writes::timed_input(deadline, self.ports.input.panel_input(input)).await
+        {
+            tracing::warn!(?error, input = %summary, "carlife.input_send_failed");
         }
     }
 
