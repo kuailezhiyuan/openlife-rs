@@ -291,6 +291,19 @@ fn late_honda_identification_stops_the_route_even_during_a_prompt() {
 }
 
 #[test]
+fn late_honda_identification_adopts_a_prompt_without_restarting_it() {
+    let now = Instant::now();
+    let mut b = ProfileBehavior::new(Subscriptions::default());
+    assert_eq!(b.on_event(now, TtsStarting), [EmitTtsInit]);
+    let identify = ChannelId(Some("20772104".into()));
+    assert_eq!(b.on_event(now, identify.clone()), [SetNaviModule(Running)]);
+    assert!(b.on_event(now, identify).is_empty());
+    assert!(b.on_event(now, Host(RouteStarted(ROUTE))).is_empty());
+    assert!(b.on_event(now, TtsEnded).is_empty());
+    assert_eq!(b.on_event(now, Host(SourceChanged)), [SetNaviModule(Idle)]);
+}
+
+#[test]
 fn late_honda_identification_after_lock_flags_mismatch_without_mutating() {
     let now = Instant::now();
     let mut b = ProfileBehavior::new(Subscriptions::default());

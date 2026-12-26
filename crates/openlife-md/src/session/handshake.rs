@@ -125,13 +125,11 @@ impl<W: Sender> Session<'_, W> {
                         self.send(MD_INFO, &info).await?;
                     } else {
                         ensure!(self.writes.greeting.is_none(), "overlapping MD_INFO writes");
-                        if let Some(done) = self
-                            .submit_confirmed(MD_INFO, 0, &info)
-                            .await?
-                            .into_pending()
-                        {
-                            self.writes.greeting =
-                                Some(super::writes::Pending::new(MD_INFO, done, steps));
+                        let (deadline, start) = self.submit_confirmed(MD_INFO, 0, &info).await?;
+                        if let Some(done) = start.into_pending() {
+                            self.writes.greeting = Some(super::writes::Pending::new_at(
+                                MD_INFO, deadline, done, steps,
+                            ));
                             return Ok(());
                         }
                     }

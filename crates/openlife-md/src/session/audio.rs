@@ -42,8 +42,8 @@ pub(super) enum AudioStep {
     MicStart,
     /// Disable microphone delivery with MIC_RECORD_END.
     MicEnd,
-    /// Write VR_MODULE_STATUS first, then MODULE_STATUS.
-    SetVrModule(VrStatus),
+    /// Write VR_MODULE_STATUS on Ch5.
+    VrModuleStatus(VrStatus),
     /// Report MODULE_STATUS on Ch1 alone.
     ReportVrModule(VrStatus),
     /// Both assistant and call playback use mono PCM16 at 16 kHz on Ch5.
@@ -88,11 +88,10 @@ pub(super) enum AudioStep {
 pub(super) enum AfterAudio {
     #[default]
     None,
-    ArmTts(Duration, Option<u32>),
+    ArmTts(Duration),
     PromptEnded,
     Recording(bool),
     VrReported(i32),
-    ReportVrModule(VrStatus),
 }
 
 impl Audio {
@@ -381,7 +380,7 @@ impl<W: Sender> Session<'_, W> {
                         } else {
                             ASSISTANT_TTS_IDLE
                         };
-                        AfterAudio::ArmTts(idle, None)
+                        AfterAudio::ArmTts(idle)
                     } else {
                         AfterAudio::None
                     };
@@ -424,21 +423,16 @@ impl<W: Sender> Session<'_, W> {
                     )
                     .await?;
                 }
-                command @ (SetVrModule(status) | ReportVrModule(status)) => {
+                command @ (VrModuleStatus(status) | ReportVrModule(status)) => {
                     let state = if status == Running {
                         proto::VR_RUNNING
                     } else {
                         proto::MODULE_IDLE
                     };
                     let body = proto::module_status(proto::VR_MODULE, state);
-                    if matches!(command, SetVrModule(_)) {
-                        self.audio_write(
-                            VR_MODULE_STATUS,
-                            0,
-                            &body,
-                            AfterAudio::ReportVrModule(status),
-                        )
-                        .await?;
+                    if matches!(command, VrModuleStatus(_)) {
+                        self.audio_write(VR_MODULE_STATUS, 0, &body, AfterAudio::None)
+                            .await?;
                     } else {
                         self.audio_write(MODULE_STATUS, 0, &body, AfterAudio::VrReported(state))
                             .await?;
@@ -471,10 +465,10 @@ impl<W: Sender> Session<'_, W> {
     pub(super) async fn finish_audio_write(&mut self, after: AfterAudio) -> Result<()> {
         match after {
             AfterAudio::None => {}
-            AfterAudio::ArmTts(delay, tail_rate) => {
+            AfterAudio::ArmTts(delay) => {
                 self.prompt = Prompt::Playing {
                     deadline: Instant::now() + delay,
-                    tail_rate,
+                    tail_rate: None,
                 };
             }
             AfterAudio::PromptEnded => {
@@ -496,9 +490,6 @@ impl<W: Sender> Session<'_, W> {
                     self.behavior.vr_running_reported(Instant::now().into_std());
                 }
             }
-            AfterAudio::ReportVrModule(status) => {
-                self.audio.queue.push_front(ReportVrModule(status));
-            }
         }
         Ok(())
     }
@@ -511,9 +502,11 @@ impl<W: Sender> Session<'_, W> {
         after: AfterAudio,
     ) -> Result<()> {
         match self.submit_confirmed(service, timestamp_ms, body).await? {
-            openlife_proto::transport::WriteStart::Done => self.finish_audio_write(after).await,
-            openlife_proto::transport::WriteStart::Pending(done) => {
-                self.writes.audio = Some(Pending::new(service, done, after));
+            (_, openlife_proto::transport::WriteStart::Done) => {
+                self.finish_audio_write(after).await
+            }
+            (deadline, openlife_proto::transport::WriteStart::Pending(done)) => {
+                self.writes.audio = Some(Pending::new_at(service, deadline, done, after));
                 Ok(())
             }
         }

@@ -158,7 +158,7 @@ impl<W: Sender> Session<'_, W> {
 
     /// One message from the car.
     pub(super) async fn handle(&mut self, chunk: frame::Chunk) -> Result<()> {
-        if let Some(native) = &mut self.native {
+        if let Some(native) = self.phase.native_mut() {
             if matches!(chunk.channel, frame::MEDIA | frame::TTS | frame::VR) {
                 frame::validate_inner(chunk.channel, &chunk.body)?;
                 native.deliver(chunk);
@@ -187,7 +187,7 @@ impl<W: Sender> Session<'_, W> {
             return Ok(());
         }
 
-        if let Some(native) = &mut self.native {
+        if let Some(native) = self.phase.native_mut() {
             match message.service_type {
                 HU_MODULE_CONTROL
                 | HU_PAUSE_MEDIA

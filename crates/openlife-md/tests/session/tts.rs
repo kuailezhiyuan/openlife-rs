@@ -150,6 +150,62 @@ async fn tts_init_follows_navi_module_immediately_without_waiting_for_tick() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn tts_starting_orders_navi_before_emit_even_when_behavior_reverses_them() {
+    struct ReversedPrompt;
+    impl SessionBehavior for ReversedPrompt {
+        fn on_event(&mut self, _now: Deadline, event: SessionEvent) -> Vec<SessionAction> {
+            match event {
+                TtsStarting => vec![
+                    SessionAction::EmitTtsInit,
+                    SessionAction::SetNaviModule(crate::NavigationStatus::Running),
+                ],
+                _ => Vec::new(),
+            }
+        }
+    }
+    let watched = Watched {
+        behavior: Some(Box::new(|| Box::new(ReversedPrompt))),
+        ..Default::default()
+    };
+    let ports = ports(
+        Arc::new(Outlet::new()),
+        &watched,
+        home(),
+        Arc::new(Report::new()),
+        no_location(),
+    );
+    let sink = ports.outlet.sink();
+    let (device, pipe) = tokio::io::duplex(65536);
+    let (tx, mut gates) = tokio::sync::mpsc::channel(1);
+    let settings = Machine::default();
+    let peer = async move {
+        let mut car = Car { pipe };
+        let info = gated_info(&mut car, &mut gates).await;
+        confirm_info(&mut car, info).await;
+        sink.navi(Navi::Pcm {
+            timestamp_ms: 1,
+            data: vec![1, 2],
+        });
+        assert_eq!(
+            car.expect(MODULE_STATUS).await.body,
+            proto::module_status(proto::NAVI_MODULE, proto::NAVI_RUNNING)
+        );
+        let module = gates.recv().await.unwrap();
+        car.expect_silence(Duration::from_millis(50)).await;
+        module.send(Ok(())).unwrap();
+        car.expect(NAVI_TTS_INIT).await;
+        gates.recv().await.unwrap().send(Ok(())).unwrap();
+        assert_eq!(car.expect(NAVI_TTS_DATA).await.body, [1, 2]);
+        gates.recv().await.unwrap().send(Ok(())).unwrap();
+    };
+    let (result, ()) = tokio::join!(
+        run_transport(Gated(device, tx), &settings, None, &ports),
+        peer
+    );
+    result.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
 async fn tts_init_waits_for_the_navigation_module_write() {
     let events = Arc::new(Mutex::new(Vec::new()));
     let watched = ordered_prompt(events.clone());

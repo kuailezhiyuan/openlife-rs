@@ -85,10 +85,11 @@ impl Call {
                 steps.extend(mic);
                 steps.push(TtsInit);
             }
-            // cp2cl f73ed16: SetVrModule writes VR_MODULE_STATUS then MODULE_STATUS.
+            // cp2cl f73ed16: write VR_MODULE_STATUS then MODULE_STATUS.
             VrDuplex => {
                 steps.extend(mic);
-                steps.push(SetVrModule(Running));
+                steps.push(VrModuleStatus(Running));
+                steps.push(ReportVrModule(Running));
                 steps.push(VrInit);
             }
             Muted => {}
@@ -122,7 +123,8 @@ impl Call {
             VrDuplex => {
                 steps.push(VrStop);
                 steps.extend(mic);
-                steps.push(SetVrModule(Idle));
+                steps.push(VrModuleStatus(Idle));
+                steps.push(ReportVrModule(Idle));
             }
             Muted => {}
         }
@@ -206,7 +208,15 @@ mod tests {
     #[test]
     fn vr_duplex_requests_recording_before_both_status_writes_and_playback() {
         let (call, steps) = start(VrDuplex, true);
-        assert_eq!(steps, [MicStart, SetVrModule(Running), VrInit,]);
+        assert_eq!(
+            steps,
+            [
+                MicStart,
+                VrModuleStatus(Running),
+                ReportVrModule(Running),
+                VrInit
+            ]
+        );
         assert_eq!(
             call.pcm(7_000, vec![0xaa, 0xbb]),
             Some(VrData {
@@ -214,7 +224,10 @@ mod tests {
                 data: vec![0xaa, 0xbb],
             })
         );
-        assert_eq!(call.end(), [VrStop, MicEnd, SetVrModule(Idle)]);
+        assert_eq!(
+            call.end(),
+            [VrStop, MicEnd, VrModuleStatus(Idle), ReportVrModule(Idle)]
+        );
     }
 
     #[test]

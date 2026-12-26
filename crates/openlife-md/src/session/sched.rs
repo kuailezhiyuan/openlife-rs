@@ -15,7 +15,7 @@ use tokio::time::Instant;
 
 use super::audio::Audio;
 use super::behavior::{HostCommand, KeyframeReason, SessionEvent, SessionHandle};
-use super::native::{Native, WRITE_LIMIT};
+use super::native::Phase;
 use super::panel::TouchParser;
 use super::subscriptions;
 use super::writes::{Pending, Writes};
@@ -77,7 +77,7 @@ pub(crate) async fn serve(
     let mut session = Session {
         feeds: Some(feeds),
         host_rx,
-        native: None,
+        phase: Phase::Managed,
         writes: Writes::default(),
         audio: Audio::default(),
         streaming: outlet.streaming(),
@@ -159,8 +159,10 @@ pub(crate) async fn serve(
     let mut sched = LoopSchedule::new();
 
     loop {
-        session.advance_audio().await?;
-        let pending_deadline = session.writes.deadline();
+        session.advance_phase().await?;
+        let managed = session.phase.is_managed();
+        let allow_native = session.phase.is_native() && session.writes.native.is_none();
+        let pending_deadline = session.pending_deadline();
         let audio_due = session.audio_deadline();
         let modules_due = session.modules_due.as_ref().map(|(at, _)| *at);
         let plugin_deadline = session.behavior.next_deadline().map(Instant::from_std);
@@ -178,38 +180,19 @@ pub(crate) async fn serve(
         tokio::select! {
             biased;
             Some(request) = requests.recv() => {
-                let deadline = Instant::now() + WRITE_LIMIT;
-                if let Some(grant) = tokio::time::timeout_at(deadline, session.prepare_native(request, &owner)).await?? {
-                    let exited = run_native(
-                        &mut session,
-                        incoming.as_mut(),
-                        &mut keyframes,
-                        video_sleep.as_mut(),
-                        &mut video_armed,
-                        plugin_sleep.as_mut(),
-                        &mut plugin_armed,
-                        &mut sched,
-                        grant,
-                        deadline,
-                    ).await?;
-                    if exited {
-                        return Ok(());
-                    }
-                }
+                session.prepare_native(request, &owner).await?;
             }
             changed = session.streaming.changed() => {
                 changed.context("screen stream publisher disconnected")?;
                 session.observe_stream().await?;
             }
             done = next_control_write(
+                &mut session.writes.native,
                 &mut session.writes.greeting,
                 &mut session.writes.audio,
                 &mut session.writes.module,
             ) => {
-                session.on_write_done(done).await?;
-            }
-            _ = tokio::time::sleep_until(pending_deadline.unwrap_or_else(Instant::now)), if pending_deadline.is_some() => {
-                anyhow::bail!("session write timed out");
+                session.on_write_done(done?).await?;
             }
             _ = &mut modules_sleep, if modules_armed.is_some() => {
                 modules_armed = None;
@@ -232,7 +215,7 @@ pub(crate) async fn serve(
             ) => match input {
                 Either::Left(Some(Ok(chunk))) => {
                     sched.on_incoming(guards.due);
-                    car_io(pending_deadline, session.handle(chunk)).await?;
+                    session.handle(chunk).await?;
                 }
                 Either::Left(Some(Err(e))) => return Err(e.into()),
                 Either::Left(None) => return Ok(()),
@@ -255,9 +238,12 @@ pub(crate) async fn serve(
                     session.dispatch(SessionEvent::Tick { video_queue_empty }).await?;
                 }
             }
-            // Confirm bulk writes after input so EOF and control lanes stay responsive.
+            // Ready bulk completions must win over a simultaneous write timeout.
             done = next_bulk_write(&mut session.writes.media, &mut session.writes.idr) => {
-                session.on_write_done(done).await?;
+                session.on_write_done(done?).await?;
+            }
+            _ = tokio::time::sleep_until(pending_deadline.unwrap_or_else(Instant::now)), if pending_deadline.is_some() => {
+                anyhow::bail!("session write timed out");
             }
             // A picture the queue had no room for went, so the ones behind it
             // cannot be decoded: the phone is asked to start again. The request
@@ -268,8 +254,8 @@ pub(crate) async fn serve(
                     session.request_keyframe(KeyframeReason::QueueDrop).await?;
                 }
             }
-            // Track changes and playback controls use the command lane.
-            said = recv_feed(feeds.playing.as_mut()), if session.writes.media.is_none() => match said {
+            // Track changes and playback controls use the command lane / Ch3 FIFO.
+            said = recv_feed(feeds.playing.as_mut()), if managed => match said {
                 Some(item) => {
                     session.send_playing(item).await?;
                 }
@@ -280,7 +266,7 @@ pub(crate) async fn serve(
             // A tap on the phone's icon for us. The phone shows that icon in
             // place of the car's own interface, so the car is told to show it.
             _ = ports.home.notified() => {
-                car_io(pending_deadline, session.send(GO_TO_DESKTOP, &[])).await?;
+                session.send(GO_TO_DESKTOP, &[]).await?;
             },
             // Only a tick moves the schedule forward, so a busy stream of
             // messages cannot starve the video channel.
@@ -289,7 +275,7 @@ pub(crate) async fn serve(
                 let now = Instant::now();
                 if let Some(target) = session.video_deadline() {
                     if target <= now {
-                        car_io(pending_deadline, session.tick()).await?;
+                        session.tick().await?;
                         session.next_tick = Instant::now() + HEARTBEAT;
                     } else {
                         video_armed = Some(target);
@@ -300,7 +286,7 @@ pub(crate) async fn serve(
             // Where the song is, which the car's bar reads. Its own schedule
             // rather than the video tick's: the two channels are told different
             // things and either may be idle while the other is not.
-            _ = &mut progress_sleep => {
+            _ = &mut progress_sleep, if managed => {
                 session.send_progress().await?;
                 progress_sleep.as_mut().reset(Instant::now() + PROGRESS_PERIOD);
             }
@@ -310,15 +296,31 @@ pub(crate) async fn serve(
                 session.probe().await?;
             }
             // P2L gives speech priority over bulk traffic.
-            Some(item) = super::NaviLane::recv(&feeds.navi), if guards.allow_navi => session.send_navi(item),
+            Some(item) = super::NaviLane::recv(&feeds.navi), if managed && guards.allow_navi => session.send_navi(item),
             // Box MdMain.writeLoop: alternate music and video, polling
             // control and speech again before each new selection.
             next = next_pair(
-                recv_feed(feeds.media.as_mut().filter(|_| guards.allow_music)),
+                async {
+                    if managed {
+                        Either::Left(recv_feed(feeds.media.as_mut().filter(|_| guards.allow_music)).await)
+                    } else if allow_native {
+                        Either::Right(session.phase.next_native().await)
+                    } else {
+                        std::future::pending().await
+                    }
+                },
                 recv_video(feeds.video.as_ref().filter(|_| guards.allow_video)),
                 sched.prefer_music,
             ) => match next {
-                Either::Left(Some((queued_at, item))) => {
+                Either::Left(Either::Right(write)) => {
+                    sched.prefer_music = false;
+                    if let Some(write) = write {
+                        if !session.phase.native_ref().unwrap().closing() {
+                            session.native_write(write).await?;
+                        }
+                    }
+                }
+                Either::Left(Either::Left(Some((queued_at, item)))) => {
                     let max_age = session.behavior.media_max_age();
                     // A discarded packet does not consume music's turn.
                     if matches!(item, Media::Pcm { .. }) && max_age.is_some_and(|limit| queued_at.elapsed() > limit) {
@@ -335,9 +337,9 @@ pub(crate) async fn serve(
                         session.send_media(item, confirm_end).await?;
                     }
                 }
-                Either::Left(None) => feeds.media = None,
+                Either::Left(Either::Left(None)) => feeds.media = None,
                 Either::Right((generation, frame)) => {
-                    session.submit_video(&mut sched, pending_deadline, generation, frame).await?;
+                    session.submit_video(&mut sched, generation, frame).await?;
                 }
             },
             // Nothing else was ready. Resume reading the HU immediately.
@@ -346,165 +348,10 @@ pub(crate) async fn serve(
     }
 }
 
-/// Drain pending managed writes, grant exclusive native ownership, and run
-/// the native I/O phase until release finishes. Returns `true` on clean HU EOF.
-#[allow(clippy::too_many_arguments)]
-async fn run_native<W: Sender, S: Stream<Item = std::io::Result<openlife_proto::Chunk>>>(
-    session: &mut Session<'_, W>,
-    mut incoming: std::pin::Pin<&mut S>,
-    keyframes: &mut Option<watch::Receiver<u64>>,
-    mut video_sleep: std::pin::Pin<&mut tokio::time::Sleep>,
-    video_armed: &mut Option<Instant>,
-    mut plugin_sleep: std::pin::Pin<&mut tokio::time::Sleep>,
-    plugin_armed: &mut Option<Instant>,
-    sched: &mut LoopSchedule,
-    grant: super::native::Grant,
-    mut write_deadline: Instant,
-) -> Result<bool> {
-    let mut preparing = Some(grant);
-    let mut writing = None;
-    loop {
-        if preparing.is_some() {
-            tokio::time::timeout_at(write_deadline, session.advance_audio())
-                .await
-                .context("drain audio for native session")??;
-            if session.audio_ready()
-                && session.writes.module.is_none()
-                && session.writes.media.is_none()
-            {
-                session.grant_native(preparing.take().unwrap());
-            }
-        }
-        if writing.is_none() && session.native.as_ref().is_some_and(Native::closing) {
-            write_deadline = Instant::now() + WRITE_LIMIT;
-            writing = tokio::time::timeout_at(write_deadline, session.clean_native()).await??;
-        }
-        if preparing.is_none() && session.native.is_none() {
-            return Ok(false);
-        }
-        let write_pending = preparing.is_some() || writing.is_some();
-        let pending_deadline = write_pending
-            .then_some(write_deadline)
-            .into_iter()
-            .chain(session.writes.deadline())
-            .min();
-        let plugin_deadline = session.behavior.next_deadline().map(Instant::from_std);
-        sync_timer(plugin_sleep.as_mut(), plugin_armed, plugin_deadline);
-        sync_lazy_timer(video_sleep.as_mut(), video_armed, session.video_deadline());
-
-        let due = plugin_deadline.is_some_and(|at| at <= Instant::now());
-        if !due {
-            sched.incoming_due = 0;
-        }
-        let yield_input = sched.incoming_run == INPUT_QUOTA && !due;
-        if sched.incoming_run == INPUT_QUOTA {
-            sched.incoming_run = 0;
-        }
-        let allow_incoming = !yield_input && sched.incoming_due < INPUT_QUOTA;
-        let allow_video = session.writes.idr.is_none();
-        let allow_native = preparing.is_none() && writing.is_none();
-        let home = session.ports.home.clone();
-        let video = session
-            .feeds
-            .as_ref()
-            .expect("live session owns its feeds")
-            .video
-            .clone();
-
-        tokio::select! {
-            biased;
-            written = Pending::finish(&mut writing) => {
-                session.native.as_mut().unwrap().written(written?);
-            }
-            changed = session.streaming.changed() => {
-                changed.context("screen stream publisher disconnected")?;
-                session.observe_stream().await?;
-            }
-            done = next_control_write(
-                &mut session.writes.greeting,
-                &mut session.writes.audio,
-                &mut session.writes.module,
-            ) => {
-                session.on_write_done(done).await?;
-            }
-            _ = tokio::time::sleep_until(pending_deadline.unwrap_or(write_deadline)), if pending_deadline.is_some() => {
-                anyhow::bail!("native session write timed out");
-            }
-            chunk = recv_incoming(incoming.as_mut(), allow_incoming) => match chunk {
-                Some(Ok(chunk)) => {
-                    sched.on_incoming(due);
-                    car_io(pending_deadline, session.handle(chunk)).await?;
-                }
-                Some(Err(e)) => return Err(e.into()),
-                None => return Ok(true),
-            },
-            _ = &mut plugin_sleep, if plugin_armed.is_some() => {
-                *plugin_armed = None;
-                sched.on_tick();
-                let video_queue_empty = video.as_ref().is_none_or(|v| v.snapshot().queued_frames == 0);
-                if session.streaming.has_changed()? {
-                    session.observe_stream().await?;
-                }
-                session.dispatch(SessionEvent::Tick { video_queue_empty }).await?;
-            }
-            done = next_bulk_write(&mut session.writes.media, &mut session.writes.idr) => {
-                session.on_write_done(done).await?;
-            }
-            _ = keyframe_requested(keyframes) => {
-                if video.as_ref().expect("video queue owns requests").take_keyframe_demand() {
-                    session.request_keyframe(KeyframeReason::QueueDrop).await?;
-                }
-            }
-            _ = home.notified() => {
-                car_io(pending_deadline, session.send(GO_TO_DESKTOP, &[])).await?;
-            }
-            _ = &mut video_sleep, if video_armed.is_some() => {
-                *video_armed = None;
-                let now = Instant::now();
-                if let Some(target) = session.video_deadline() {
-                    if target <= now {
-                        car_io(pending_deadline, session.tick()).await?;
-                        session.next_tick = Instant::now() + HEARTBEAT;
-                    } else {
-                        *video_armed = Some(target);
-                        video_sleep.as_mut().reset(target);
-                    }
-                }
-            }
-            next = next_pair(
-                async {
-                    if allow_native {
-                        Native::next(&mut session.native).await
-                    } else {
-                        std::future::pending().await
-                    }
-                },
-                recv_video(video.as_ref().filter(|_| allow_video)),
-                sched.prefer_music,
-            ) => match next {
-                Either::Left(write) => {
-                    sched.prefer_music = false;
-                    if let Some(write) = write {
-                        if !session.native.as_ref().unwrap().closing() {
-                            write_deadline = Instant::now() + WRITE_LIMIT;
-                            writing = tokio::time::timeout_at(write_deadline, session.native_write(write)).await??;
-                        }
-                    }
-                }
-                Either::Right((generation, frame)) => {
-                    session.submit_video(sched, pending_deadline, generation, frame).await?;
-                }
-            },
-            _ = std::future::ready(()), if yield_input => {}
-        }
-    }
-}
-
 impl<W: Sender> Session<'_, W> {
     async fn submit_video(
         &mut self,
         sched: &mut LoopSchedule,
-        pending_deadline: Option<Instant>,
         generation: usize,
         frame: Frame,
     ) -> Result<()> {
@@ -513,12 +360,12 @@ impl<W: Sender> Session<'_, W> {
         }
         if self.ports.outlet.video_generation() == generation {
             sched.prefer_music = true;
-            match car_io(pending_deadline, self.send_video(frame)).await? {
-                Some(openlife_proto::transport::WriteStart::Done) => {
+            match self.send_video(frame).await? {
+                Some((_, openlife_proto::transport::WriteStart::Done)) => {
                     self.confirm_idr(generation).await?;
                 }
-                Some(openlife_proto::transport::WriteStart::Pending(write)) => {
-                    self.writes.idr = Some(Pending::idr(write, generation));
+                Some((deadline, openlife_proto::transport::WriteStart::Pending(write))) => {
+                    self.writes.idr = Some(Pending::idr(deadline, write, generation));
                 }
                 None => {}
             }
@@ -528,14 +375,15 @@ impl<W: Sender> Session<'_, W> {
 
     async fn on_write_done(&mut self, done: WriteDone) -> Result<()> {
         match done {
-            WriteDone::Greeting(steps) => self.run_handshake(steps?).await,
-            WriteDone::Audio(after) => self.finish_audio_write(after?).await,
-            WriteDone::Module(result) => {
-                result?;
-                self.flush_actions().await
+            WriteDone::Native(written) => {
+                self.phase.native_mut().unwrap().written(written);
+                Ok(())
             }
-            WriteDone::Media(result) => result,
-            WriteDone::Idr(generation) => self.confirm_idr(generation?).await,
+            WriteDone::Greeting(steps) => self.run_handshake(steps).await,
+            WriteDone::Audio(after) => self.finish_audio_write(after).await,
+            WriteDone::Module => self.flush_actions().await,
+            WriteDone::Media => Ok(()),
+            WriteDone::Idr(generation) => self.confirm_idr(generation).await,
         }
     }
 
@@ -559,48 +407,38 @@ impl<W: Sender> Session<'_, W> {
 }
 
 enum WriteDone {
-    Greeting(Result<std::vec::IntoIter<super::handshake::HandshakeStep>>),
-    Audio(Result<super::audio::AfterAudio>),
-    Module(Result<()>),
-    Media(Result<()>),
-    Idr(Result<usize>),
+    Native(super::native::Written),
+    Greeting(std::vec::IntoIter<super::handshake::HandshakeStep>),
+    Audio(super::audio::AfterAudio),
+    Module,
+    Media,
+    Idr(usize),
 }
 
 async fn next_control_write(
+    native: &mut Option<Pending<super::native::Written>>,
     greeting: &mut Option<Pending<std::vec::IntoIter<super::handshake::HandshakeStep>>>,
     audio: &mut Option<Pending<super::audio::AfterAudio>>,
     module: &mut Option<Pending<()>>,
-) -> WriteDone {
+) -> Result<WriteDone> {
     tokio::select! {
         biased;
-        steps = Pending::finish(greeting) => WriteDone::Greeting(steps),
-        after = Pending::finish(audio) => WriteDone::Audio(after),
-        done = Pending::finish(module) => WriteDone::Module(done),
+        written = Pending::finish(native) => written.map(WriteDone::Native),
+        steps = Pending::finish(greeting) => steps.map(WriteDone::Greeting),
+        after = Pending::finish(audio) => after.map(WriteDone::Audio),
+        done = Pending::finish(module) => done.map(|()| WriteDone::Module),
     }
 }
 
 async fn next_bulk_write(
     media: &mut Option<Pending<()>>,
     idr: &mut Option<Pending<usize>>,
-) -> WriteDone {
+) -> Result<WriteDone> {
     tokio::select! {
         biased;
-        done = Pending::finish(media) => WriteDone::Media(done),
-        generation = Pending::finish(idr) => WriteDone::Idr(generation),
+        done = Pending::finish(media) => done.map(|()| WriteDone::Media),
+        generation = Pending::finish(idr) => generation.map(WriteDone::Idr),
     }
-}
-
-// A serial writer can block inside a select branch, including on heartbeats.
-// Share an outstanding write's deadline, or start a fresh one on submission.
-// A timeout may leave a partial frame on the wire, so retire the connection.
-async fn car_io<T>(
-    pending: Option<Instant>,
-    operation: impl std::future::Future<Output = Result<T>>,
-) -> Result<T> {
-    let deadline = pending.unwrap_or_else(|| Instant::now() + WRITE_LIMIT);
-    tokio::time::timeout_at(deadline, operation)
-        .await
-        .context("car I/O timed out")?
 }
 
 const INPUT_QUOTA: usize = 8;
@@ -649,6 +487,7 @@ impl LoopSchedule {
         modules_due: Option<Instant>,
     ) -> StepGuards {
         let poll_host = self.host_open
+            && session.phase.is_managed()
             && session.up
             && modules_due.is_none()
             && session.audio_ready()

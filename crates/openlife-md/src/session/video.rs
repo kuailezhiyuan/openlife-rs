@@ -220,7 +220,10 @@ impl<W: Sender> Session<'_, W> {
     /// has it paused, is dropped rather than queued: the car is not expecting
     /// pictures then, and one held back would arrive attached to a timestamp
     /// measured from a start that has since been reset.
-    pub(super) async fn send_video(&mut self, frame: Frame) -> Result<Option<WriteStart>> {
+    pub(super) async fn send_video(
+        &mut self,
+        frame: Frame,
+    ) -> Result<Option<(TokioInstant, WriteStart)>> {
         let Encoder::Playing(started_at) = self.encoder else {
             return Ok(None);
         };
@@ -245,9 +248,9 @@ impl<W: Sender> Session<'_, W> {
             body: frame::encode(frame::VIDEO, VIDEO_DATA, timestamp_ms, &frame.data),
         };
         let write = if frame.keyframe && !frame.data.is_empty() {
-            self.writer.start_confirmed(chunk).await.map(Some)
+            self.start_confirmed_chunk(chunk).await.map(Some)
         } else {
-            self.writer.send(chunk).await.map(|()| None)
+            self.send_chunk(chunk).await.map(|()| None)
         };
         match write {
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {

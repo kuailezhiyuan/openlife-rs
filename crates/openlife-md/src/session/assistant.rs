@@ -37,32 +37,26 @@ pub struct AssistantState {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum TtsReply {
-    Idle,
-    // A TTS segment survives the player's idle timeout.
-    Active(u32),
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
 enum VrHalfReply {
     Idle,
     AwaitingPcm,
     Playing,
 }
 
-pub(super) struct TtsTurn {
+struct TtsTurn {
     listening: bool,
-    reply: TtsReply,
+    // A TTS segment survives the player's idle timeout.
+    reply_rate: Option<u32>,
 }
 
-pub(super) struct VrHalfTurn {
+struct VrHalfTurn {
     listening: bool,
     reply: VrHalfReply,
     // The previous player can drain while the next segment awaits its first PCM.
     vr_stop_at: Option<Instant>,
 }
 
-pub(super) struct VrFullTurn {
+struct VrFullTurn {
     listening: bool,
     replying: bool,
 }
@@ -83,7 +77,7 @@ impl Turn {
         let kind = match mode {
             TtsHalfDuplex => TurnKind::Tts(TtsTurn {
                 listening: false,
-                reply: TtsReply::Idle,
+                reply_rate: None,
             }),
             VrHalfDuplex => TurnKind::VrHalf(VrHalfTurn {
                 listening: false,
@@ -103,10 +97,7 @@ impl Turn {
 
     pub fn tts_rate(&self) -> Option<u32> {
         match &self.kind {
-            TurnKind::Tts(t) => match t.reply {
-                TtsReply::Active(rate) => Some(rate),
-                TtsReply::Idle => None,
-            },
+            TurnKind::Tts(t) => t.reply_rate,
             _ => None,
         }
     }
@@ -145,12 +136,12 @@ impl Turn {
             TurnKind::VrHalf(t) => AssistantState {
                 mode: VrHalfDuplex,
                 microphone_active: t.listening,
-                reply_active: playing || t.reply == VrHalfReply::Playing,
+                reply_active: t.reply == VrHalfReply::Playing,
             },
             TurnKind::VrFull(t) => AssistantState {
                 mode: VrFullDuplex,
                 microphone_active: t.listening,
-                reply_active: playing || t.replying,
+                reply_active: t.replying,
             },
         }
     }
@@ -189,12 +180,11 @@ impl Audio {
             turn.finishing |= command == Finish;
             let keep_draining = match &mut turn.kind {
                 TurnKind::Tts(t) => {
-                    if let TtsReply::Active(rate) = t.reply {
+                    if let Some(rate) = t.reply_rate.take() {
                         if playing {
                             steps.push_back(ArmTts(TTS_HOLD, Some(rate)));
                         }
                     }
-                    t.reply = TtsReply::Idle;
                     playing
                 }
                 TurnKind::VrHalf(t) => {
@@ -204,7 +194,7 @@ impl Audio {
                         true
                     } else {
                         t.reply = VrHalfReply::Idle;
-                        playing || t.vr_stop_at.is_some()
+                        t.vr_stop_at.is_some()
                     }
                 }
                 TurnKind::VrFull(t) => {
@@ -212,7 +202,7 @@ impl Audio {
                         steps.push_back(VrStop);
                         t.replying = false;
                     }
-                    playing
+                    false
                 }
             };
             if turn.finishing && !keep_draining {
@@ -221,7 +211,7 @@ impl Audio {
         } else {
             let handled = match &mut turn.kind {
                 TurnKind::Tts(t) => t.handle(command, &mut playing, tail_rate, steps),
-                TurnKind::VrHalf(t) => t.handle(command, vr_running, &mut playing, steps),
+                TurnKind::VrHalf(t) => t.handle(command, vr_running, steps),
                 TurnKind::VrFull(t) => t.handle(command, vr_running, steps),
             };
             if !handled {
@@ -245,6 +235,13 @@ fn valid_pcm(channel: u32, data: &[u8]) -> bool {
     true
 }
 
+fn stop_half_duplex_mic(listening: &mut bool, steps: &mut VecDeque<AudioStep>) {
+    if *listening {
+        *listening = false;
+        steps.extend([MicEnd, ReportVrModule(Idle), VoiceReleased]);
+    }
+}
+
 impl TtsTurn {
     fn handle(
         &mut self,
@@ -259,22 +256,22 @@ impl TtsTurn {
                     steps.push_back(TtsEnd);
                     *playing = false;
                 }
-                self.reply = TtsReply::Idle;
+                self.reply_rate = None;
                 steps.extend([MicStart, ReportVrModule(Running)]);
                 self.listening = true;
             }
-            Microphone(false) if self.listening => self.stop_listening(steps),
+            Microphone(false) if self.listening => stop_half_duplex_mic(&mut self.listening, steps),
             ReplyAt { rate } if rate == 0 || rate > i32::MAX as u32 => {
                 tracing::warn!(rate, mode = ?TtsHalfDuplex, "invalid assistant reply format");
                 return false;
             }
             Reply | ReplyAt { .. } if !*playing || tail_rate.is_some() => {
-                self.stop_listening(steps);
+                stop_half_duplex_mic(&mut self.listening, steps);
                 let rate = match command {
                     ReplyAt { rate } => rate,
                     _ => 16_000,
                 };
-                self.reply = TtsReply::Active(rate);
+                self.reply_rate = Some(rate);
                 if let Some(previous) = tail_rate {
                     if previous == rate {
                         steps.push_back(ArmTts(TTS_HOLD, None));
@@ -284,12 +281,12 @@ impl TtsTurn {
                     }
                 }
             }
-            Data { timestamp_ms, data } if self.reply != TtsReply::Idle || tail_rate.is_some() => {
+            Data { timestamp_ms, data } if self.reply_rate.is_some() || tail_rate.is_some() => {
                 if !valid_pcm(frame::TTS, &data) {
                     return false;
                 }
                 if let Some(rate) = tail_rate {
-                    self.reply = TtsReply::Active(rate);
+                    self.reply_rate = Some(rate);
                 }
                 if !*playing {
                     steps.push_back(TtsInit);
@@ -301,13 +298,6 @@ impl TtsTurn {
         }
         true
     }
-
-    fn stop_listening(&mut self, steps: &mut VecDeque<AudioStep>) {
-        if self.listening {
-            self.listening = false;
-            steps.extend([MicEnd, ReportVrModule(Idle), VoiceReleased]);
-        }
-    }
 }
 
 impl VrHalfTurn {
@@ -315,23 +305,21 @@ impl VrHalfTurn {
         &mut self,
         command: AssistantCommand,
         vr_running: bool,
-        playing: &mut bool,
         steps: &mut VecDeque<AudioStep>,
     ) -> bool {
         match command {
             Start { microphone: true } | Microphone(true) if !self.listening => {
-                self.stop_reply(*playing, steps);
-                *playing = false;
+                self.stop_reply(steps);
                 steps.extend([MicStart, ReportVrModule(Running)]);
                 self.listening = true;
             }
-            Microphone(false) if self.listening => self.stop_listening(steps),
+            Microphone(false) if self.listening => stop_half_duplex_mic(&mut self.listening, steps),
             ReplyAt { rate } => {
                 tracing::warn!(rate, mode = ?VrHalfDuplex, "invalid assistant reply format");
                 return false;
             }
             Reply if self.reply == VrHalfReply::Idle => {
-                self.stop_listening(steps);
+                stop_half_duplex_mic(&mut self.listening, steps);
                 self.reply = VrHalfReply::AwaitingPcm;
             }
             Data { timestamp_ms, data } if self.reply != VrHalfReply::Idle => {
@@ -355,17 +343,8 @@ impl VrHalfTurn {
         true
     }
 
-    fn stop_listening(&mut self, steps: &mut VecDeque<AudioStep>) {
-        if self.listening {
-            self.listening = false;
-            steps.extend([MicEnd, ReportVrModule(Idle), VoiceReleased]);
-        }
-    }
-
-    fn stop_reply(&mut self, playing: bool, steps: &mut VecDeque<AudioStep>) {
-        if playing {
-            steps.push_back(TtsEnd);
-        } else if self.vr_stop_at.take().is_some() {
+    fn stop_reply(&mut self, steps: &mut VecDeque<AudioStep>) {
+        if self.vr_stop_at.take().is_some() {
             steps.extend([VrStop, VoiceReleased]);
         } else if self.reply == VrHalfReply::Playing {
             steps.extend([ReportVrModule(Idle), VrStop, VoiceReleased]);
@@ -441,13 +420,11 @@ impl Turn {
             }
             TurnKind::VrHalf(mut t) => {
                 let releasing = t.reply == VrHalfReply::Playing;
-                t.stop_reply(playing, steps);
+                t.stop_reply(steps);
                 (releasing, t.listening)
             }
             TurnKind::VrFull(t) => {
-                if playing {
-                    steps.push_back(TtsEnd);
-                } else if t.replying {
+                if t.replying {
                     steps.push_back(VrStop);
                 }
                 (false, t.listening)

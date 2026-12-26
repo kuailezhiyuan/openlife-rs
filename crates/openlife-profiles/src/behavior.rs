@@ -397,9 +397,9 @@ impl SessionBehavior for ProfileBehavior {
         let was_active = self.navi_active();
         if let ChannelId(channel) = &event {
             self.on_channel_id(channel.as_deref());
-            // Reconcile an early pre-Ready prompt if identification arrives
-            // during the handshake window before the profile is locked.
-            if !self.profile_locked && self.hud.tts_holds_navi {
+            // Before Ready, reconcile an active prompt if identification swaps
+            // between generic and a profile that requires NAVI.
+            if !self.profile_locked {
                 return self.reconcile_navi(was_active, false);
             }
             return Vec::new();
@@ -424,7 +424,9 @@ impl SessionBehavior for ProfileBehavior {
                 };
                 return self.standard.end_navigation(road);
             }
-            TtsStarting => self.hud.tts_holds_navi = self.profile.hud.is_some(),
+            // Track prompt eligibility independently of the current profile so
+            // pre-Ready identification can still acquire NAVI for this prompt.
+            TtsStarting => self.hud.tts_holds_navi = true,
             TtsEnded => self.hud.tts_holds_navi = false,
             _ => {}
         }

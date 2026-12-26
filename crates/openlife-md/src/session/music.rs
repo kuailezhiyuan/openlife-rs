@@ -86,12 +86,13 @@ impl<W: Sender> Session<'_, W> {
                 // Single-in-flight local write confirmation keeps stale PCM out
                 // of TCP socket buffers and preserves backpressure isolation.
                 if let Some(chunk) = outgoing(MEDIA_DATA, timestamp_ms, &data) {
-                    let write = self
-                        .writer
-                        .start_confirmed(chunk)
+                    let (deadline, write) = self
+                        .start_confirmed_chunk(chunk)
                         .await
                         .context("send music PCM")?;
-                    self.writes.media = write.into_pending().map(Pending::media);
+                    self.writes.media = write
+                        .into_pending()
+                        .map(|done| Pending::media(deadline, done));
                 }
                 Ok(())
             }

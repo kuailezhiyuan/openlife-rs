@@ -10,7 +10,10 @@ use std::{
     sync::{Arc, Weak},
     time::Duration,
 };
-use tokio::sync::{mpsc, oneshot, OwnedRwLockWriteGuard, RwLock};
+use tokio::{
+    sync::{mpsc, oneshot, OwnedRwLockWriteGuard, RwLock},
+    time::Instant,
+};
 
 pub(super) const WRITE_LIMIT: Duration = Duration::from_secs(5);
 
@@ -222,6 +225,55 @@ const RESET: &[u32] = &[
     MODULE_STATUS,
 ];
 
+#[derive(Default)]
+pub(super) enum Phase {
+    #[default]
+    Managed,
+    Preparing {
+        grant: Grant,
+        deadline: Instant,
+    },
+    Native(Native),
+}
+
+impl Phase {
+    pub fn is_managed(&self) -> bool {
+        matches!(self, Self::Managed)
+    }
+
+    pub fn is_native(&self) -> bool {
+        matches!(self, Self::Native(_))
+    }
+
+    pub fn native_ref(&self) -> Option<&Native> {
+        match self {
+            Self::Native(native) => Some(native),
+            _ => None,
+        }
+    }
+
+    pub fn native_mut(&mut self) -> Option<&mut Native> {
+        match self {
+            Self::Native(native) => Some(native),
+            _ => None,
+        }
+    }
+
+    pub fn preparing_deadline(&self) -> Option<Instant> {
+        match self {
+            Self::Preparing { deadline, .. } => Some(*deadline),
+            _ => None,
+        }
+    }
+
+    pub async fn next_native(&mut self) -> Option<Write> {
+        match self {
+            Self::Native(native) => native.outbound.recv().await,
+            _ => std::future::pending().await,
+        }
+    }
+}
+
 pub(super) struct Native {
     guard: OwnedRwLockWriteGuard<()>,
     // Dropped on overflow to revoke queued microphone samples immediately.
@@ -270,13 +322,6 @@ impl Native {
     pub fn closing(&self) -> bool {
         self.inbound.as_ref().is_none_or(mpsc::Sender::is_closed)
     }
-
-    pub async fn next(slot: &mut Option<Self>) -> Option<Write> {
-        let Some(native) = slot else {
-            return std::future::pending().await;
-        };
-        native.outbound.recv().await
-    }
 }
 
 impl<W: Sender> Session<'_, W> {
@@ -284,21 +329,24 @@ impl<W: Sender> Session<'_, W> {
         &mut self,
         grant: Request,
         owner: &Arc<RwLock<()>>,
-    ) -> anyhow::Result<Option<Grant>> {
+    ) -> anyhow::Result<()> {
         if grant.is_closed() {
-            return Ok(None);
+            return Ok(());
         }
         // Keep call controls available even while an acquisition is queued.
-        let guard = if self.audio.call_active() {
+        let guard = if !self.phase.is_managed() || self.audio.call_active() {
             None
         } else {
             owner.clone().try_write_owned().ok()
         };
-        let error = if !self.up || self.modules_due.is_some() || self.writes.greeting.is_some() {
+        let error = if !self.phase.is_managed() {
+            NativeError::Busy
+        } else if !self.up || self.modules_due.is_some() || self.writes.greeting.is_some() {
             NativeError::NotReady
         } else if !self.host_rx.is_empty() || !self.audio_ready() || self.writes.module.is_some() {
             NativeError::Busy
         } else if let Some(guard) = guard {
+            let deadline = Instant::now() + WRITE_LIMIT;
             if self.audio.permits_navi() {
                 self.close_navi();
             }
@@ -317,7 +365,11 @@ impl<W: Sender> Session<'_, W> {
             self.status.with(|s| s.carlife.media = None);
             self.dispatch(SessionEvent::Host(HostNavigation::SourceChanged))
                 .await?;
-            return Ok(Some(Grant { grant, guard }));
+            self.phase = Phase::Preparing {
+                grant: Grant { grant, guard },
+                deadline,
+            };
+            return Ok(());
         } else {
             NativeError::Busy
         };
@@ -325,7 +377,28 @@ impl<W: Sender> Session<'_, W> {
         if grant.send(Err(error)).is_err() {
             tracing::debug!("carlife.native.request_cancelled");
         }
-        Ok(None)
+        Ok(())
+    }
+
+    pub(super) async fn advance_phase(&mut self) -> anyhow::Result<()> {
+        if self.phase.is_managed() {
+            return self.advance_audio().await;
+        }
+        if let Some(deadline) = self.phase.preparing_deadline() {
+            tokio::time::timeout_at(deadline, self.advance_audio())
+                .await
+                .map_err(|_| anyhow::anyhow!("drain audio for native session timed out"))??;
+            if self.audio_ready() && self.writes.module.is_none() && self.writes.media.is_none() {
+                let Phase::Preparing { grant, .. } = std::mem::take(&mut self.phase) else {
+                    unreachable!();
+                };
+                self.grant_native(grant);
+            }
+        }
+        if self.writes.native.is_none() && self.phase.native_ref().is_some_and(Native::closing) {
+            self.clean_native().await?;
+        }
+        Ok(())
     }
 
     fn discard_managed(&mut self) {
@@ -335,7 +408,7 @@ impl<W: Sender> Session<'_, W> {
         feeds.navi.lock().unwrap().discard();
     }
 
-    pub(super) fn grant_native(&mut self, request: Grant) {
+    fn grant_native(&mut self, request: Grant) {
         self.discard_managed();
         let (inbound, rx) = mpsc::channel(16);
         let (tx, outbound) = mpsc::channel(8);
@@ -349,7 +422,7 @@ impl<W: Sender> Session<'_, W> {
             released: done,
         };
         if request.grant.send(Ok(session)).is_ok() {
-            self.native = Some(Native {
+            self.phase = Phase::Native(Native {
                 guard: request.guard,
                 inbound: Some(inbound),
                 outbound,
@@ -362,31 +435,37 @@ impl<W: Sender> Session<'_, W> {
         }
     }
 
-    pub(super) async fn native_write(
-        &mut self,
-        write: Write,
-    ) -> anyhow::Result<Option<Pending<Written>>> {
-        match self.writer.start_confirmed(write.chunk).await? {
-            WriteStart::Done => {
-                self.native.as_mut().unwrap().written(write.after);
-                Ok(None)
+    pub(super) async fn native_write(&mut self, write: Write) -> anyhow::Result<()> {
+        match self.start_confirmed_chunk(write.chunk).await? {
+            (_, WriteStart::Done) => {
+                self.phase.native_mut().unwrap().written(write.after);
             }
-            WriteStart::Pending(done) => Ok(Some(Pending::new(write.service, done, write.after))),
+            (deadline, WriteStart::Pending(done)) => {
+                self.writes.native =
+                    Some(Pending::new_at(write.service, deadline, done, write.after));
+            }
         }
+        Ok(())
     }
 
-    pub(super) async fn clean_native(&mut self) -> anyhow::Result<Option<Pending<Written>>> {
-        if let Some(&service) = self.native.as_mut().unwrap().reset.next() {
+    async fn clean_native(&mut self) -> anyhow::Result<()> {
+        while let Some(&service) = self.phase.native_mut().unwrap().reset.next() {
             let body = match service {
                 VR_MODULE_STATUS => proto::module_status(proto::VR_MODULE, proto::MODULE_IDLE),
                 MODULE_STATUS => proto::modules_at_rest(),
                 _ => Vec::new(),
             };
-            return self
+            let pending = self
                 .start_write(service, 0, &body, Written::default())
-                .await;
+                .await?;
+            if pending.is_some() {
+                self.writes.native = pending;
+                return Ok(());
+            }
         }
-        let native = self.native.take().unwrap();
+        let Phase::Native(native) = std::mem::take(&mut self.phase) else {
+            unreachable!("cleanup only runs in native phase");
+        };
         self.discard_managed();
         drop(native.guard);
         let result = if native.inbound.is_none() {
@@ -397,6 +476,6 @@ impl<W: Sender> Session<'_, W> {
         if native.released.send(result).is_err() {
             tracing::debug!("carlife.native.owner_dropped");
         }
-        Ok(None)
+        Ok(())
     }
 }

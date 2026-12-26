@@ -34,9 +34,10 @@ impl<T: Sender> Sender for Gated<T> {
         let (gate, done) = oneshot::channel();
         self.send(chunk).await?;
         self.1.try_send(gate).unwrap();
-        Ok(WriteStart::Pending(Box::pin(
-            async move { done.await.unwrap() },
-        )))
+        Ok(WriteStart::Pending(Box::pin(async move {
+            done.await
+                .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "gate dropped"))?
+        })))
     }
 }
 

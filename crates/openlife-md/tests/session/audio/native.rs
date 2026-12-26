@@ -458,7 +458,13 @@ async fn ended_music_only_needs_module_idle_on_takeover() {
 
 fn assert_timeout(result: Result<()>) {
     let err = result.unwrap_err();
-    assert!(err.is::<tokio::time::error::Elapsed>(), "{err:#}");
+    let timed_out = err.chain().any(|cause| {
+        cause.is::<tokio::time::error::Elapsed>()
+            || cause
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|e| e.kind() == std::io::ErrorKind::TimedOut)
+    });
+    assert!(timed_out, "{err:#}");
 }
 
 #[tokio::test(start_paused = true)]
@@ -648,6 +654,68 @@ async fn idle_native_session_survives_past_write_limit() {
             ] {
                 car.expect(service).await;
             }
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn managed_blocked_serial_write_times_out() {
+    let host = Watched::default();
+    let ports = ports(
+        Arc::new(Outlet::new()),
+        &host,
+        home(),
+        Arc::new(Report::new()),
+        no_location(),
+    );
+    let sink = ports.outlet.sink();
+    let (device, pipe) = tokio::io::duplex(64);
+    let settings = Machine::default();
+    let peer = async move {
+        let mut car = Car { pipe };
+        car.introduce("20062100").await;
+        // Stop reading so the tiny duplex buffer fills on managed audio writes.
+        sink.navi(Navi::Format {
+            rate: 16_000,
+            channels: 1,
+        });
+        for i in 0..8 {
+            sink.navi(Navi::Pcm {
+                timestamp_ms: i,
+                data: vec![i as u8; 64],
+            });
+        }
+        // Keep the pipe open without reading until the session times out.
+        let _keep = car;
+        std::future::pending::<()>().await;
+    };
+    let result = tokio::time::timeout(Duration::from_secs(7), async {
+        tokio::select! {
+            biased;
+            res = run_transport(Multiplexed(device), &settings, None, &ports) => res,
+            () = peer => unreachable!(),
+        }
+    })
+    .await
+    .expect("managed blocked serial write must time out");
+    assert_timeout(result);
+}
+
+#[tokio::test(start_paused = true)]
+async fn concurrent_acquire_returns_busy_immediately_during_native() {
+    Host::default()
+        .connect(65536, |mut car, handle, _| async move {
+            ready(&mut car).await;
+            let native = claim(&handle, &mut car).await;
+            assert_eq!(
+                tokio::time::timeout(Duration::from_millis(50), handle.acquire_native())
+                    .await
+                    .expect("second acquire must not block")
+                    .unwrap_err(),
+                NativeError::Busy
+            );
+            native.release().await.unwrap();
         })
         .await
         .unwrap();
