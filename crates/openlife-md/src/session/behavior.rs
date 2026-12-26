@@ -85,10 +85,12 @@ pub enum SessionAction {
 
 /// All callbacks run synchronously in the writer loop. Do not block or wait
 /// for a command. Use the supplied monotonic clock for absolute deadlines.
-/// The default event hook opens Ch4 immediately. Forward unhandled events to a
+/// On [SessionEvent::TtsStarting], Ch4 opens immediately after any
+/// [SessionAction::SetNaviModule] returned by the behavior (or already in
+/// flight when `tts_requires_navi()` is true); behaviors cannot indefinitely
+/// defer [SessionAction::EmitTtsInit]. Forward unhandled events to a
 /// per-connection [StandardBehavior] to retain standard navigation, video
-/// and prompt handling. A behavior delaying Ch4 must eventually return
-/// [SessionAction::EmitTtsInit] or the prompt feed will remain paused.
+/// and prompt handling.
 pub trait SessionBehavior: Send {
     /// Choose the opening sequence before a channel ID is necessarily available.
     /// Authentication challenges always use the session's advertised identity.

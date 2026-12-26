@@ -148,20 +148,30 @@ impl<W: Sender> Session<'_, W> {
                 .actions
                 .retain(|action| !matches!(action, SessionAction::SendNextTurn(_)));
         }
-        let independent_prompt = matches!(event, SessionEvent::TtsStarting)
+        // Any Ch4 prompt always emits EmitTtsInit right behind any NAVI write
+        // from this event; behaviors cannot park Prompt::Waiting on a Tick.
+        let is_tts_starting = matches!(event, SessionEvent::TtsStarting);
+        let is_tts_ended = matches!(event, SessionEvent::TtsEnded);
+        let actions = self.behavior.on_event(Instant::now().into_std(), event);
+        let queues_navi = actions
+            .iter()
+            .any(|action| matches!(action, SessionAction::SetNaviModule(_)));
+        let independent_prompt = is_tts_starting
+            && !queues_navi
             && !matches!(self.audio.state, AudioState::Assistant(_))
             && !self.behavior.tts_requires_navi();
-        if matches!(event, SessionEvent::TtsEnded) && self.writes.assistant_raised_navi {
+        if is_tts_ended && self.writes.assistant_raised_navi {
             self.writes.enqueue(
                 SessionAction::SetNaviModule(NavigationStatus::Idle),
                 self.writes.module.is_some(),
             )?;
         }
-        let actions = self.behavior.on_event(Instant::now().into_std(), event);
-        if actions.is_empty() && self.writes.actions.is_empty() {
+        if actions.is_empty() && self.writes.actions.is_empty() && !is_tts_starting {
             return Ok(());
         }
+        let mut saw_emit = false;
         for action in actions {
+            saw_emit |= matches!(action, SessionAction::EmitTtsInit);
             match action {
                 SessionAction::RequestKeyframe => self.press_keyframe().await?,
                 _ if self.native.is_some() => continue,
@@ -175,7 +185,29 @@ impl<W: Sender> Session<'_, W> {
                 }
             }
         }
+        if is_tts_starting && !saw_emit && self.native.is_none() {
+            if independent_prompt {
+                self.emit_tts_init();
+            } else {
+                let module_busy = self.writes.module.is_some();
+                self.writes
+                    .enqueue(SessionAction::EmitTtsInit, module_busy)?;
+            }
+        }
         self.flush_actions().await
+    }
+
+    // All Ch1 MODULE_STATUS updates from writes/music/handshake share one
+    // encoder and log convention; `write_navi` is the confirmed NAVI entry.
+    pub(super) async fn send_module_status(&mut self, module: i32, state: i32) -> Result<()> {
+        tracing::info!(
+            "carlife.msg.send service_type={} cnt=1 moduleID_0={module}({}) statusID_0={state}({})",
+            crate::names::ServiceType(MODULE_STATUS),
+            crate::names::module(module),
+            crate::names::module_state(module, state)
+        );
+        let body = proto::module_status(module, state);
+        self.send(MODULE_STATUS, &body).await
     }
 
     async fn write_navi(&mut self, state: i32) -> Result<()> {

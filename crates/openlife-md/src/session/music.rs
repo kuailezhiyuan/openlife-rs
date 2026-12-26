@@ -241,16 +241,8 @@ impl<W: Sender> Session<'_, W> {
     /// side by side. During song start (`start_song`), Ch3 player init runs
     /// first and these Ch1 status updates follow last.
     pub(super) async fn report_music(&mut self, state: i32) -> Result<()> {
-        tracing::info!(
-            "carlife.msg.send service_type={} cnt=1 moduleID_0={}({}) statusID_0={state}({})",
-            names::ServiceType(MODULE_STATUS),
-            proto::MUSIC_MODULE,
-            names::module(proto::MUSIC_MODULE),
-            names::module_state(proto::MUSIC_MODULE, state)
-        );
         self.music_running = state == proto::MUSIC_RUNNING;
-        let body = proto::module_status(proto::MUSIC_MODULE, state);
-        self.send(MODULE_STATUS, &body).await
+        self.send_module_status(proto::MUSIC_MODULE, state).await
     }
 
     /// Puts the song on the status page, which is the one place anyone but the

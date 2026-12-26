@@ -1,46 +1,31 @@
 use super::transport::{confirm_info, gated_info, Gated};
 use super::*;
-use crate::SessionEvent::{Tick, TtsEnded, TtsStarting};
+use crate::SessionEvent::{TtsEnded, TtsStarting};
 use std::time::Instant as Deadline;
 
-struct DelayedPrompt {
-    deadline: Option<Deadline>,
+struct OrderedPrompt {
     events: Arc<Mutex<Vec<SessionEvent>>>,
 }
 
-impl SessionBehavior for DelayedPrompt {
-    fn on_event(&mut self, now: Deadline, event: SessionEvent) -> Vec<SessionAction> {
+impl SessionBehavior for OrderedPrompt {
+    fn on_event(&mut self, _now: Deadline, event: SessionEvent) -> Vec<SessionAction> {
         let actions = match event {
-            TtsStarting => {
-                assert!(self
-                    .deadline
-                    .replace(now + Duration::from_millis(100))
-                    .is_none());
-                vec![SessionAction::SetNaviModule(
-                    crate::NavigationStatus::Running,
-                )]
-            }
-            Tick { .. } => {
-                assert!(now >= self.deadline.take().unwrap());
-                vec![SessionAction::EmitTtsInit]
-            }
+            TtsStarting => vec![
+                SessionAction::SetNaviModule(crate::NavigationStatus::Running),
+                SessionAction::EmitTtsInit,
+            ],
             TtsEnded => vec![SessionAction::SetNaviModule(crate::NavigationStatus::Idle)],
             _ => return Vec::new(),
         };
         self.events.lock().unwrap().push(event);
         actions
     }
-
-    fn next_deadline(&self) -> Option<Deadline> {
-        self.deadline
-    }
 }
 
-fn delayed_prompt(events: Arc<Mutex<Vec<SessionEvent>>>) -> Watched {
+fn ordered_prompt(events: Arc<Mutex<Vec<SessionEvent>>>) -> Watched {
     Watched {
         behavior: Some(Box::new(move || {
-            Box::new(DelayedPrompt {
-                deadline: None,
+            Box::new(OrderedPrompt {
                 events: events.clone(),
             })
         })),
@@ -101,9 +86,9 @@ async fn prompt_backlog_closes_immediately_only_on_format_change() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn delayed_init_holds_the_first_pcm_and_explicit_end_or_silence_closes_once() {
+async fn tts_init_follows_navi_module_immediately_without_waiting_for_tick() {
     let events = Arc::new(Mutex::new(Vec::new()));
-    let watched = delayed_prompt(events.clone());
+    let watched = ordered_prompt(events.clone());
     let ports = ports(
         Arc::new(Outlet::new()),
         &watched,
@@ -136,20 +121,18 @@ async fn delayed_init_holds_the_first_pcm_and_explicit_end_or_silence_closes_onc
                 car.expect(MODULE_STATUS).await.body,
                 proto::module_status(proto::NAVI_MODULE, proto::NAVI_RUNNING)
             );
-            car.ask(&[0]).await;
-            car.expect_silence(Duration::from_millis(99)).await;
             assert_eq!(
                 car.expect(NAVI_TTS_INIT).await.body,
                 proto::media_init(24000, 1)
             );
-            assert_eq!(start.elapsed(), Duration::from_millis(100));
+            assert_eq!(start.elapsed(), Duration::ZERO);
             for n in [1, 2] {
                 let pcm = car.expect(NAVI_TTS_DATA).await;
                 assert_eq!(pcm.timestamp_ms, Some(n));
                 assert_eq!(pcm.body, [n as u8, 0]);
             }
             car.expect(NAVI_TTS_END).await;
-            assert_eq!(start.elapsed(), Duration::from_millis(1600));
+            assert_eq!(start.elapsed(), Duration::from_millis(1500));
             assert_eq!(
                 car.expect(MODULE_STATUS).await.body,
                 proto::module_status(proto::NAVI_MODULE, proto::NAVI_IDLE)
@@ -162,25 +145,14 @@ async fn delayed_init_holds_the_first_pcm_and_explicit_end_or_silence_closes_onc
     result.unwrap();
     assert_eq!(
         *events.lock().unwrap(),
-        [
-            TtsStarting,
-            Tick {
-                video_queue_empty: true
-            },
-            TtsEnded,
-            TtsStarting,
-            Tick {
-                video_queue_empty: true
-            },
-            TtsEnded,
-        ]
+        [TtsStarting, TtsEnded, TtsStarting, TtsEnded]
     );
 }
 
 #[tokio::test(start_paused = true)]
-async fn due_tts_init_waits_for_the_navigation_module_write() {
+async fn tts_init_waits_for_the_navigation_module_write() {
     let events = Arc::new(Mutex::new(Vec::new()));
-    let watched = delayed_prompt(events.clone());
+    let watched = ordered_prompt(events.clone());
     let ports = ports(
         Arc::new(Outlet::new()),
         &watched,
@@ -206,10 +178,7 @@ async fn due_tts_init_waits_for_the_navigation_module_write() {
         );
         let module = gates.recv().await.unwrap();
         car.expect_silence(Duration::from_millis(150)).await;
-        assert!(matches!(
-            &events.lock().unwrap()[..],
-            [TtsStarting, Tick { .. }]
-        ));
+        assert_eq!(*events.lock().unwrap(), [TtsStarting]);
         module.send(Ok(())).unwrap();
         car.expect(NAVI_TTS_INIT).await;
         gates.recv().await.unwrap().send(Ok(())).unwrap();
@@ -225,7 +194,7 @@ async fn due_tts_init_waits_for_the_navigation_module_write() {
 
 #[tokio::test(start_paused = true)]
 async fn initial_module_report_preserves_a_prompt_started_during_the_greeting_delay() {
-    let watched = delayed_prompt(Arc::default());
+    let watched = ordered_prompt(Arc::default());
     let ports = ports(
         Arc::new(Outlet::new()),
         &watched,
@@ -324,9 +293,9 @@ async fn prompt_sharing_navi_waits_for_an_in_flight_route_write() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn queued_call_end_cannot_defer_the_tick_that_opens_its_prompt() {
+async fn queued_call_end_opens_and_closes_prompt_without_tick() {
     use crate::{CallCommand, HostCommand::Call};
-    let watched = delayed_prompt(Default::default());
+    let watched = ordered_prompt(Default::default());
     let ports = ports(
         quiet(),
         &watched,

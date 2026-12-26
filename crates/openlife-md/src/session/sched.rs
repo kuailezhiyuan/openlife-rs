@@ -667,7 +667,6 @@ impl LoopSchedule {
         // A queued host cancellation is still ahead of Tick while the
         // preceding FIFO write is pending. Its completion wakes this loop.
         let blocked_host = !poll_host
-            && !matches!(session.prompt, Prompt::Waiting)
             && session.up
             && modules_due.is_none()
             && self.host_due < INPUT_QUOTA;
