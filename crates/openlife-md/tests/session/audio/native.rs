@@ -538,7 +538,7 @@ async fn blocked_video_write(data: &[u8]) {
         handle.closed().await;
     };
     // The heartbeat interval plus the write limit exceeds Host::connect's budget.
-    tokio::time::timeout(Duration::from_secs(6), async {
+    tokio::time::timeout(Duration::from_secs(8), async {
         let (result, ()) =
             tokio::join!(biased; run_transport(Multiplexed(device), &settings, None, &ports), peer);
         assert_timeout(result);

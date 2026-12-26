@@ -166,7 +166,7 @@ impl Host {
         );
         ports.voice = mic.clone();
         let peer = async { drive(Car { pipe }, self.control(), mic).await };
-        tokio::time::timeout(Duration::from_secs(4), async {
+        tokio::time::timeout(Duration::from_secs(6), async {
             let (result, ()) = tokio::join!(biased; run_transport(transport(device), &settings, None, &ports), peer);
             result
         })

@@ -4,6 +4,7 @@ use super::assistant::{AssistantState, Turn};
 use super::behavior::{HostCommand, SessionEvent};
 use super::call::{Call, CallCommand, CallMode};
 use super::voice::{AssistantCommand, MicOwner, VrStatus};
+use super::writes::Pending;
 use super::{Prompt, Session, ASSISTANT_TTS_IDLE, TTS_HOLD};
 use crate::{proto, service::*};
 use anyhow::Result;
@@ -75,14 +76,23 @@ pub(super) enum AudioStep {
     TtsEnd,
     ArmTts(Duration, Option<u32>),
     DiscardNavi,
-    PromptEnded,
     WaitNavi,
-    Recording(bool),
-    VrReported(i32),
     VoiceReleased,
     AssistantChanged(Option<AssistantState>),
     CallChanged(Option<CallMode>),
     WaitMedia,
+}
+
+/// State commit paired with an in-flight audio write.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) enum AfterAudio {
+    #[default]
+    None,
+    ArmTts(Duration, Option<u32>),
+    PromptEnded,
+    Recording(bool),
+    VrReported(i32),
+    ReportVrModule(VrStatus),
 }
 
 impl Audio {
@@ -343,10 +353,6 @@ impl<W: Sender> Session<'_, W> {
                     }
                 }
                 VoiceReleased => self.ports.delegate.voice_released(),
-                Recording(on) => {
-                    self.recording = on.then(|| self.mic_owner());
-                    self.notify_state_changed();
-                }
                 TtsInit => {
                     self.prompt = Prompt::Waiting;
                     self.notify_state_changed();
@@ -358,52 +364,66 @@ impl<W: Sender> Session<'_, W> {
                         tail_rate,
                     };
                 }
-                PromptEnded => {
-                    self.prompt = Prompt::Closed;
-                    self.notify_state_changed();
-                    self.dispatch(SessionEvent::TtsEnded).await?;
-                    // A profile may have released NAVI. Finish that write before
-                    // reopening capture, notifying the host or starting a call.
-                    self.audio.queue.push_front(WaitNavi);
-                }
                 WaitNavi | WaitMedia => {}
                 WriteTtsInit { rate, channels } => {
-                    self.audio_write(NAVI_TTS_INIT, 0, &proto::media_init(rate, channels))
-                        .await?;
+                    self.audio_write(
+                        NAVI_TTS_INIT,
+                        0,
+                        &proto::media_init(rate, channels),
+                        AfterAudio::None,
+                    )
+                    .await?;
                 }
                 TtsData { timestamp_ms, data } => {
-                    if !self.audio.in_call() {
+                    let after = if !self.audio.in_call() {
                         self.prompt = Prompt::Open;
                         let idle = if self.audio.permits_navi() {
                             TTS_HOLD
                         } else {
                             ASSISTANT_TTS_IDLE
                         };
-                        self.audio.queue.push_front(ArmTts(idle, None));
-                    }
-                    self.audio_write(NAVI_TTS_DATA, timestamp_ms, &data).await?;
+                        AfterAudio::ArmTts(idle, None)
+                    } else {
+                        AfterAudio::None
+                    };
+                    self.audio_write(NAVI_TTS_DATA, timestamp_ms, &data, after)
+                        .await?;
                 }
                 TtsEnd => {
-                    self.audio.queue.push_front(PromptEnded);
-                    self.audio_write(NAVI_TTS_END, 0, &[]).await?;
+                    self.audio_write(NAVI_TTS_END, 0, &[], AfterAudio::PromptEnded)
+                        .await?;
                 }
                 MediaInit => {
-                    self.audio_write(MEDIA_INIT, 0, &proto::media_init(48_000, 2))
-                        .await?
+                    self.audio_write(
+                        MEDIA_INIT,
+                        0,
+                        &proto::media_init(48_000, 2),
+                        AfterAudio::None,
+                    )
+                    .await?
                 }
                 MediaData { timestamp_ms, data } => {
-                    self.audio_write(MEDIA_DATA, timestamp_ms, &data).await?
+                    self.audio_write(MEDIA_DATA, timestamp_ms, &data, AfterAudio::None)
+                        .await?
                 }
                 MusicIdle => {
                     let idle = proto::module_status(proto::MUSIC_MODULE, proto::MUSIC_IDLE);
-                    self.audio_write(MODULE_STATUS, 0, &idle).await?;
+                    self.audio_write(MODULE_STATUS, 0, &idle, AfterAudio::None)
+                        .await?;
                 }
-                MediaStop => self.audio_write(MEDIA_STOP, 0, &[]).await?,
+                MediaStop => {
+                    self.audio_write(MEDIA_STOP, 0, &[], AfterAudio::None)
+                        .await?
+                }
                 command @ (MicStart | MicEnd) => {
                     let on = command == MicStart;
-                    self.audio.queue.push_front(Recording(on));
-                    self.audio_write(if on { MIC_RECOG_START } else { MIC_RECORD_END }, 0, &[])
-                        .await?;
+                    self.audio_write(
+                        if on { MIC_RECOG_START } else { MIC_RECORD_END },
+                        0,
+                        &[],
+                        AfterAudio::Recording(on),
+                    )
+                    .await?;
                 }
                 command @ (SetVrModule(status) | ReportVrModule(status)) => {
                     let state = if status == Running {
@@ -413,11 +433,16 @@ impl<W: Sender> Session<'_, W> {
                     };
                     let body = proto::module_status(proto::VR_MODULE, state);
                     if matches!(command, SetVrModule(_)) {
-                        self.audio.queue.push_front(ReportVrModule(status));
-                        self.audio_write(VR_MODULE_STATUS, 0, &body).await?;
+                        self.audio_write(
+                            VR_MODULE_STATUS,
+                            0,
+                            &body,
+                            AfterAudio::ReportVrModule(status),
+                        )
+                        .await?;
                     } else {
-                        self.audio_write(MODULE_STATUS, 0, &body).await?;
-                        self.audio.queue.push_front(VrReported(state));
+                        self.audio_write(MODULE_STATUS, 0, &body, AfterAudio::VrReported(state))
+                            .await?;
                     }
                 }
                 HoldVr => {
@@ -426,29 +451,72 @@ impl<W: Sender> Session<'_, W> {
                     };
                     turn.vr_stop_at = Some(Instant::now() + VR_HOLD);
                 }
-                VrInterrupt => self.audio_write(VR_AUDIO_INTERRUPT, 0, &[]).await?,
-                VrReported(state) => {
-                    self.vr_module = state;
-                    if state == proto::VR_RUNNING {
-                        // A stalled Ch1 writer must not use up the echo window.
-                        self.behavior.vr_running_reported(Instant::now().into_std());
-                    }
+                VrInterrupt => {
+                    self.audio_write(VR_AUDIO_INTERRUPT, 0, &[], AfterAudio::None)
+                        .await?
                 }
                 VrInit => {
-                    self.audio_write(VR_INIT, 0, &proto::media_init(16_000, 1))
+                    self.audio_write(VR_INIT, 0, &proto::media_init(16_000, 1), AfterAudio::None)
                         .await?
                 }
                 VrData { timestamp_ms, data } => {
-                    self.audio_write(VR_DATA, timestamp_ms, &data).await?
+                    self.audio_write(VR_DATA, timestamp_ms, &data, AfterAudio::None)
+                        .await?
                 }
-                VrStop => self.audio_write(VR_STOP, 0, &[]).await?,
+                VrStop => self.audio_write(VR_STOP, 0, &[], AfterAudio::None).await?,
             }
         }
         Ok(())
     }
 
-    async fn audio_write(&mut self, service: u32, timestamp_ms: u32, body: &[u8]) -> Result<()> {
-        self.writes.audio = self.start_write(service, timestamp_ms, body, ()).await?;
+    pub(super) async fn finish_audio_write(&mut self, after: AfterAudio) -> Result<()> {
+        match after {
+            AfterAudio::None => {}
+            AfterAudio::ArmTts(delay, tail_rate) => {
+                self.prompt = Prompt::Playing {
+                    deadline: Instant::now() + delay,
+                    tail_rate,
+                };
+            }
+            AfterAudio::PromptEnded => {
+                self.prompt = Prompt::Closed;
+                self.notify_state_changed();
+                self.dispatch(SessionEvent::TtsEnded).await?;
+                // A profile may have released NAVI. Finish that write before
+                // reopening capture, notifying the host or starting a call.
+                self.audio.queue.push_front(WaitNavi);
+            }
+            AfterAudio::Recording(on) => {
+                self.recording = on.then(|| self.mic_owner());
+                self.notify_state_changed();
+            }
+            AfterAudio::VrReported(state) => {
+                self.vr_module = state;
+                if state == proto::VR_RUNNING {
+                    // A stalled Ch1 writer must not use up the echo window.
+                    self.behavior.vr_running_reported(Instant::now().into_std());
+                }
+            }
+            AfterAudio::ReportVrModule(status) => {
+                self.audio.queue.push_front(ReportVrModule(status));
+            }
+        }
         Ok(())
+    }
+
+    async fn audio_write(
+        &mut self,
+        service: u32,
+        timestamp_ms: u32,
+        body: &[u8],
+        after: AfterAudio,
+    ) -> Result<()> {
+        match self.submit_confirmed(service, timestamp_ms, body).await? {
+            openlife_proto::transport::WriteStart::Done => self.finish_audio_write(after).await,
+            openlife_proto::transport::WriteStart::Pending(done) => {
+                self.writes.audio = Some(Pending::new(service, done, after));
+                Ok(())
+            }
+        }
     }
 }

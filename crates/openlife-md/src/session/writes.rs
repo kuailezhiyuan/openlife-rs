@@ -1,7 +1,8 @@
 //! Independent local write confirmations. Only the session polls these
 //! futures, and each lane holds at most one outstanding confirmation.
-use super::audio::AudioState;
+use super::audio::{AfterAudio, AudioState};
 use super::behavior::{NavigationStatus, SessionAction, SessionEvent};
+use super::native::WRITE_LIMIT;
 use super::Session;
 use crate::{frame, proto, Command};
 use anyhow::{Context, Result};
@@ -16,7 +17,7 @@ const MAX_DEFERRED_ACTIONS: usize = 64;
 #[derive(Default)]
 pub(super) struct Writes {
     pub greeting: Option<Pending<std::vec::IntoIter<super::handshake::HandshakeStep>>>,
-    pub audio: Option<Pending<()>>,
+    pub audio: Option<Pending<AfterAudio>>,
     pub module: Option<Pending<()>>,
     pub media: Option<Pending<()>>,
     pub idr: Option<Pending<usize>>,
@@ -25,6 +26,17 @@ pub(super) struct Writes {
 }
 
 impl Writes {
+    pub fn deadline(&self) -> Option<Instant> {
+        self.greeting
+            .as_ref()
+            .map(Pending::deadline)
+            .into_iter()
+            .chain(self.audio.as_ref().map(Pending::deadline))
+            .chain(self.module.as_ref().map(Pending::deadline))
+            .chain(self.media.as_ref().map(Pending::deadline))
+            .chain(self.idr.as_ref().map(Pending::deadline))
+            .min()
+    }
     fn enqueue(&mut self, action: SessionAction, module_busy: bool) -> Result<()> {
         if matches!(action, SessionAction::SendNextTurn(_)) {
             let barrier = self
@@ -52,27 +64,20 @@ impl Writes {
 
 pub(super) struct Pending<T> {
     service: u32,
+    deadline: Instant,
     completion: WriteCompletion,
     after: T,
 }
 
 impl Pending<()> {
     pub fn media(completion: WriteCompletion) -> Self {
-        Self {
-            service: MEDIA_DATA,
-            completion,
-            after: (),
-        }
+        Self::new(MEDIA_DATA, completion, ())
     }
 }
 
 impl Pending<usize> {
     pub fn idr(completion: WriteCompletion, generation: usize) -> Self {
-        Self {
-            service: VIDEO_DATA,
-            completion,
-            after: generation,
-        }
+        Self::new(VIDEO_DATA, completion, generation)
     }
 }
 
@@ -80,9 +85,14 @@ impl<T> Pending<T> {
     pub fn new(service: u32, completion: WriteCompletion, after: T) -> Self {
         Self {
             service,
+            deadline: Instant::now() + WRITE_LIMIT,
             completion,
             after,
         }
+    }
+
+    pub fn deadline(&self) -> Instant {
+        self.deadline
     }
 
     // Keep the waiter in its slot if another select branch wins.
@@ -100,6 +110,22 @@ impl<T> Pending<T> {
 }
 
 impl<W: Sender> Session<'_, W> {
+    pub(super) async fn submit_confirmed(
+        &mut self,
+        service: u32,
+        timestamp: u32,
+        body: &[u8],
+    ) -> Result<openlife_proto::transport::WriteStart> {
+        let channel = service >> 16;
+        self.writer
+            .start_confirmed(frame::Chunk {
+                channel,
+                body: frame::encode(channel, service, timestamp, body),
+            })
+            .await
+            .with_context(|| format!("submit write {service:#010x}"))
+    }
+
     pub(super) async fn start_write<T>(
         &mut self,
         service: u32,
@@ -107,16 +133,9 @@ impl<W: Sender> Session<'_, W> {
         body: &[u8],
         after: T,
     ) -> Result<Option<Pending<T>>> {
-        let channel = service >> 16;
-        let completion = self
-            .writer
-            .start_confirmed(frame::Chunk {
-                channel,
-                body: frame::encode(channel, service, timestamp, body),
-            })
-            .await
-            .with_context(|| format!("submit write {service:#010x}"))?;
-        Ok(completion
+        Ok(self
+            .submit_confirmed(service, timestamp, body)
+            .await?
             .into_pending()
             .map(|done| Pending::new(service, done, after)))
     }

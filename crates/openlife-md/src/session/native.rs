@@ -12,7 +12,7 @@ use std::{
 };
 use tokio::sync::{mpsc, oneshot, OwnedRwLockWriteGuard, RwLock};
 
-pub(super) const WRITE_LIMIT: Duration = Duration::from_secs(3);
+pub(super) const WRITE_LIMIT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum NativeError {
