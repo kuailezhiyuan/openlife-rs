@@ -25,7 +25,7 @@ use openlife_proto::media::{Media, Navi};
 use openlife_proto::now_playing::{NowPlaying, Track};
 use openlife_proto::press::{Command, PHONE_DROP, PHONE_HOOK_SWITCH, PHONE_MUTE};
 use openlife_proto::service::*;
-use openlife_proto::transport::{Multiplexed, Receiver, Sender, Transport, WriteCompletion};
+use openlife_proto::transport::{Multiplexed, Receiver, Sender, Transport, WriteStart};
 use tokio::sync::Notify;
 
 /// Where the car's position goes, as a test reads it back: the blocks the

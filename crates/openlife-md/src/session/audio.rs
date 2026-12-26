@@ -448,7 +448,7 @@ impl<W: Sender> Session<'_, W> {
     }
 
     async fn audio_write(&mut self, service: u32, timestamp_ms: u32, body: &[u8]) -> Result<()> {
-        self.writes.audio = Some(self.start_write(service, timestamp_ms, body, ()).await?);
+        self.writes.audio = self.start_write(service, timestamp_ms, body, ()).await?;
         Ok(())
     }
 }

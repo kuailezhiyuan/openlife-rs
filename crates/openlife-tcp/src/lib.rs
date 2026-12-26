@@ -3,7 +3,7 @@
 
 use openlife_proto::{
     frame::{self, Chunk, VIDEO},
-    transport::{Receiver, Sender, Transport, WriteCompletion},
+    transport::{Receiver, Sender, Transport, WriteStart},
 };
 use std::{
     future::poll_fn,
@@ -252,9 +252,13 @@ impl Transport for Connection {
         for (index, socket) in self.0.into_iter().enumerate() {
             let channel = index as u32 + 1;
             let (mut reader, writer) = socket.into_split();
-            let depth = if channel == VIDEO { 2 } else { 16 };
-            let (received, rx) = mpsc::channel(depth);
-            let (tx, pending) = mpsc::channel(depth);
+            let (rx_depth, tx_depth) = if channel == VIDEO {
+                (2, 2)
+            } else {
+                (16, 16)
+            };
+            let (received, rx) = mpsc::channel(rx_depth);
+            let (tx, pending) = mpsc::channel(tx_depth);
             workers.spawn(async move {
                 while let Some(chunk) = frame::read_inner(&mut reader, channel)
                     .await
@@ -336,16 +340,16 @@ impl Sender for TcpSender {
     }
 
     async fn send_confirmed(&mut self, chunk: Chunk) -> io::Result<()> {
-        self.start_confirmed(chunk).await?.await
+        self.start_confirmed(chunk).await?.wait().await
     }
 
-    async fn start_confirmed(&mut self, chunk: Chunk) -> io::Result<WriteCompletion> {
+    async fn start_confirmed(&mut self, chunk: Chunk) -> io::Result<WriteStart> {
         let channel = chunk.channel;
         let (complete, done) = oneshot::channel();
         self.enqueue(chunk, Some(complete)).await?;
-        Ok(Box::pin(
-            async move { done.await.map_err(|_| closed(channel))? },
-        ))
+        Ok(WriteStart::Pending(Box::pin(async move {
+            done.await.map_err(|_| closed(channel))?
+        })))
     }
 }
 

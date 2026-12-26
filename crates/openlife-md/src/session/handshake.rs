@@ -3,7 +3,7 @@
 //! Neither HU_INFO nor a channel ID is required to start the session.
 use super::behavior::SessionEvent;
 use super::Session;
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 use openlife_proto::{auth, frame, proto, service::*, transport::Sender};
 use std::time::Duration;
 use tokio::time::Instant;
@@ -125,9 +125,20 @@ impl<W: Sender> Session<'_, W> {
                         self.send(MD_INFO, &info).await?;
                     } else {
                         ensure!(self.writes.greeting.is_none(), "overlapping MD_INFO writes");
-                        self.writes.greeting =
-                            Some(self.start_write(MD_INFO, 0, &info, steps).await?);
-                        return Ok(());
+                        if let Some(done) = self
+                            .writer
+                            .start_confirmed(frame::Chunk {
+                                channel: frame::CMD,
+                                body: frame::encode(frame::CMD, MD_INFO, 0, &info),
+                            })
+                            .await
+                            .with_context(|| format!("submit write {MD_INFO:#010x}"))?
+                            .into_pending()
+                        {
+                            self.writes.greeting =
+                                Some(super::writes::Pending::new(MD_INFO, done, steps));
+                            return Ok(());
+                        }
                     }
                 }
                 JudgeChannel => self.judge().await?,

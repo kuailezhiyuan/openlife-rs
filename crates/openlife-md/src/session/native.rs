@@ -4,7 +4,7 @@ use super::behavior::{HostNavigation, SessionEvent, SessionHandle};
 use super::writes::Pending;
 use super::Session;
 use crate::{frame, proto, service::*, Chunk};
-use openlife_proto::transport::{Receiver, Sender, WriteCompletion};
+use openlife_proto::transport::{Receiver, Sender, WriteStart};
 use std::{
     fmt, io,
     sync::{Arc, Weak},
@@ -199,13 +199,15 @@ impl Sender for Tx {
     }
 
     async fn send_confirmed(&mut self, chunk: Chunk) -> io::Result<()> {
-        self.start_confirmed(chunk).await?.await
+        self.start_confirmed(chunk).await?.wait().await
     }
 
-    async fn start_confirmed(&mut self, chunk: Chunk) -> io::Result<WriteCompletion> {
+    async fn start_confirmed(&mut self, chunk: Chunk) -> io::Result<WriteStart> {
         let (tx, rx) = oneshot::channel();
         self.submit(chunk, Some(tx)).await?;
-        Ok(Box::pin(async move { rx.await.map_err(|_| closed()) }))
+        Ok(WriteStart::Pending(Box::pin(async move {
+            rx.await.map_err(|_| closed())
+        })))
     }
 }
 
@@ -360,9 +362,17 @@ impl<W: Sender> Session<'_, W> {
         }
     }
 
-    pub(super) async fn native_write(&mut self, write: Write) -> anyhow::Result<Pending<Written>> {
-        let completion = self.writer.start_confirmed(write.chunk).await?;
-        Ok(Pending::new(write.service, completion, write.after))
+    pub(super) async fn native_write(
+        &mut self,
+        write: Write,
+    ) -> anyhow::Result<Option<Pending<Written>>> {
+        match self.writer.start_confirmed(write.chunk).await? {
+            WriteStart::Done => {
+                self.native.as_mut().unwrap().written(write.after);
+                Ok(None)
+            }
+            WriteStart::Pending(done) => Ok(Some(Pending::new(write.service, done, write.after))),
+        }
     }
 
     pub(super) async fn clean_native(&mut self) -> anyhow::Result<Option<Pending<Written>>> {
@@ -374,8 +384,7 @@ impl<W: Sender> Session<'_, W> {
             };
             return self
                 .start_write(service, 0, &body, Written::default())
-                .await
-                .map(Some);
+                .await;
         }
         let native = self.native.take().unwrap();
         self.discard_managed();

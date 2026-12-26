@@ -223,6 +223,8 @@ async fn release_bypasses_full_fifo_but_waits_for_local_completion() {
                 let mut written = tx
                     .start_confirmed(raw(MIC_RECOG_START, 0, &[]))
                     .await
+                    .unwrap()
+                    .into_pending()
                     .unwrap();
                 car.expect(MIC_RECOG_START).await;
                 let gate = gates.recv().await.unwrap();
@@ -311,13 +313,15 @@ async fn mic_end_discards_queued_and_in_flight_audio_before_confirmation() {
                     .unwrap();
                 car.expect(MIC_RECOG_START).await;
                 gates.recv().await.unwrap().send(Ok(())).unwrap();
-                start.await.unwrap();
+                start.wait().await.unwrap();
 
                 // Queue a sample before END and check it before the writer runs again.
                 mic_block(&mut car, &[3, 4]).await;
                 let mut end = tx
                     .start_confirmed(raw(MIC_RECORD_END, 0, &[]))
                     .await
+                    .unwrap()
+                    .into_pending()
                     .unwrap();
                 assert!(rx.recv().now_or_never().is_none());
                 car.expect(MIC_RECORD_END).await;
@@ -571,7 +575,7 @@ async fn cancelled_end_keeps_capture_but_overflow_revokes_it_before_reset() {
                     .unwrap();
                 car.expect(MIC_RECOG_START).await;
                 gates.recv().await.unwrap().send(Ok(())).unwrap();
-                start.await.unwrap();
+                start.wait().await.unwrap();
                 tx.send(raw(VR_DATA, 0, &[1, 2])).await.unwrap();
                 car.expect(VR_DATA).await;
                 let blocked = gates.recv().await.unwrap();

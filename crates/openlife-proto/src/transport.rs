@@ -21,6 +21,30 @@ pub trait Receiver: Send + 'static {
 /// this waiter cannot retract the write or leave a partial frame on a live lane.
 pub type WriteCompletion = Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'static>>;
 
+/// Result of submitting a confirmed frame write.
+/// Serial transports complete inline and return [WriteStart::Done].
+/// Independent writers return [WriteStart::Pending] without blocking the caller.
+pub enum WriteStart {
+    Done,
+    Pending(WriteCompletion),
+}
+
+impl WriteStart {
+    pub async fn wait(self) -> io::Result<()> {
+        match self {
+            Self::Done => Ok(()),
+            Self::Pending(completion) => completion.await,
+        }
+    }
+
+    pub fn into_pending(self) -> Option<WriteCompletion> {
+        match self {
+            Self::Done => None,
+            Self::Pending(completion) => Some(completion),
+        }
+    }
+}
+
 pub trait Sender: Send + 'static {
     /// Accept one complete inner message, in order within its channel.
     /// A saturated video lane may reject a whole frame with WouldBlock.
@@ -37,15 +61,15 @@ pub trait Sender: Send + 'static {
     }
 
     /// Accept a confirmed write and release the sender while it finishes.
-    /// Independent writers can return a pending completion. Serial backends
-    /// finish inline so no other frame can interrupt the write.
+    /// Independent writers can return [WriteStart::Pending]. Serial backends
+    /// finish inline and return [WriteStart::Done].
     fn start_confirmed(
         &mut self,
         chunk: Chunk,
-    ) -> impl Future<Output = io::Result<WriteCompletion>> + Send {
+    ) -> impl Future<Output = io::Result<WriteStart>> + Send {
         async move {
             self.send_confirmed(chunk).await?;
-            Ok(Box::pin(std::future::ready(Ok(()))) as WriteCompletion)
+            Ok(WriteStart::Done)
         }
     }
 }

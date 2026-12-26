@@ -27,14 +27,16 @@ impl<T: Sender> Sender for Gated<T> {
     }
 
     async fn send_confirmed(&mut self, chunk: frame::Chunk) -> io::Result<()> {
-        self.start_confirmed(chunk).await?.await
+        self.start_confirmed(chunk).await?.wait().await
     }
 
-    async fn start_confirmed(&mut self, chunk: frame::Chunk) -> io::Result<WriteCompletion> {
+    async fn start_confirmed(&mut self, chunk: frame::Chunk) -> io::Result<WriteStart> {
         let (gate, done) = oneshot::channel();
         self.send(chunk).await?;
         self.1.try_send(gate).unwrap();
-        Ok(Box::pin(async move { done.await.unwrap() }))
+        Ok(WriteStart::Pending(Box::pin(async move {
+            done.await.unwrap()
+        })))
     }
 }
 

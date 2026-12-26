@@ -1,7 +1,7 @@
 use crate::{events::Record, Diagnostics, Mode, Observer, Role};
 use openlife_proto::{
     frame,
-    transport::{Receiver, Sender, Transport, WriteCompletion},
+    transport::{Receiver, Sender, Transport, WriteStart},
     Chunk,
 };
 use serde_json::json;
@@ -161,23 +161,21 @@ impl<W: Sender> Sender for Observed<W> {
         write.complete(&self.trace, true);
         Ok(())
     }
-    async fn start_confirmed(&mut self, c: Chunk) -> io::Result<WriteCompletion> {
+    async fn start_confirmed(&mut self, c: Chunk) -> io::Result<WriteStart> {
         let write = Write::new(&c, &self.trace);
-        let mut done = self.inner.start_confirmed(c).await?;
-        // Serial transports already wrote the frame. Account for it even if
-        // the caller defers or drops the returned completion.
-        use std::task::{Context, Poll, Waker};
-        if let Poll::Ready(result) = done.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
-            if result.is_ok() {
+        match self.inner.start_confirmed(c).await? {
+            WriteStart::Done => {
                 write.complete(&self.trace, true);
+                Ok(WriteStart::Done)
             }
-            return Ok(Box::pin(std::future::ready(result)));
+            WriteStart::Pending(done) => {
+                let t = self.trace.clone();
+                Ok(WriteStart::Pending(Box::pin(async move {
+                    done.await?;
+                    write.complete(&t, true);
+                    Ok(())
+                })))
+            }
         }
-        let t = self.trace.clone();
-        Ok(Box::pin(async move {
-            done.await?;
-            write.complete(&t, true);
-            Ok(())
-        }))
     }
 }

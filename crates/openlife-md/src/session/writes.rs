@@ -106,7 +106,7 @@ impl<W: Sender> Session<'_, W> {
         timestamp: u32,
         body: &[u8],
         after: T,
-    ) -> Result<Pending<T>> {
+    ) -> Result<Option<Pending<T>>> {
         let channel = service >> 16;
         let completion = self
             .writer
@@ -116,7 +116,9 @@ impl<W: Sender> Session<'_, W> {
             })
             .await
             .with_context(|| format!("submit write {service:#010x}"))?;
-        Ok(Pending::new(service, completion, after))
+        Ok(completion
+            .into_pending()
+            .map(|done| Pending::new(service, done, after)))
     }
 
     /// Run the synchronous decision first, then complete its actions in order.
@@ -159,7 +161,7 @@ impl<W: Sender> Session<'_, W> {
 
     async fn write_navi(&mut self, state: i32) -> Result<()> {
         let body = proto::module_status(proto::NAVI_MODULE, state);
-        self.writes.module = Some(self.start_write(MODULE_STATUS, 0, &body, ()).await?);
+        self.writes.module = self.start_write(MODULE_STATUS, 0, &body, ()).await?;
         self.navi_module = state;
         Ok(())
     }

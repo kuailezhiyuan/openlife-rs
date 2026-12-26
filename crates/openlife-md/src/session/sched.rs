@@ -270,13 +270,7 @@ pub(crate) async fn serve(
             // Confirm TCP writes independently so a slow socket blocks only its lane.
             written = Pending::finish(&mut session.writes.media) => written?,
             written = Pending::finish(&mut session.writes.idr) => {
-                let video = feeds.video.as_ref().expect("IDR requires a video queue");
-                if let Some(covers_loss) = video.confirm_idr(written?) {
-                    session.awaiting_idr = false;
-                    if covers_loss {
-                        session.dispatch(SessionEvent::VideoIdrSent).await?;
-                    }
-                }
+                session.confirm_idr(written?).await?;
             }
             // A picture the queue had no room for went, so the ones behind it
             // cannot be decoded: the phone is asked to start again. The request
@@ -288,7 +282,7 @@ pub(crate) async fn serve(
                 }
             }
             // Track changes and playback controls use the command lane.
-            said = recv_feed(feeds.playing.as_mut()), if managed => match said {
+            said = recv_feed(feeds.playing.as_mut()), if managed && session.writes.media.is_none() => match said {
                 Some(item) => {
                     session.send_playing(item).await?;
                 }
@@ -319,7 +313,7 @@ pub(crate) async fn serve(
             // Where the song is, which the car's bar reads. Its own schedule
             // rather than the video tick's: the two channels are told different
             // things and either may be idle while the other is not.
-            _ = &mut progress_sleep => {
+            _ = &mut progress_sleep, if managed => {
                 session.send_progress().await?;
                 progress_sleep.as_mut().reset(Instant::now() + PROGRESS_PERIOD);
             }
@@ -350,7 +344,7 @@ pub(crate) async fn serve(
                     if let Some(write) = write {
                         if !session.native.as_ref().unwrap().closing() {
                             write_deadline = Instant::now() + WRITE_LIMIT;
-                            writing = Some(tokio::time::timeout_at(write_deadline, session.native_write(write)).await??);
+                            writing = tokio::time::timeout_at(write_deadline, session.native_write(write)).await??;
                         }
                     }
                 }
@@ -366,7 +360,7 @@ pub(crate) async fn serve(
                                 !session.host_rx.is_closed()
                                     || !session.host_rx.is_empty()
                             }
-                            _ => max_age.is_some(),
+                            _ => true,
                         };
                         session.send_media(item, confirm).await?;
                     }
@@ -378,14 +372,41 @@ pub(crate) async fn serve(
                     }
                     if outlet.video_generation() == generation {
                         sched.prefer_music = true;
-                        session.writes.idr = car_io(managed, pending_deadline, session.send_video(frame))
-                            .await?.map(|write| Pending::idr(write, generation));
+                        match car_io(managed, pending_deadline, session.send_video(frame)).await? {
+                            Some(openlife_proto::transport::WriteStart::Done) => {
+                                session.confirm_idr(generation).await?;
+                            }
+                            Some(openlife_proto::transport::WriteStart::Pending(write)) => {
+                                session.writes.idr = Some(Pending::idr(write, generation));
+                            }
+                            None => {}
+                        }
                     }
                 }
             },
             // Nothing else was ready. Resume reading the HU immediately.
             _ = std::future::ready(()), if guards.yield_input => {}
         }
+    }
+}
+
+impl<W: Sender> Session<'_, W> {
+    async fn confirm_idr(&mut self, generation: usize) -> Result<()> {
+        let covers_loss = self
+            .feeds
+            .as_ref()
+            .expect("live session owns its feeds")
+            .video
+            .as_ref()
+            .expect("IDR requires a video queue")
+            .confirm_idr(generation);
+        if let Some(covers_loss) = covers_loss {
+            self.awaiting_idr = false;
+            if covers_loss {
+                self.dispatch(SessionEvent::VideoIdrSent).await?;
+            }
+        }
+        Ok(())
     }
 }
 

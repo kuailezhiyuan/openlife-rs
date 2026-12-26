@@ -4,7 +4,7 @@ use super::{Encoder, Result, Sender, Session, HEARTBEAT, PROBE_WAIT};
 use crate::outlet::Frame;
 use crate::{frame, service::*};
 use anyhow::Context;
-use openlife_proto::transport::WriteCompletion;
+use openlife_proto::transport::WriteStart;
 use std::time::{Duration, Instant};
 use tokio::time::Instant as TokioInstant;
 
@@ -220,7 +220,7 @@ impl<W: Sender> Session<'_, W> {
     /// has it paused, is dropped rather than queued: the car is not expecting
     /// pictures then, and one held back would arrive attached to a timestamp
     /// measured from a start that has since been reset.
-    pub(super) async fn send_video(&mut self, frame: Frame) -> Result<Option<WriteCompletion>> {
+    pub(super) async fn send_video(&mut self, frame: Frame) -> Result<Option<WriteStart>> {
         let Encoder::Playing(started_at) = self.encoder else {
             return Ok(None);
         };

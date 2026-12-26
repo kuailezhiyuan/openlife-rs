@@ -1,7 +1,7 @@
 use openlife_proto::{
     frame::{self, Chunk},
     proto, service as id, subscription,
-    transport::{Multiplexed, Receiver, Sender, Transport, WriteCompletion},
+    transport::{Multiplexed, Receiver, Sender, Transport, WriteStart},
     wire::{self, Message as _},
     Subscription,
 };
@@ -124,17 +124,17 @@ impl Sender for Fake {
         Ok(())
     }
     async fn send_confirmed(&mut self, c: Chunk) -> io::Result<()> {
-        self.start_confirmed(c).await?.await
+        self.start_confirmed(c).await?.wait().await
     }
-    async fn start_confirmed(&mut self, c: Chunk) -> io::Result<WriteCompletion> {
-        Ok(Box::pin(async move {
+    async fn start_confirmed(&mut self, c: Chunk) -> io::Result<WriteStart> {
+        Ok(WriteStart::Pending(Box::pin(async move {
             tokio::task::yield_now().await;
             if c.channel == frame::MEDIA {
                 Err(io::ErrorKind::BrokenPipe.into())
             } else {
                 Ok(())
             }
-        }))
+        })))
     }
 }
 #[tokio::test]
@@ -146,7 +146,7 @@ async fn queue_and_completion_differ_and_failed_probes_do_not_count() {
     tx.send(m.clone()).await.unwrap();
     let done = tx.start_confirmed(m).await.unwrap();
     assert_eq!(d.status(Mode::Tcp)["sent"], 1);
-    done.await.unwrap();
+    done.wait().await.unwrap();
     tx.send(packet(id::MEDIA_DATA, 0, &[1, 2])).await.unwrap();
     tx.send(packet(id::MEDIA_DATA, 20, &[0, 0])).await.unwrap();
     assert_eq!(
