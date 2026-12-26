@@ -149,7 +149,7 @@ impl<W: Sender> Session<'_, W> {
             return None;
         }
         let stop = match &self.audio.state {
-            AudioState::Assistant(turn) => turn.vr_stop_at,
+            AudioState::Assistant(turn) => turn.vr_stop_at(),
             _ => None,
         };
         self.prompt.deadline().into_iter().chain(stop).min()
@@ -158,8 +158,7 @@ impl<W: Sender> Session<'_, W> {
     pub(super) fn audio_timeout(&mut self) {
         let now = Instant::now();
         if let AudioState::Assistant(turn) = &mut self.audio.state {
-            if turn.vr_stop_at.is_some_and(|at| at <= now) {
-                turn.vr_stop_at = None;
+            if turn.take_expired_vr_stop(now) {
                 self.audio
                     .queue
                     .extend([VrStop, VrInterrupt, VoiceReleased]);
@@ -449,7 +448,7 @@ impl<W: Sender> Session<'_, W> {
                     let AudioState::Assistant(turn) = &mut self.audio.state else {
                         unreachable!("only an assistant reply holds Ch5");
                     };
-                    turn.vr_stop_at = Some(Instant::now() + VR_HOLD);
+                    turn.arm_vr_hold(Instant::now() + VR_HOLD);
                 }
                 VrInterrupt => {
                     self.audio_write(VR_AUDIO_INTERRUPT, 0, &[], AfterAudio::None)
